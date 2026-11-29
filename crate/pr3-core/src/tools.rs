@@ -967,9 +967,12 @@ mod tests {
             0..6usize,
             0..10usize,
         );
+        const CASES: u32 = 4000;
+        let ran = core::cell::Cell::new(0u32);
         let passed = core::cell::Cell::new(0u32);
         let in_place = core::cell::Cell::new(0u32);
-        proptest!(ProptestConfig::with_cases(4000), |((pairs, s, shape) in strategy)| {
+        proptest!(ProptestConfig::with_cases(CASES), |((pairs, s, shape) in strategy)| {
+            ran.set(ran.get() + 1);
             let space = ["", " ", "\n\t "][shape % 3];
             let mut body = Vec::new();
             if shape < 8 {
@@ -1002,9 +1005,24 @@ mod tests {
                 prop_assert_eq!(fast, slow, "{} {}", name, text);
             }
         });
-        // Enough of them pass the schema that the canonical text is compared too.
-        assert!(passed.get() > 600, "only {} passed", passed.get());
-        // And enough are read in place that the one-pass parser is what is compared.
-        assert!(in_place.get() > 600, "only {} in place", in_place.get());
+        // `PROPTEST_CASES` overrides `CASES`, and CI's Miri job sets it to 4: those few
+        // still compare the two paths above, but say nothing about how many pass. So the
+        // shares below scale with the cases that ran, and need a thousand of them.
+        let ran = u64::from(ran.get());
+        if ran >= 1000 {
+            let share = |count: u32| u64::from(count) * u64::from(CASES) > ran * 600;
+            // Enough of them pass the schema that the canonical text is compared too.
+            assert!(
+                share(passed.get()),
+                "only {} passed in {ran} cases",
+                passed.get()
+            );
+            // And enough are read in place that the one-pass parser is what is compared.
+            assert!(
+                share(in_place.get()),
+                "only {} in place in {ran} cases",
+                in_place.get()
+            );
+        }
     }
 }

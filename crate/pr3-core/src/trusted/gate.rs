@@ -475,19 +475,35 @@ mod tests {
     use p256::ecdsa::signature::Signer as _;
     use p256::ecdsa::{Signature, SigningKey};
     use proptest::prelude::*;
+    use std::sync::{Mutex, OnceLock};
 
     const T0: u64 = 1_000_000;
 
-    fn device_key() -> SigningKey {
-        SigningKey::from_bytes(&[7u8; 32].into()).unwrap()
+    // Under Miri a P-256 operation takes up to half a minute, so the tests derive the
+    // device key once and sign each receipt once: signatures are deterministic
+    // (RFC 6979), and the same receipts come up in test after test. Every
+    // `Gate::issue` still verifies.
+    fn device_key() -> &'static SigningKey {
+        static KEY: OnceLock<SigningKey> = OnceLock::new();
+        KEY.get_or_init(|| SigningKey::from_bytes(&[7u8; 32].into()).unwrap())
     }
 
     fn sign(receipt: Receipt, key: &SigningKey) -> SignedReceipt {
-        let signature: Signature = key.sign(&receipt.signing_bytes());
-        SignedReceipt {
-            receipt,
-            signature: to_hex(signature.to_der().as_bytes()),
-        }
+        // Keyed by the signing key and the message.
+        static SIGNED: Mutex<BTreeMap<Vec<u8>, String>> = Mutex::new(BTreeMap::new());
+        let message = receipt.signing_bytes();
+        let mut memo = key.to_bytes().to_vec();
+        memo.extend(&message);
+        let signature = SIGNED
+            .lock()
+            .unwrap()
+            .entry(memo)
+            .or_insert_with(|| {
+                let signature: Signature = key.sign(&message);
+                to_hex(signature.to_der().as_bytes())
+            })
+            .clone();
+        SignedReceipt { receipt, signature }
     }
 
     fn gate() -> Gate {
@@ -527,7 +543,7 @@ mod tests {
         };
         assert_eq!(asked.mail.to[0].address, "alex@example.com");
         let receipt = gate.approve(&asked.request, Timestamp(T0 + 5)).unwrap();
-        sign(receipt, &device_key())
+        sign(receipt, device_key())
     }
 
     #[test]
@@ -623,7 +639,7 @@ mod tests {
                 approved_at: Timestamp(T0),
                 expires_at: asked.expires_at,
             },
-            &device_key(),
+            device_key(),
         );
         assert_eq!(
             gate.issue(&forged, Timestamp(T0 + 1)),
@@ -768,7 +784,7 @@ mod tests {
                 }
             }
             if field < 8 {
-                signed = sign(signed.receipt, &device_key());
+                signed = sign(signed.receipt, device_key());
             }
             prop_assert!(gate.issue(&signed, Timestamp(T0 + 6)).is_err());
             prop_assert!(gate.issued.is_empty());
