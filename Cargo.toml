@@ -15,6 +15,7 @@ members = [
     "bench/task",
     "bench/documents",
 ]
+exclude = ["vendor/snow"]
 
 [workspace.package]
 version = "0.1.1"
@@ -46,6 +47,10 @@ serde = { version = "1", default-features = false, features = [
 ] }
 # No "preserve_order": maps stay sorted, so serialized tool arguments are canonical.
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+# Remove this override once Snow releases support for curve25519-dalek >= 5.1.
+[patch.crates-io]
+snow = { path = "vendor/snow" }
 
 [profile.release]
 codegen-units = 1
