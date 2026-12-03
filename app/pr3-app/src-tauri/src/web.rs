@@ -199,7 +199,8 @@ impl Fetch for Fetcher {
         let mut response = self.request(url, hosts)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(format!("the site answered {status}"));
+            let site = response.get_uri().host().unwrap_or("The source website");
+            return Err(format!("{site} returned HTTP {status}"));
         }
         let url = response.get_uri().to_string();
         let media_type = response

@@ -1380,7 +1380,15 @@ impl Host {
         let mut document_hits: Option<Vec<String>> = None;
         let mut document_citations = None;
         research_turn |= controls.is_none() && self.tasks()?.has_research_sources(session);
-        let mut research_answer: Option<String> = None;
+        let mut research_answer = if research_turn
+            && chat::release_reference(utterance)
+            && self.research_state(session)?.is_some_and(|r| {
+                r.web && r.topic.split(" Sources only:").next() == Some(utterance.trim())
+            }) {
+            Some("Which company or product should I check for the latest release?".to_string())
+        } else {
+            None
+        };
         // Turn-local runtime state, never inferred from messages or source text.
         let mut identity_repair = false;
         let mut offered_research_tools = std::collections::BTreeSet::new();
@@ -1532,9 +1540,17 @@ impl Host {
                             }
                             if g.tool_calls.is_empty() {
                                 if research_turn || g.content.contains("[research:") {
-                                    g.content = research_answer
-                                        .clone()
-                                        .unwrap_or_else(|| pr3_tool::research::NO_ANSWER.into());
+                                    g.content = match &research_answer {
+                                        Some(report) => report.clone(),
+                                        None if pr3_tool::research::release_question(utterance) => {
+                                            pr3_tool::research::unverified_release(
+                                                self.research_state(session)?
+                                                    .is_some_and(|r| r.web),
+                                            )
+                                            .into()
+                                        }
+                                        None => pr3_tool::research::NO_ANSWER.into(),
+                                    };
                                 } else if document_turn || g.content.contains("[document:") {
                                     g.content = document_answer
                                         .clone()

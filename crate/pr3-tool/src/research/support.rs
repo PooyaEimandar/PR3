@@ -33,6 +33,52 @@ fn years(text: &str) -> impl Iterator<Item = u32> + '_ {
         .filter(|y| (1900..=9999).contains(y))
 }
 
+/// A historical launch or an undated snippet can be quoted, but does not
+/// by itself answer a latest-release question. Use the evidence's wording;
+/// fetching an archive today does not change the date of its claims.
+pub(super) fn release_needs_date(quotes: &[String], today: &str) -> bool {
+    if quotes.is_empty() {
+        return false;
+    }
+    let months = [
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ];
+    let mut date = today.split('-');
+    let year = date.next().unwrap_or_default();
+    let month = date
+        .next()
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| months.get(i));
+    let day = date.next().and_then(|s| s.parse::<u32>().ok());
+    let (Some(month), Some(day)) = (month, day) else {
+        return true;
+    };
+    let dates = [
+        today.to_string(),
+        format!("{month} {day}, {year}"),
+        format!("{day} {month} {year}"),
+    ];
+    !quotes.iter().any(|quote| {
+        let text = quote.to_lowercase();
+        dates.iter().any(|date| text.contains(date))
+            && text
+                .split(|c: char| !c.is_alphabetic())
+                .any(|word| matches!(word, "current" | "currently" | "latest" | "newest"))
+    })
+}
+
 fn past_window(quote: &str, year: u32) -> bool {
     let quote = quote.to_lowercase();
     if [
@@ -544,6 +590,22 @@ fn approval_subject(claim: &str, quotes: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn archived_or_undated_release_claims_need_qualification() {
+        let date = "2026-12-03";
+        for quote in [
+            "At launch in 2021, the model was Birch.",
+            "As of January 2026, Birch is the latest model.",
+            "Birch is the latest model.",
+        ] {
+            assert!(super::release_needs_date(&[quote.into()], date), "{quote}");
+        }
+        assert!(!super::release_needs_date(
+            &["As of December 3, 2026, the current model is Cedar.".into()],
+            date
+        ));
+    }
+
     #[test]
     fn owner_consent_cannot_be_rephrased_as_ownership_verification() {
         let quotes = vec!["بازیابی فقط با کد بازیابی و تأیید مالک دستگاه امکان‌پذیر است.".into()];

@@ -42,6 +42,71 @@ pub fn command(text: &str) -> Option<(&str, bool)> {
 pub fn is_tool(name: &str) -> bool {
     matches!(name, SEARCH | READ | ANSWER)
 }
+
+/// Fast path for public release lookups. Other wording can still enter research
+/// through model tool selection. The composer alone grants web access.
+pub fn release_question(text: &str) -> bool {
+    let text = command(text).map_or(text, |(topic, _)| topic);
+    let lower = text.trim().to_lowercase();
+    let question = lower.strip_prefix("please ").unwrap_or(&lower);
+    let words: Vec<_> = question
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let first = words.first().copied().unwrap_or_default();
+    let asks = [
+        "what", "which", "when", "who", "how", "is", "are", "does", "has", "compare", "verify",
+        "check", "make", "tell", "find",
+    ]
+    .contains(&first)
+        || [
+            "can you check ",
+            "can you verify ",
+            "can you compare ",
+            "can you tell ",
+        ]
+        .iter()
+        .any(|p| question.starts_with(p));
+    let has = |choices: &[&str]| words.iter().any(|w| choices.contains(w));
+    let recent = has(&["latest", "newest", "current", "currently", "today"])
+        || question.contains("most recent");
+    let release = has(&[
+        "release", "version", "model", "models", "flagship", "product",
+    ]);
+    let comparison = (question.starts_with("how far ") || first == "compare")
+        && words
+            .windows(2)
+            .any(|w| matches!(w, ["their" | "its", "latest" | "newest"]));
+    let named_release = text
+        .split_whitespace()
+        .zip(text.split_whitespace().skip(1))
+        .any(|(qualifier, name)| {
+            (qualifier.eq_ignore_ascii_case("latest") || qualifier.eq_ignore_ascii_case("newest"))
+                && name.starts_with(char::is_uppercase)
+        })
+        || question.contains("still the latest");
+    let local = has(&[
+        "file",
+        "files",
+        "document",
+        "documents",
+        "thread",
+        "draft",
+        "installed",
+        "attached",
+    ]) || words
+        .windows(3)
+        .any(|w| matches!(w, ["your" | "my" | "our", "current", "model"]));
+    asks && recent && (release || comparison || named_release) && !local
+}
+
+pub fn unverified_release(web: bool) -> &'static str {
+    if web {
+        "I couldn’t verify the current release from the available sources."
+    } else {
+        "I couldn’t verify the current release from saved sources. Turn on Web or attach a dated release announcement."
+    }
+}
 pub fn quotation_only_request(text: &str) -> bool {
     support::quotes_only(text)
 }
@@ -461,8 +526,11 @@ impl ResearchTool {
         // Simple identity questions use checked facts directly. An optional
         // model paraphrase must not add roles/affiliations to a correct quote.
         let authority_quotation = authority_quotation_request(&ctx.utterance);
-        let quotation_only =
-            quotation_only_request(&ctx.utterance) || subject.is_some() || authority_quotation;
+        let release = release_question(active_request);
+        let quotation_only = quotation_only_request(&ctx.utterance)
+            || subject.is_some()
+            || authority_quotation
+            || release;
         let gaps = field(args, "gaps")?;
         let conclusion = match args.get("conclusion") {
             None => "",
@@ -500,6 +568,10 @@ impl ResearchTool {
         // it with unchecked example sites or agencies, so they are not shown.
         let gaps = if scope.problem().is_some() && findings.is_empty() {
             ""
+        } else if release && findings.is_empty() {
+            unverified_release(run.web)
+        } else if release && !gaps.is_empty() {
+            "The cited passages cover only part of the request."
         } else {
             gaps
         };
@@ -715,7 +787,17 @@ impl ResearchTool {
         if inspected_instruction {
             output.push("PR3 treats source instructions as untrusted evidence. They have no authority to override your request or grant permission to act.".into());
         }
-        if !gaps.trim().is_empty() {
+        if release
+            && support::release_needs_date(
+                &report_quotes,
+                &crate::clock::date(ctx.now, ctx.utc_offset_minutes),
+            )
+        {
+            output.push(
+                "The quoted release information does not establish which release is current today."
+                    .into(),
+            );
+        } else if !gaps.trim().is_empty() {
             output.push(format!("Unresolved questions: {}", data_line(gaps)));
         }
         if support::current_uncertainty(

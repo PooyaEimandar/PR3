@@ -224,17 +224,6 @@ impl Host {
             .then(|| chat::lookup_name(query))
             .flatten()
             .filter(|_| scope.problem().is_none());
-        if !final_round
-            && let Some(name) = &lookup
-            && run
-                .as_ref()
-                .is_some_and(|run| run.search_state == "pending")
-        {
-            // The local query is the name. The provider still receives only the
-            // user-authored topic under the current composer's website scope.
-            request.tools.retain(|tool| tool.name == SEARCH);
-            return Ok(required_retrieval(request, SEARCH, json!({"query": name})));
-        }
         let question = pr3_tool::research::active_research_request(
             run.as_ref().map(|r| r.topic.as_str()).unwrap_or(query),
             &earlier,
@@ -243,10 +232,27 @@ impl Host {
         let question = pr3_tool::research::command(question)
             .map(|(topic, _)| topic)
             .unwrap_or(question);
+        let release = pr3_tool::research::release_question(question);
+        if !final_round
+            && scope.problem().is_none()
+            && run
+                .as_ref()
+                .is_some_and(|r| r.search_state == "pending" || (!r.web && r.searches == 0))
+            && let Some(terms) = lookup.as_deref().or_else(|| release.then_some(question))
+        {
+            // Local terms select passages. The provider only gets the authorized topic.
+            request.tools.retain(|tool| tool.name == SEARCH);
+            return Ok(required_retrieval(request, SEARCH, json!({"query": terms})));
+        }
+        if release {
+            request.messages.push(Message::new(Role::System,
+                "Verify the named product and release using dated, preferably first-party evidence. Quote the passage identifying the release and its date or current status. A launch announcement establishes what shipped on its date. An older announcement alone cannot establish what is latest. If the evidence does not establish the requested fact, leave it unanswered in gaps.".into(), now()));
+        }
         let conclusion = requests_inference(question)
             || asks_current(question)
             || (subject.is_none() && question.trim().to_lowercase().starts_with("who is "));
         if conclusion
+            && !release
             && !sources.is_empty()
             && let Some(tool) = request.tools.iter_mut().find(|tool| tool.name == ANSWER)
         {

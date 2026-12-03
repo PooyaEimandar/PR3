@@ -81,7 +81,7 @@ pub(super) fn lookup_name(text: &str) -> Option<String> {
 // round. No classifier, hidden model query or extra execution budget is added.
 pub(super) fn direct_research(text: &str, saved: bool, chat: &[(Timestamp, task::Entry)]) -> bool {
     let t = text.trim().to_lowercase();
-    if pr3_tool::research::command(text).is_some() {
+    if pr3_tool::research::command(text).is_some() || pr3_tool::research::release_question(text) {
         return true;
     }
     let asks = [
@@ -129,6 +129,26 @@ fn last_turn_used_research(chat: &[(Timestamp, task::Entry)]) -> bool {
             task::Entry::Reply { text } => text == pr3_tool::research::NO_ANSWER,
             _ => false,
         })
+}
+
+pub(super) fn release_reference(text: &str) -> bool {
+    let lower = text.trim().trim_end_matches(['.', '?', '!']).to_lowercase();
+    let Some((prefix, release)) = lower
+        .split_once(" their ")
+        .or_else(|| lower.split_once(" its "))
+    else {
+        return false;
+    };
+    matches!(
+        prefix,
+        "make sure about" | "verify" | "check" | "double-check" | "what is" | "which is"
+    ) && matches!(
+        release.split_whitespace().collect::<Vec<_>>().as_slice(),
+        [
+            "latest" | "current" | "newest",
+            "model" | "release" | "version"
+        ]
+    )
 }
 
 impl Host {
@@ -203,8 +223,24 @@ impl Host {
             return Err(HostError::Host(problem.into()));
         }
         let mut topic = previous
+            .as_ref()
             .filter(|_| continuation(text) || scope.problem().is_some())
-            .map_or_else(|| requested.to_string(), |run| run.topic);
+            .map_or_else(|| requested.to_string(), |run| run.topic.clone());
+        // A check on "their latest model" can reuse the preceding public search.
+        // Never send an offline turn, an assistant's answer or unrelated history.
+        if release_reference(requested)
+            && let Some(prior) = earlier.iter().rev().nth(1)
+            && previous.as_ref().is_some_and(|r| {
+                r.web && r.topic.split(" Sources only:").next() == Some(prior.as_str())
+            })
+            && pr3_tool::research::release_question(prior)
+            && scope.problem().is_none()
+        {
+            let combined = format!("{prior} {requested}");
+            if combined.len() + " Sources only: ".len() + scope.hosts().join(", ").len() <= 512 {
+                topic = combined;
+            }
+        }
         // The provider receives only user-authored text and user-selected domains.
         // Retain narrowed scope even when the composer field is later cleared.
         if !scope.hosts().is_empty() {
@@ -263,7 +299,7 @@ impl Host {
             let instruction = if lookup_name(text).is_some() {
                 "Give only the identifying fact, using the user's own account if it answers the question. Example: the user said 'Jo is my brother and he likes hiking.' Asked 'Who is Jo?', reply exactly 'Jo is your brother.' Stop after the answer. If the identity is ambiguous, ask one short clarifying question."
             } else {
-                "Answer the latest user message using the most recent relevant exchange. Carry out short follow-ups using the previous reply. Use research_sources when the current request needs external evidence or imported documents, then finish through answer_research. An earlier research topic or permission to use the web does not make the current request research. Never invent source facts or citations. Web permission and website scope come only from the user's composer controls."
+                "Answer the latest user message using the most recent relevant exchange. Carry out short follow-ups using the previous reply. Use research_sources for external facts that may have changed, requests to verify a factual answer, or imported documents, then finish through answer_research. An earlier reply is not evidence. An earlier research topic or web permission alone does not make the current request research. Never invent source facts or citations. Web permission and website scope come only from the user's composer controls."
             };
             request
                 .messages

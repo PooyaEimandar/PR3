@@ -297,6 +297,80 @@ fn web_requires_composer_permission_and_uses_only_the_actual_message() {
     assert_eq!(search.0.lock().unwrap().len(), 1);
     assert!(!db.lock().unwrap().research(id).unwrap().unwrap().web);
 }
+
+#[test]
+fn release_questions_require_evidence_even_if_the_model_guesses() {
+    struct Guess;
+    impl Backend for Guess {
+        fn label(&self) -> String {
+            "unsupported release guess".into()
+        }
+        fn generate(
+            &self,
+            _: &InferenceRequest,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<Generation, String> {
+            Ok(Generation {
+                content: "An obsolete version is the latest.".into(),
+                ..Default::default()
+            })
+        }
+    }
+    let first = "How far are u from ChatGPT and their latest Dot?";
+    let followup = "Make sure about their latest model.";
+    for online in [false, true] {
+        let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+        let search = Arc::new(SearchLog::default());
+        let tools = pr3_tool::research::tools(db.clone(), None, Some(search.clone()));
+        let host = Host::new(Arc::new(Guess), tools)
+            .unwrap()
+            .with_tasks(db, 30)
+            .unwrap();
+        let controls = ChatControls {
+            web: online,
+            ..Default::default()
+        };
+        let (reply, events) = chat(&host, first, controls.clone());
+        assert_eq!(reply, pr3_tool::research::unverified_release(online));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Tool {name, success:true, ..} if name==SEARCH))
+        );
+        assert!(!events.iter().any(|e| matches!(e, TurnEvent::Token { .. })));
+        let (reply, _) = chat(
+            &host,
+            followup,
+            ChatControls {
+                web: true,
+                ..Default::default()
+            },
+        );
+        let expected = if online {
+            assert_eq!(reply, pr3_tool::research::unverified_release(true));
+            vec![first.to_owned(), format!("{first} {followup}")]
+        } else {
+            assert!(reply.contains("Which company or product"));
+            vec![]
+        };
+        assert_eq!(*search.0.lock().unwrap(), expected);
+    }
+    assert!(pr3_tool::research::release_question(
+        "Which is the newest version of Cedar?"
+    ));
+    for ordinary in [
+        "What time is it currently?",
+        "Rewrite my latest draft",
+        "What is your current model?",
+        "Which version is installed?",
+        "What was the first model released?",
+    ] {
+        assert!(
+            !pr3_tool::research::release_question(ordinary),
+            "{ordinary}"
+        );
+    }
+}
 #[test]
 fn inline_scope_is_validated_before_task_creation_and_survives_changed_questions() {
     let db = library();
