@@ -16,12 +16,20 @@ pub fn tools(library: Library) -> Vec<Box<dyn Tool>> {
     ]
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Inspection {
+    Identify,
+    Compare,
+    Referent,
+    PageTitle(u32),
+}
+
 /// Selection and inspection come from the host, outside model-supplied arguments.
 pub fn selected(
     library: Library,
     answer: bool,
     ids: Vec<i64>,
-    inspection: Option<&'static str>,
+    inspection: Option<Inspection>,
 ) -> Box<dyn Tool> {
     Box::new(Documents {
         library,
@@ -35,22 +43,92 @@ struct Documents {
     library: Library,
     answer: bool,
     ids: Vec<i64>,
-    inspection: Option<&'static str>,
+    inspection: Option<Inspection>,
 }
 // The host supplies the selection and inspection mode after validating the user's request.
 fn inspect(
     db: &SqliteMemory,
     ids: &[i64],
-    mode: &str,
+    mode: Inspection,
     sources: &mut Vec<String>,
 ) -> Result<String, String> {
+    if matches!(mode, Inspection::Referent | Inspection::PageTitle(_)) && ids.is_empty() {
+        return Ok(if mode == Inspection::Referent {
+            "What would you like me to identify? Attach a file or paste the text you mean."
+        } else {
+            "Which PDF do you mean? Attach it or select it in Files."
+        }
+        .into());
+    }
+    if let Inspection::PageTitle(page) = mode {
+        let [id] = ids else {
+            return Ok("Select one PDF so I can check the page title.".into());
+        };
+        let passages = db
+            .opening_passages(*id, Some(page))
+            .map_err(|e| e.to_string())?;
+        let mut lines = passages
+            .iter()
+            .flat_map(|p| {
+                p.text
+                    .lines()
+                    .enumerate()
+                    .map(move |(i, line)| (p, p.first_line + i, line.trim()))
+            })
+            .filter(|(_, _, line)| !line.is_empty());
+        // An explicit label is stronger than reading order. Unlabeled text is
+        // reported as an opening line, since extraction does not preserve typography.
+        let title = lines.clone().find_map(|(p, i, line)| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim().eq_ignore_ascii_case("title") && !value.trim().is_empty()).then_some((
+                p,
+                i,
+                value.trim(),
+            ))
+        });
+        let Some((p, number, line)) = title.or_else(|| lines.next()) else {
+            return Ok(format!(
+                "I couldn’t find selectable text on page {page} of the selected PDF."
+            ));
+        };
+        let label = if title.is_some() {
+            "Title"
+        } else {
+            "Opening text"
+        };
+        sources.push(p.source.clone());
+        return Ok(format!(
+            "{label} on page {page}: “{}”\n\n{} · page {page}, line {number} [{}]",
+            excerpt(line, 300),
+            plain(&p.name),
+            p.source
+        ));
+    }
     let docs = db.document_openings(ids).map_err(|e| e.to_string())?;
     if docs.is_empty() {
         return Ok(
             "Your document library is empty. Import a file in Documents to look it up.".into(),
         );
     }
-    let lead = if mode == "compare" {
+    if mode == Inspection::Referent
+        && let [doc] = docs.as_slice()
+    {
+        let p = &doc.passage;
+        let mut answer = format!("{} opens with:", plain(&p.name));
+        for part in db
+            .opening_passages(p.document, p.page)
+            .map_err(|e| e.to_string())?
+        {
+            answer.push_str(&format!(
+                "\n\n“{}” [{}]",
+                excerpt(part.text.trim(), 300),
+                part.source
+            ));
+            sources.push(part.source);
+        }
+        return Ok(answer);
+    }
+    let lead = if mode == Inspection::Compare {
         let [a, b] = docs.as_slice() else {
             return Ok(
                 "Select two files in Documents, then ask whether they are identical.".into(),
@@ -93,8 +171,15 @@ fn inspect(
             .replace("research:", "research∶")
             .replace(['[', ']', '*', '`', '<', '>'], " ")
     }
+    fn excerpt(text: &str, max: usize) -> String {
+        let mut clipped: String = text.chars().take(max).collect();
+        if clipped.len() < text.len() {
+            clipped.push('…');
+        }
+        plain(&clipped)
+    }
     let first = opening(&docs[0].passage.text);
-    let common = mode == "identify"
+    let common = mode == Inspection::Identify
         && docs.len() > 1
         && first.chars().count() <= 140
         && docs.iter().all(|d| opening(&d.passage.text) == first);
@@ -110,13 +195,9 @@ fn inspect(
             answer.push_str(&format!("\n\n- {name} [{}]", p.source));
         } else {
             let line = opening(&p.text);
-            let mut excerpt: String = line.chars().take(140).collect();
-            if excerpt.len() < line.len() {
-                excerpt.push('…');
-            }
             answer.push_str(&format!(
                 "\n\n- {name} — “{}” [{}]",
-                plain(&excerpt),
+                excerpt(line, 140),
                 p.source
             ));
         }
@@ -302,20 +383,20 @@ mod tests {
         let mut db = SqliteMemory::open_in_memory().unwrap();
         let mut sources = Vec::new();
         assert!(
-            inspect(&db, &[], "identify", &mut sources)
+            inspect(&db, &[], Inspection::Identify, &mut sources)
                 .unwrap()
                 .contains("empty")
         );
         db.import_document("old.pdf", "Form heading").unwrap();
         db.import_document("copy.pdf", "Form heading").unwrap();
-        let report = inspect(&db, &[], "compare", &mut sources).unwrap();
+        let report = inspect(&db, &[], Inspection::Compare, &mut sources).unwrap();
         assert!(report.contains("extracted text matches"));
         assert_eq!(sources.len(), 2);
         for n in 0..MAX_SELECTED_DOCUMENTS {
             db.import_document(&format!("{n}.txt"), "different heading")
                 .unwrap();
         }
-        for mode in ["identify", "compare"] {
+        for mode in [Inspection::Identify, Inspection::Compare] {
             sources.clear();
             assert!(
                 inspect(&db, &[], mode, &mut sources)
@@ -325,7 +406,7 @@ mod tests {
             assert!(sources.is_empty());
         }
         assert!(
-            inspect(&db, &[1, 3], "compare", &mut sources)
+            inspect(&db, &[1, 3], Inspection::Compare, &mut sources)
                 .unwrap()
                 .contains("extracted text differs")
         );

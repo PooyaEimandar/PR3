@@ -178,9 +178,12 @@ impl Host {
         let db = store
             .lock()
             .map_err(|_| HostError::Host("Research storage is unavailable".into()))?;
-        let scope = db
+        let run = db
             .research(request.session.0)
-            .map_err(|e| HostError::Host(e.to_string()))?
+            .map_err(|e| HostError::Host(e.to_string()))?;
+        let web = run.as_ref().is_some_and(|r| r.web);
+        let scope = run
+            .as_ref()
             .map(|r| {
                 pr3_tool::research_scope::SourceScope::from_user(
                     &r.topic,
@@ -190,7 +193,11 @@ impl Host {
                         .chain(std::iter::once(query)),
                 )
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .web_sources_only(
+                pr3_tool::research::web_followup(query)
+                    || (web && pr3_tool::research::ai_recommendation(query)),
+            );
         let sources = db
             .research_sources(request.session.0)
             .map_err(|e| HostError::Host(e.to_string()))?;
@@ -210,20 +217,12 @@ impl Host {
             .into_iter()
             .filter(|c| scope.allows_url(&c.url))
             .collect::<Vec<_>>();
-        let run = db
-            .research(request.session.0)
-            .map_err(|e| HostError::Host(e.to_string()))?;
-        let web = run.as_ref().is_some_and(|run| run.web);
         let fresh = run.as_ref().is_some_and(|run| run.searches == 0);
         let subject = pr3_tool::research::named_subject_request(
             run.as_ref().map(|run| run.topic.as_str()).unwrap_or(query),
             &earlier,
             query,
         );
-        let lookup = web
-            .then(|| chat::lookup_name(query))
-            .flatten()
-            .filter(|_| scope.problem().is_none());
         let question = pr3_tool::research::active_research_request(
             run.as_ref().map(|r| r.topic.as_str()).unwrap_or(query),
             &earlier,
@@ -232,13 +231,19 @@ impl Host {
         let question = pr3_tool::research::command(question)
             .map(|(topic, _)| topic)
             .unwrap_or(question);
+        let lookup = web
+            .then(|| chat::lookup_name(question))
+            .flatten()
+            .filter(|_| scope.problem().is_none());
         let release = pr3_tool::research::release_question(question);
         if !final_round
             && scope.problem().is_none()
             && run
                 .as_ref()
                 .is_some_and(|r| r.search_state == "pending" || (!r.web && r.searches == 0))
-            && let Some(terms) = lookup.as_deref().or_else(|| release.then_some(question))
+            && let Some(terms) = lookup.as_deref().or_else(|| {
+                (release || pr3_tool::research::ai_recommendation(question)).then_some(question)
+            })
         {
             // Local terms select passages. The provider only gets the authorized topic.
             request.tools.retain(|tool| tool.name == SEARCH);

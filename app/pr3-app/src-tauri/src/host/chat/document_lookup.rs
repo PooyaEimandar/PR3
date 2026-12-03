@@ -1,9 +1,10 @@
 //! Route questions about files to their imported snapshots; content questions use passage tools.
 use super::*;
+use pr3_tool::documents::Inspection;
 mod table;
 
 pub(crate) struct Lookup {
-    pub inspection: Option<&'static str>,
+    pub inspection: Option<Inspection>,
     pub ids: Vec<i64>,
     pub query: String,
     attachments: bool,
@@ -44,6 +45,32 @@ fn referenced_subject(question: &str) -> Option<&str> {
     matches!(preposition, "on" | "in" | "from" | "for" | "of").then_some(subject)
 }
 
+fn page_title(question: &str) -> Option<u32> {
+    let words: Vec<_> = question
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !words.iter().any(|w| matches!(*w, "title" | "heading")) {
+        return None;
+    }
+    words.windows(2).find_map(|w| match w {
+        ["first", "page"] | ["page", "one"] => Some(1),
+        ["page", n] => n.parse().ok(),
+        _ => None,
+    })
+}
+
+pub(super) fn bare_referent(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['?', '؟', '.', '!'])
+            .trim_end()
+            .to_lowercase()
+            .as_str(),
+        "what is this" | "what's this" | "what’s this" | "این چیه" | "این چیست"
+    )
+}
+
 impl Host {
     pub(in crate::host) fn document_lookup(
         &self,
@@ -53,7 +80,7 @@ impl Host {
     ) -> Result<Option<Lookup>, HostError> {
         let lower = text
             .trim()
-            .trim_end_matches(['?', '.', '!'])
+            .trim_end_matches(['?', '؟', '.', '!'])
             .trim_end()
             .to_lowercase();
         let prefix = lower.strip_prefix("search my documents:");
@@ -72,7 +99,7 @@ impl Host {
             | "what documents do i have"
             | "list my documents"
             | "list my files"
-            | "identify these" => Some("identify"),
+            | "identify these" => Some(Inspection::Identify),
             "are these identical"
             | "are they identical"
             | "are they the same"
@@ -81,9 +108,17 @@ impl Host {
             | "are these duplicates"
             | "are they duplicates"
             | "are these exact duplicates"
-            | "are these byte-for-byte identical" => Some("compare"),
-            _ => None,
+            | "are these byte-for-byte identical" => Some(Inspection::Compare),
+            "what is this file" | "what is this document" | "what is this pdf" => {
+                Some(Inspection::Referent)
+            }
+            _ if bare_referent(q) => Some(Inspection::Referent),
+            _ => page_title(q).map(Inspection::PageTitle),
         };
+        let file_reference = matches!(
+            inspection,
+            Some(Inspection::Referent | Inspection::PageTitle(_))
+        );
         let followup = matches!(
             q,
             "what should i attach" | "what do i need to attach" | "what should i include"
@@ -139,10 +174,11 @@ impl Host {
             .any(|w| matches!(w, "documents" | "files" | "forms"));
         let explicit =
             prefix.is_some() || (named && subject.is_none()) || !controls.document_ids.is_empty();
-        if !explicit && previous.is_none() {
+        if !explicit && previous.is_none() && !file_reference {
             return Ok(None);
         }
         let said = tasks.said(session);
+        let prior_file_turn = previous.is_some();
         let previous = previous.map(<[_]>::to_vec);
         drop(tasks);
         let run = self.research_state(session)?;
@@ -153,7 +189,9 @@ impl Host {
             )
             .restricted()
         {
-            if !controls.document_ids.is_empty() {
+            if !controls.document_ids.is_empty()
+                || (file_reference && !bare_referent(q) && q.contains("pdf"))
+            {
                 return Err(HostError::Host("This chat has a website restriction. Start a new chat to search selected files.".into()));
             }
             return Ok(None);
@@ -164,7 +202,7 @@ impl Host {
         if ids.is_empty()
             && prefix.is_none()
             && (answering_group || subject.is_some() || !q.contains("my "))
-            && let Some(refs) = previous
+            && (previous.is_some() || file_reference)
         {
             let Some(store) = &self.research_store else {
                 return Ok(None);
@@ -182,7 +220,8 @@ impl Host {
                 ids = saved.document_ids;
             }
             // Older and library-wide turns can still continue from their verified citations.
-            if ids.is_empty() && refs.is_empty() {
+            let refs = previous.unwrap_or_default();
+            if ids.is_empty() && refs.is_empty() && !file_reference {
                 return Ok(None);
             }
             if ids.is_empty() {
@@ -200,6 +239,16 @@ impl Host {
                     }
                 }
             }
+        }
+        if inspection == Some(Inspection::Referent)
+            && ids.is_empty()
+            && !prior_file_turn
+            && !explicit
+            && said.len() > 1
+            && bare_referent(q)
+        {
+            // The referent may be the preceding ordinary conversation.
+            return Ok(None);
         }
         let subject = subject.unwrap_or(q);
         let field = ["what is ", "what's ", "what’s "]

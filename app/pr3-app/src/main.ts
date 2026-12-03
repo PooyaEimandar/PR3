@@ -283,7 +283,10 @@ const toolLines = new ResizeObserver((lines) => {
 
 const memoryChoices = new Set<HTMLButtonElement>();
 function toolNode(t: { name: string; arguments: string; output: string; success: boolean }, taskId: number | null = currentTask): HTMLElement {
-  if (t.name === "search_documents" && t.success && !t.output.startsWith("[")) return el("div", "Checked your document library.", "msg tool");
+  if (t.name === "search_documents" || t.name === "answer_documents") {
+    const status = t.name === "search_documents" ? "Checked your document library." : "Checked the quoted passages.";
+    return el("div", t.success ? status : t.output, t.success ? "msg tool" : "msg tool failed");
+  }
   if (t.name === "recall" && t.success) {
     const details = el("details", undefined, "msg tool");
     details.append(el("summary", "Checked conversation and memory"), el("pre", t.output));

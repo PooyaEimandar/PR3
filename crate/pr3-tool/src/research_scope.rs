@@ -6,6 +6,7 @@ use url::Url;
 #[derive(Clone, Debug, Default)]
 pub struct SourceScope {
     hosts: Vec<String>,
+    web_only: bool,
     problem: Option<String>,
 }
 impl SourceScope {
@@ -60,10 +61,12 @@ impl SourceScope {
             let tail = &topic[at + "sources only:".len()..];
             match parse_hosts(tail) {
                 Ok(hosts) => Self {
+                    web_only: false,
                     hosts,
                     problem: None,
                 },
                 Err(problem) => Self {
+                    web_only: false,
                     hosts: vec![],
                     problem: Some(problem),
                 },
@@ -75,7 +78,7 @@ impl SourceScope {
                 .split(|c: char| !c.is_alphanumeric())
                 .any(|w| matches!(w, "only" | "exclusively"))
         {
-            Self { hosts: vec![], problem: Some("To limit research to official sources, choose their websites in the research dialog, or start a new task ending with Sources only: example.org. PR3 cannot verify official status from a search result's title or snippet.".into()) }
+            Self { web_only:false, hosts: vec![], problem: Some("To limit research to official sources, choose their websites in the research dialog, or start a new task ending with Sources only: example.org. PR3 cannot verify official status from a search result's title or snippet.".into()) }
         } else {
             Self::default()
         }
@@ -92,12 +95,18 @@ impl SourceScope {
     pub fn allows_url(&self, url: &str) -> bool {
         self.problem.is_none() && (self.hosts.is_empty() || url_in_scope(url, &self.hosts))
     }
+    pub fn web_sources_only(mut self, required: bool) -> Self {
+        self.web_only = required;
+        self
+    }
+    pub fn allows_documents(&self) -> bool {
+        !self.web_only && !self.restricted()
+    }
     pub fn allows_evidence(&self, source: &Evidence) -> bool {
-        if !self.restricted() {
-            return true;
+        if source.document.is_some() {
+            return self.allows_documents();
         }
-        source.document.is_none()
-            && self.allows_url(source.location.split(" · part ").next().unwrap_or_default())
+        self.allows_url(source.location.split(" · part ").next().unwrap_or_default())
     }
 }
 fn host_within(host: &str, allowed: &str) -> bool {

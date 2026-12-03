@@ -1380,11 +1380,51 @@ impl Host {
         let mut document_hits: Option<Vec<String>> = None;
         let mut document_citations = None;
         research_turn |= controls.is_none() && self.tasks()?.has_research_sources(session);
-        let mut research_answer = if research_turn
+        let mut research_answer = if research_turn && pr3_tool::research::web_followup(utterance) {
+            let run = self.research_state(session)?;
+            let persian = utterance
+                .chars()
+                .any(|c| ('\u{0600}'..='\u{06ff}').contains(&c));
+            if run.as_ref().is_none_or(|r| !r.web) {
+                Some(
+                    if persian {
+                        "برای جست‌وجو در اینترنت، گزینهٔ Web را روشن کنید و دوباره بپرسید."
+                    } else {
+                        "Turn on Web to search the internet, then ask again."
+                    }
+                    .into(),
+                )
+            } else if self
+                .tasks()?
+                .said(session)
+                .iter()
+                .rev()
+                .nth(1)
+                .and_then(|q| chat::lookup_name(q))
+                .is_none()
+            {
+                Some(
+                    if persian {
+                        "دربارهٔ چه شخص یا موضوعی در اینترنت جست‌وجو کنم؟"
+                    } else {
+                        "Who or what should I search for on the web?"
+                    }
+                    .into(),
+                )
+            } else {
+                None
+            }
+        } else if research_turn
+            && let Some(answer) =
+                chat::comparison_clarification(utterance, controls.as_ref().is_some_and(|c| c.web))
+        {
+            Some(answer)
+        } else if research_turn
             && chat::release_reference(utterance)
             && self.research_state(session)?.is_some_and(|r| {
                 r.web && r.topic.split(" Sources only:").next() == Some(utterance.trim())
-            }) {
+            })
+        {
             Some("Which company or product should I check for the latest release?".to_string())
         } else {
             None
@@ -1531,9 +1571,10 @@ impl Host {
                             if !research_turn
                                 && documents.is_none()
                                 && let Some(controls) = &controls
-                                && g.tool_calls
-                                    .iter()
-                                    .any(|c| pr3_tool::research::is_tool(&c.name))
+                                && g.tool_calls.iter().any(|c| {
+                                    pr3_tool::research::is_tool(&c.name)
+                                        && offered_research_tools.contains(&c.name)
+                                })
                             {
                                 self.prepare_chat_research(session, utterance, controls)?;
                                 research_turn = true;

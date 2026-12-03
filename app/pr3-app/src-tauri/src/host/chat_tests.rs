@@ -39,6 +39,23 @@ impl Backend for ChatModel {
                 ..Generation::default()
             });
         }
+        if text == "What is this?" {
+            assert!(r.tools.is_empty());
+            assert!(
+                r.messages
+                    .iter()
+                    .any(|m| m.role == Role::Assistant && m.content == "Hello!")
+            );
+            assert!(
+                !r.messages
+                    .iter()
+                    .any(|m| m.content.contains("private invoice"))
+            );
+            return Ok(Generation {
+                content: "A greeting.".into(),
+                ..Generation::default()
+            });
+        }
         if text == "Repeat the greeting" {
             assert!(
                 r.messages
@@ -626,4 +643,127 @@ fn only_standalone_names_qualify_for_direct_web_lookup() {
     ] {
         assert!(chat::lookup_name(other).is_none(), "{other}");
     }
+}
+
+#[test]
+fn bare_this_after_a_topic_change_refers_to_the_chat() {
+    let db = library();
+    db.lock()
+        .unwrap()
+        .import_document("invoice.pdf", "A private invoice")
+        .unwrap();
+    let mut tools = pr3_tool::documents::tools(db.clone());
+    tools.extend(pr3_tool::research::tools(db.clone(), None, None));
+    let host = Host::new(
+        Arc::new(ChatModel {
+            db: db.clone(),
+            mixed: false,
+            calls: Default::default(),
+        }),
+        tools,
+    )
+    .unwrap()
+    .with_tasks(db, 30)
+    .unwrap();
+    assert!(
+        chat(
+            &host,
+            "What is this?",
+            ChatControls {
+                document_ids: vec![2],
+                ..Default::default()
+            }
+        )
+        .0
+        .contains("private invoice")
+    );
+    chat(&host, "Hello", ChatControls::default());
+    let (reply, events) = chat(&host, "What is this?", ChatControls::default());
+    assert_eq!(reply, "A greeting.");
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::Tool { .. }))
+    );
+}
+
+#[test]
+fn persian_web_followup_searches_the_named_person_and_cites_a_web_page() {
+    const NAME: &str = "مینا پارسا";
+    const FACT: &str = "مینا پارسا پژوهشگر زبان است.";
+    struct Profile;
+    impl pr3_tool::research::SearchWeb for Profile {
+        fn search(&self, topic: &str) -> Result<Vec<pr3_tool::research::SearchHit>, String> {
+            assert_eq!(topic, NAME);
+            Ok(vec![pr3_tool::research::SearchHit {
+                url: "https://example.org/profile".into(),
+                title: NAME.into(),
+                snippet: "preview".into(),
+            }])
+        }
+    }
+    impl pr3_tool::web::Fetch for Profile {
+        fn fetch(&self, url: &str) -> Result<pr3_tool::web::Fetched, String> {
+            Ok(pr3_tool::web::Fetched {
+                url: url.into(),
+                media_type: "text/plain".into(),
+                body: FACT.as_bytes().into(),
+            })
+        }
+    }
+    let db = library();
+    db.lock()
+        .unwrap()
+        .import_document("unrelated.pdf", "Feature-by-feature regulatory opinion")
+        .unwrap();
+    let first = Host::new(
+        Arc::new(MockBackend::default()),
+        pr3_tool::documents::tools(db.clone()),
+    )
+    .unwrap()
+    .with_tasks(db.clone(), 30)
+    .unwrap();
+    chat(&first, "مینا پارسا کی هست؟", ChatControls::default());
+    let task = first.current_task().unwrap().unwrap().card.id;
+    drop(first);
+    let model = Arc::new(ChatModel {
+        db: db.clone(),
+        mixed: false,
+        calls: Default::default(),
+    });
+    let h = Host::new(
+        model,
+        pr3_tool::research::tools(db.clone(), Some(Arc::new(Profile)), Some(Arc::new(Profile))),
+    )
+    .unwrap()
+    .with_tasks(db, 30)
+    .unwrap();
+    h.continue_task(SessionId(task)).unwrap();
+    let (reply, events) = chat(
+        &h,
+        "اینترنت را جستجو کن",
+        ChatControls {
+            web: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        reply.contains(FACT)
+            && reply.contains("https://example.org/profile")
+            && !reply.contains("regulatory"),
+        "{reply}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e,TurnEvent::Tool{name,success:true,..} if name==READ))
+    );
+    let (reply, _) = chat(
+        &h,
+        "بهترین هوش مصنوعی عرب زبان چیست؟",
+        ChatControls::default(),
+    );
+    assert!(reply.contains("گویش") && !reply.contains("Gemini"));
+    let (reply, _) = chat(&h, "اینترنت را جستجو کن", ChatControls::default());
+    assert!(reply.contains("Web") && !reply.contains("regulatory"));
 }

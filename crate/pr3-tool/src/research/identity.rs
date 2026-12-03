@@ -9,11 +9,43 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn persian_name(text: &str) -> Option<String> {
+    let question = text.trim().trim_end_matches(['؟', '?', '.']).trim();
+    let name = [" کی هست", " کیه", " کیست", " چه کسی است"]
+        .iter()
+        .find_map(|suffix| question.strip_suffix(suffix))?;
+    let parts: Vec<_> = name.split_whitespace().collect();
+    ((2..=4).contains(&parts.len())
+        && parts.iter().all(|p| {
+            !matches!(
+                *p,
+                "من" | "ما"
+                    | "تو"
+                    | "شما"
+                    | "این"
+                    | "اون"
+                    | "آن"
+                    | "یک"
+                    | "دوست"
+                    | "برادر"
+                    | "خواهر"
+                    | "پدر"
+                    | "مادر"
+            ) && p.chars().all(|c| {
+                (c.is_alphabetic() && ('\u{0600}'..='\u{06ff}').contains(&c)) || c == '\u{200c}'
+            })
+        }))
+    .then(|| parts.join(" "))
+}
+
 pub(super) fn subject(request: &str) -> Option<String> {
     let request = request.trim();
     let request = super::command(request)
         .map(|(topic, _)| topic)
         .unwrap_or(request);
+    if let Some(name) = persian_name(request) {
+        return Some(name);
+    }
     if !request.to_lowercase().starts_with("who is ") {
         return None;
     }
@@ -86,6 +118,16 @@ pub(super) fn active_request<'a>(
             "continue" | "continue please" | "resume" | "go on" | "retry" | "try again"
         )
     };
+    if super::web_followup(current) {
+        let mut prior = earlier.iter().rev();
+        if earlier.last().is_some_and(|s| s == current) {
+            prior.next();
+        }
+        return prior
+            .next()
+            .filter(|s| subject(s).is_some())
+            .map_or(topic, String::as_str);
+    }
     if continuation(current) {
         earlier
             .iter()

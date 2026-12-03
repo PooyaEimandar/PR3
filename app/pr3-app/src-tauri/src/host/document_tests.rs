@@ -303,3 +303,70 @@ fn selected_form_followups_keep_uncited_files_and_exclude_other_forms_after_rest
         .contains("(mock model)")
     );
 }
+
+#[test]
+fn attached_referent_and_page_title_stay_in_the_selected_pdf() {
+    let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+    {
+        let mut db = db.lock().unwrap();
+        db.import_document("other.pdf", "Title: Unrelated brochure")
+            .unwrap();
+        db.import_document("brief.pdf", "Title: Request for counsel\nLegal team\x0cFeature-by-feature regulatory opinion\x0c\x0cAppendix").unwrap();
+    }
+    let model = Arc::new(SourceModel {
+        calls: AtomicUsize::new(0),
+        forged: true,
+        source: String::new(),
+    });
+    let host = Host::new(model.clone(), pr3_tool::documents::tools(db.clone()))
+        .unwrap()
+        .with_tasks(db, 30)
+        .unwrap();
+    let ask = |q: &str, ids: &[i64]| {
+        let actions = tauri::async_runtime::block_on(host.send_chat(
+            q.into(),
+            chat::ChatControls {
+                document_ids: ids.to_vec(),
+                ..Default::default()
+            },
+            0,
+            |_| {},
+        ))
+        .unwrap();
+        actions
+            .into_iter()
+            .find_map(|a| {
+                if let Action::Reply { content, .. } = a {
+                    Some(content)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    assert!(ask("What is this?", &[]).contains("Attach a file"));
+    let identified = ask("What is this?", &[2]);
+    assert!(
+        identified.contains("brief.pdf")
+            && identified.contains("Request for counsel")
+            && !identified.contains("other.pdf")
+    );
+    let title = ask("What is the title on page 1 of the attached PDF?", &[]);
+    assert!(
+        title.contains("Request for counsel")
+            && title.contains("page 1, line 1")
+            && title.contains("[document:2:"),
+        "{title}"
+    );
+    assert!(!title.contains("regulatory opinion"));
+    assert!(
+        ask("What is the heading on page 2?", &[])
+            .contains("Feature-by-feature regulatory opinion")
+    );
+    assert!(
+        ask("What is the title on page 3?", &[])
+            .contains("couldn’t find selectable text on page 3")
+    );
+    assert!(ask("What is the title on page 9?", &[1, 2]).contains("Select one PDF"));
+    assert_eq!(model.calls.load(Ordering::SeqCst), 0);
+}

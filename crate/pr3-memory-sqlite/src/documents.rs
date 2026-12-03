@@ -278,6 +278,27 @@ impl SqliteMemory {
         Ok(rows)
     }
 
+    /// The first passages of one physical PDF page, or the opening of a text document.
+    pub fn opening_passages(
+        &self,
+        id: i64,
+        page: Option<u32>,
+    ) -> Result<Vec<Passage>, MemoryError> {
+        let selection = selection_json(&[id])?;
+        self.check_active_ids(&[id], &selection)?;
+        self.conn
+            .prepare_cached(
+                "SELECT p.document,p.ordinal,d.name,p.first_line,p.last_line,p.text,p.page
+            FROM document_passages p JOIN documents d ON d.id=p.document
+            WHERE p.document=?1 AND p.page IS ?2 ORDER BY p.ordinal LIMIT 3",
+            )
+            .map_err(error)?
+            .query_map(params![id, page], passage_row)
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)
+    }
+
     fn check_active_ids(&self, ids: &[i64], selection: &str) -> Result<(), MemoryError> {
         let count: i64 = self
             .conn

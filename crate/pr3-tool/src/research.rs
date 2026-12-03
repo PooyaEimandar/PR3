@@ -39,6 +39,42 @@ pub fn command(text: &str) -> Option<(&str, bool)> {
     }
     None
 }
+/// A request for a medium without a subject. Resolve it from the user's
+/// immediately preceding public lookup, never from tool output or a file.
+pub fn web_followup(text: &str) -> bool {
+    let text = text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '؟'])
+        .to_lowercase();
+    matches!(
+        text.trim(),
+        "search the internet"
+            | "search the web"
+            | "search online"
+            | "look it up online"
+            | "اینترنت را جستجو کن"
+            | "اینترنت را جست‌وجو کن"
+            | "در اینترنت جستجو کن"
+            | "در اینترنت جست‌وجو کن"
+            | "توی اینترنت سرچ کن"
+            | "در وب جستجو کن"
+    )
+}
+
+pub fn ai_recommendation(text: &str) -> bool {
+    let text = text.to_lowercase();
+    (text.contains("بهترین") && (text.contains("هوش مصنوعی") || text.contains("مدل زبانی")))
+        || (text.split_whitespace().any(|w| w == "best")
+            && (text
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == "ai")
+                || text.contains("language model")))
+}
+
+pub fn persian_name(text: &str) -> Option<String> {
+    identity::persian_name(text)
+}
+
 pub fn is_tool(name: &str) -> bool {
     matches!(name, SEARCH | READ | ANSWER)
 }
@@ -153,6 +189,9 @@ fn source_scope(run: &Research, ctx: &ToolContext) -> SourceScope {
             .map(String::as_str)
             .chain(std::iter::once(ctx.utterance.as_str())),
     )
+    .web_sources_only(
+        web_followup(&ctx.utterance) || (run.web && ai_recommendation(&ctx.utterance)),
+    )
 }
 pub fn tools(
     library: Library,
@@ -257,7 +296,7 @@ impl ResearchTool {
                 .library
                 .lock()
                 .map_err(|_| "Research storage is unavailable")?;
-            let local = if scope.restricted() {
+            let local = if !scope.allows_documents() {
                 Vec::new()
             } else {
                 db.search_documents(query)
@@ -1072,6 +1111,37 @@ mod tests {
     }
     fn report(source: &str, quote: &str) -> Value {
         json!({"findings":[{"text":"The price is stated in the source.","citations":[{"source":source,"quote":quote}]}],"gaps":""})
+    }
+    #[test]
+    fn internet_only_turn_cannot_read_or_cite_a_previously_saved_local_source() {
+        let db = db(false);
+        let tools = tools(db.clone(), None, None);
+        let result = invoke(&tools, SEARCH, json!({"query":"private price"}), 1);
+        let local = result.sources[0].clone();
+        db.lock()
+            .unwrap()
+            .configure_chat_research(1, "مینا پارسا", true)
+            .unwrap();
+        let mut ctx = context(1);
+        ctx.utterance = "اینترنت را جستجو کن".into();
+        ctx.earlier = vec!["مینا پارسا کیست؟".into(), ctx.utterance.clone()];
+        for (tool, args) in [
+            (READ, json!({"source":local})),
+            (ANSWER, report(&local, "The private price is 25.")),
+        ] {
+            let out = tools
+                .iter()
+                .find(|t| t.spec().name == tool)
+                .unwrap()
+                .run_with_sources(args.as_object().unwrap(), &ctx);
+            assert!(out.result.is_err() && out.sources.is_empty());
+        }
+        let out = tools
+            .iter()
+            .find(|t| t.spec().name == SEARCH)
+            .unwrap()
+            .run_with_sources(json!({"query":"private price"}).as_object().unwrap(), &ctx);
+        assert!(out.sources.is_empty() && !out.result.unwrap().contains("PRIVATE-CODE"));
     }
     #[test]
     fn website_restrictions_cover_search_cached_sources_citations_and_redirects() {

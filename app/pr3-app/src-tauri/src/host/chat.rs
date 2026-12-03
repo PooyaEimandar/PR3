@@ -51,6 +51,9 @@ pub(super) fn lookup_name(text: &str) -> Option<String> {
     let question = pr3_tool::research::command(text)
         .map_or(text, |(topic, _)| topic)
         .trim();
+    if let Some(name) = pr3_tool::research::persian_name(question) {
+        return Some(name);
+    }
     let words = question
         .trim_end_matches('?')
         .split_whitespace()
@@ -81,7 +84,11 @@ pub(super) fn lookup_name(text: &str) -> Option<String> {
 // round. No classifier, hidden model query or extra execution budget is added.
 pub(super) fn direct_research(text: &str, saved: bool, chat: &[(Timestamp, task::Entry)]) -> bool {
     let t = text.trim().to_lowercase();
-    if pr3_tool::research::command(text).is_some() || pr3_tool::research::release_question(text) {
+    if pr3_tool::research::web_followup(text)
+        || pr3_tool::research::ai_recommendation(text)
+        || pr3_tool::research::command(text).is_some()
+        || pr3_tool::research::release_question(text)
+    {
         return true;
     }
     let asks = [
@@ -149,6 +156,54 @@ pub(super) fn release_reference(text: &str) -> bool {
             "model" | "release" | "version"
         ]
     )
+}
+
+/// Ask for the missing comparison criterion without inventing a ranking.
+pub(super) fn comparison_clarification(text: &str, web: bool) -> Option<String> {
+    if !pr3_tool::research::ai_recommendation(text) {
+        return None;
+    }
+    let persian = text.contains("بهترین");
+    let lower = text.to_lowercase();
+    let specified = [
+        "نوشتن",
+        "ترجمه",
+        "مکالمه",
+        "کدنویسی",
+        "ترجمان",
+        "benchmark",
+        "translation",
+        "coding",
+        "speech",
+        "writing",
+        "conversation",
+    ]
+    .iter()
+    .any(|p| lower.contains(p));
+    if specified && web {
+        return None;
+    }
+    let mut answer = if specified {
+        String::new()
+    } else if persian {
+        "برای چه کاری می‌خواهید: ترجمه، مکالمه یا نوشتن؟".into()
+    } else {
+        "Which task matters most to you: translation, conversation, or writing?".into()
+    };
+    if !specified && text.contains("عرب") {
+        answer.push_str(" عربی معیار یا کدام گویش؟");
+    }
+    if !web {
+        if !answer.is_empty() {
+            answer.push(' ');
+        }
+        answer.push_str(if persian {
+            "برای مقایسه با شواهد به‌روز، Web را روشن کنید یا یک ارزیابی مرتبط را پیوست کنید."
+        } else {
+            "For a current comparison, turn on Web or attach a relevant evaluation."
+        });
+    }
+    Some(answer)
 }
 
 impl Host {
@@ -226,6 +281,17 @@ impl Host {
             .as_ref()
             .filter(|_| continuation(text) || scope.problem().is_some())
             .map_or_else(|| requested.to_string(), |run| run.topic.clone());
+        if pr3_tool::research::web_followup(text)
+            && let Some(name) = earlier
+                .iter()
+                .rev()
+                .nth(1)
+                .and_then(|prior| lookup_name(prior))
+        {
+            // Send the explicitly referenced name only. The previous reply, files
+            // and other messages never become part of the provider query.
+            topic = name;
+        }
         // A check on "their latest model" can reuse the preceding public search.
         // Never send an offline turn, an assistant's answer or unrelated history.
         if release_reference(requested)
@@ -263,6 +329,38 @@ impl Host {
         request: &mut InferenceRequest,
         text: &str,
     ) -> Result<(), HostError> {
+        if document_lookup::bare_referent(text) {
+            // File selections were resolved before discovery. The visible last
+            // exchange is the only implicit referent left, including after restart.
+            let tasks = self.tasks()?;
+            let mut previous = tasks
+                .chat_entries(request.session)
+                .iter()
+                .rev()
+                .skip(1)
+                .take_while(|(_, entry)| !matches!(entry, task::Entry::User { .. }));
+            let reply = previous.find_map(|(_, entry)| match entry {
+                task::Entry::Reply { text } => Some(text),
+                _ => None,
+            });
+            request.tools.clear();
+            request.messages.clear();
+            if let Some(question) = tasks.said(request.session).iter().rev().nth(1) {
+                request
+                    .messages
+                    .push(Message::new(Role::User, question.clone(), now()));
+            }
+            if let Some(reply) = reply {
+                request
+                    .messages
+                    .push(Message::new(Role::Assistant, reply.clone(), now()));
+            }
+            request
+                .messages
+                .push(Message::new(Role::User, text.into(), now()));
+            request.messages.push(Message::new(Role::System, "Explain the referent in the preceding exchange. If it is unclear, ask what the user means.".into(), now()));
+            return Ok(());
+        }
         // Don't present old source reports as ordinary assistant knowledge. A
         // follow-up can select research_sources and regain this task's evidence.
         if self.research_state(request.session)?.is_some()
