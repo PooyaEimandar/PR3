@@ -130,6 +130,9 @@ pub enum Entry {
 pub struct Step {
     /// Milliseconds since the epoch.
     pub at: u64,
+    /// Elapsed time between this reply and the user message that started its turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_ms: Option<u64>,
     #[serde(flatten)]
     pub entry: Entry,
     /// The runtime's result for this exchange, reconstructed from tool records.
@@ -683,6 +686,29 @@ impl Tasks {
             .collect()
     }
 
+    pub(super) fn chat_entries(&self, id: SessionId) -> &[(Timestamp, Entry)] {
+        self.get(id).map_or(&[], |task| task.chat.as_slice())
+    }
+
+    /// Plain user/reply pairs, newest first. Never promote a tool-assisted answer
+    /// into ordinary chat context, even after restore has dropped the tool messages.
+    pub(super) fn plain_exchanges(&self, id: SessionId) -> impl Iterator<Item = (&str, &str)> {
+        let mut reply = None;
+        self.chat_entries(id)
+            .iter()
+            .rev()
+            .filter_map(move |(_, entry)| {
+                match entry {
+                    Entry::Reply { text } => reply = Some(text.as_str()),
+                    Entry::User { text } => {
+                        return reply.take().map(|answer| (text.as_str(), answer));
+                    }
+                    Entry::Tool { .. } | Entry::Failed { .. } => reply = None,
+                }
+                None
+            })
+    }
+
     /// What the user wrote in task `id`, oldest first and in their own words: the links in
     /// it are the ones PR3 may read (docs RFC-002).
     pub fn said(&self, id: SessionId) -> Vec<String> {
@@ -874,10 +900,12 @@ impl Tasks {
             chat: task
                 .chat
                 .iter()
-                .map(|(at, entry)| {
+                .enumerate()
+                .map(|(i, (at, entry))| {
                     results.record(entry);
                     Step {
                         at: at.0,
+                        response_ms: response_ms(&task.chat[..=i]),
                         entry: entry.clone(),
                         result: matches!(entry, Entry::Reply { .. } | Entry::Failed { .. })
                             .then(|| results.line()),
@@ -891,6 +919,13 @@ impl Tasks {
         self.get(id).map(|task| match self.store.problem(id) {
             Some(problem) => format!("{} · {problem}", task.results().line()),
             None => task.results().line(),
+        })
+    }
+
+    pub fn result_event(&self, id: SessionId) -> Option<TurnEvent> {
+        Some(TurnEvent::Result {
+            text: self.result_line(id)?,
+            response_ms: self.get(id).and_then(|task| response_ms(&task.chat)),
         })
     }
 
@@ -1618,6 +1653,21 @@ fn opening(task: &Task) -> Option<&str> {
     })
 }
 
+/// Use the same stored timestamps in live chat and in reopened conversations.
+fn response_ms(chat: &[(Timestamp, Entry)]) -> Option<u64> {
+    let ((finished, Entry::Reply { .. }), earlier) = chat.split_last()? else {
+        return None;
+    };
+    let (started, Entry::User { .. }) = earlier
+        .iter()
+        .rev()
+        .find(|(_, entry)| !matches!(entry, Entry::Tool { .. }))?
+    else {
+        return None;
+    };
+    finished.0.checked_sub(started.0)
+}
+
 /// An answered exchange: the chat step it ends at, and when each side was said and what.
 type Exchange<'a> = (usize, (Timestamp, &'a str), (Timestamp, &'a str));
 
@@ -2134,9 +2184,17 @@ mod tests {
                 success: true,
                 output: "6".to_string(),
             },
-            at(21),
+            Timestamp(at(21).0 + 400),
         );
-        tasks.end(child, Ok("6".to_string()), at(21));
+        let finished = Timestamp(at(21).0 + 1234);
+        tasks.end(child, Ok("6".to_string()), finished);
+        assert!(matches!(
+            tasks.result_event(child),
+            Some(TurnEvent::Result {
+                response_ms: Some(1234),
+                ..
+            })
+        ));
         drop(tasks);
 
         // Within the follow-up window: the conversation is back on the last task, and a
@@ -2154,7 +2212,9 @@ mod tests {
             ["user: And 3+3?", "calculate: 6", "reply: 6"]
         );
         // Each step keeps when it happened, for the time and day the chat shows.
-        assert!(current.chat.iter().all(|step| step.at == at(21).0));
+        assert_eq!(current.chat[2].at, finished.0);
+        let timings: Vec<_> = current.chat.iter().map(|step| step.response_ms).collect();
+        assert_eq!(timings, [None, None, Some(1234)]);
         assert_eq!(
             serde_json::to_value(&current.chat[0]).unwrap(),
             serde_json::json!({"at": at(21).0, "type": "user", "text": "And 3+3?"})

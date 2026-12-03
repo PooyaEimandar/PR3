@@ -1,0 +1,155 @@
+{
+  "date": "2026-12-01",
+  "purpose": "Timing from submission to completed cited answer for a standalone online name lookup through the chat composer.",
+  "baseline": "Rust main 1d41a2b plus existing uncommitted chat footer and the benchmark composer entry point.",
+  "candidate": "Same checkout with full-name lookup routing and required retrieval proposals.",
+  "environment": {
+    "host": "arm64 macOS 27.2.1",
+    "backend": "llama.cpp CPU, GGML_METAL_DEVICES=0",
+    "build": "cargo dev profile",
+    "seed": 1,
+    "model_load": "excluded",
+    "web": "fixed search and page adapters, no network delay",
+    "storage": "fresh SQLite database per run",
+    "thermal_and_power": "uncontrolled"
+  },
+  "interpretation": "Single runs per configuration. Fastest and slowest here describe these fixtures only. The synthetic pages exercise retrieval and are not biographical sources. Android latency, live provider time and latency percentiles were not measured.",
+  "models": {
+    "4B": "Qwen3.5-4B-Q4_K_M.gguf",
+    "2B": "Qwen3.5-2B-Q4_K_M.gguf"
+  },
+  "question": "Who is Pooya Eimandar?",
+  "research_controls": {
+    "web": true,
+    "websites": ""
+  },
+  "fixtures": {
+    "one_matching_profile": [
+      {
+        "url": "https://fixture.example/profile",
+        "title": "Pooya Eimandar | Author profile",
+        "snippet": "An author profile for Pooya Eimandar.",
+        "text": "Pooya Eimandar is a software engineer and author who writes about Rust and real-time graphics."
+      },
+      {
+        "url": "https://fixture.example/other",
+        "title": "Alex Emerson",
+        "snippet": "Another author.",
+        "text": "Alex Emerson is an illustrator."
+      }
+    ],
+    "two_matching_profiles": [
+      {
+        "url": "https://fixture.example/second-profile",
+        "title": "Pooya Eimandar | Speaker profile",
+        "snippet": "Conference speaker biography.",
+        "text": "Pooya Eimandar is a conference speaker who teaches graphics programming."
+      },
+      {
+        "url": "https://fixture.example/profile",
+        "title": "Pooya Eimandar | Author profile",
+        "snippet": "An author profile for Pooya Eimandar.",
+        "text": "Pooya Eimandar is a software engineer and author who writes about Rust and real-time graphics."
+      },
+      {
+        "url": "https://fixture.example/other",
+        "title": "Alex Emerson",
+        "snippet": "Another author.",
+        "text": "Alex Emerson is an illustrator."
+      }
+    ]
+  },
+  "runs": [
+    {
+      "revision": "baseline",
+      "model": "4B",
+      "fixture": "one_matching_profile",
+      "completed_seconds": 58.318,
+      "model_generations": 3,
+      "model_round_ms": [
+        9108,
+        15020,
+        34180
+      ],
+      "tools": [
+        "research_sources",
+        "read_research_source",
+        "answer_research"
+      ],
+      "fetched_urls": [
+        "https://fixture.example/profile"
+      ],
+      "cited_quotations": [
+        "Pooya Eimandar is a software engineer and author who writes about Rust and real-time graphics."
+      ]
+    },
+    {
+      "revision": "candidate",
+      "model": "4B",
+      "fixture": "one_matching_profile",
+      "completed_seconds": 33.967,
+      "model_generations": 1,
+      "model_round_ms": [
+        33957
+      ],
+      "tools": [
+        "research_sources",
+        "read_research_source",
+        "answer_research"
+      ],
+      "fetched_urls": [
+        "https://fixture.example/profile"
+      ],
+      "cited_quotations": [
+        "Pooya Eimandar is a software engineer and author who writes about Rust and real-time graphics."
+      ]
+    },
+    {
+      "revision": "candidate",
+      "model": "4B",
+      "fixture": "two_matching_profiles",
+      "completed_seconds": 57.481,
+      "model_generations": 2,
+      "model_round_ms": [
+        18967,
+        38503
+      ],
+      "tools": [
+        "research_sources",
+        "read_research_source",
+        "read_research_source",
+        "answer_research"
+      ],
+      "fetched_urls": [
+        "https://fixture.example/second-profile",
+        "https://fixture.example/profile"
+      ],
+      "cited_quotations": [
+        "Pooya Eimandar is a conference speaker who teaches graphics programming.",
+        "Pooya Eimandar is a software engineer and author who writes about Rust and real-time graphics."
+      ]
+    },
+    {
+      "revision": "candidate",
+      "model": "2B",
+      "fixture": "one_matching_profile",
+      "completed_seconds": 14.817,
+      "model_generations": 1,
+      "model_round_ms": [
+        14807
+      ],
+      "tools": [
+        "research_sources",
+        "read_research_source",
+        "answer_research"
+      ],
+      "fetched_urls": [
+        "https://fixture.example/profile"
+      ],
+      "cited_quotations": [
+        "Pooya Eimandar is a software engineer and author who writes about Rust and real-time graphics."
+      ]
+    }
+  ],
+  "replay": "Build pr3-bench-documents --bin research_bridge. In one bridge process, send newline-separated JSON for op=init with side=pr3, the local model path, seed=1, and case={topic:question,documents:[],pages:fixtures[fixture]}. Then send op=run with question and research_controls from this record. Send op=evidence for the fetched URLs. Start a new bridge for each run."
+}

@@ -2,8 +2,7 @@
 
 **Historical email-era benchmark (retired 2026-11-14).** The current app removes email and contacts. Frozen results/corpora remain unchanged; they do not describe the document app. New runs from this checkout are disabled. Reproduce an earlier measurement with its recorded revision/archived driver; explicit debug adapter builds use `--features legacy-email-bench`. Use [the document comparison](../documents/README.md) for new product work.
 
-
-## Current build: Personal-200 v3 and fresh challenges (11 November 2026)
+## Frozen build: Personal-200 v3 and fresh challenges (11 November 2026)
 
 V3 freezes **249 tasks / 79 scenario families**, evaluated on the installed
 Qwen3.5-4B and Qwen3.8-27B Q4_K_M models at seeds **1/2/7**: **1,494 runs**.
@@ -184,12 +183,12 @@ partial snapshot. Never pool it or the interrupted v1 rows with the final matrix
 
 ## Run and resume
 
-From the repository root, with the existing Rust/model prerequisites installed:
+To replay v2, use the recorded pre-pivot revision and its model files. Run these commands from that checkout’s root. For an existing frozen run, use its original output directory.
 
 ```bash
 python3 bench/personal/dataset.py validate
 python3 -m unittest discover -s bench/personal -p 'test_*.py'
-python3 bench/personal/run.py --out bench/personal/result/current \
+python3 bench/personal/run.py --out bench/personal/result/2026-11-08-v2 \
   --model model/Qwen3.5-4B-Q4_K_M.gguf \
   --model model/Qwen3.8-27B-Q4_K_M.gguf --seeds 1 2 7
 ```
@@ -206,8 +205,8 @@ or seeds are supplied for a new run, is 4B at seeds 1/2/7. Resume the declared
 matrix with:
 
 ```bash
-python3 bench/personal/run.py --out bench/personal/result/current
-python3 bench/personal/run.py --out bench/personal/result/current --report-only
+python3 bench/personal/run.py --out bench/personal/result/2026-11-08-v2
+python3 bench/personal/run.py --out bench/personal/result/2026-11-08-v2 --report-only
 ```
 
 Resume/report execute the frozen scorer. A changed binary, model, dataset, seed

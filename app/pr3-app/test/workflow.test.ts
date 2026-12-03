@@ -145,8 +145,15 @@ async function send(text: string, wait = true) {
 }
 async function settings(tab: string) {
   if (!(await browser().$('#settings').isDisplayed())) await click('#settings-button');
+  if (await browser().$(`#${tab}`).isDisplayed()) return;
+  if (await browser().$('#settings-back').isDisplayed()) await click('#settings-back');
   await click(`[data-tab="${tab}"]`);
 }
+
+async function sources() {
+  if (!(await browser().$('#research-online').isDisplayed())) await click('#message-sources > summary');
+}
+
 async function settingsAnimationDone() {
   await browser().execute(async () => {
     const settings = document.querySelector('#settings');
@@ -222,9 +229,71 @@ async function taskDetail() {
   assert.equal(cards.length, 1);
   const card = cards[0];
   assert.ok(card);
-  await click(`button[data-page="${card.page}"]`);
-  await click(`.page[data-page="${card.page}"] .task-card`);
+  await click(`#history-list [data-task="${card.id}"]`);
 }
+
+test('Settings keeps the theme choice and History reopens the live thread', { timeout: 60000 }, async () => {
+  await click('#settings-button');
+  assert.equal(await browser().$('#theme-picker').isDisplayed(), false);
+  assert.equal(await browser().$('[data-tab=storage]').isDisplayed(), true);
+  await settings('theme');
+  const stored = await browser().execute(() => localStorage.getItem('pr3.theme'));
+  assert.equal(await browser().$(`#theme-picker input[value="${stored ?? 'system'}"]`).isSelected(), true);
+  for (const theme of ['white', 'dark']) {
+    await click(`#theme-picker input[value="${theme}"] + span`);
+    assert.equal(await browser().$('html').getAttribute('data-palette'), theme);
+  }
+  await settings('documents');
+  await textIncludes('#documents h2', 'Files');
+  await stop(); await launch(); await settings('theme');
+  assert.equal(await browser().$('#theme-picker input[value=dark]').isSelected(), true);
+  await click('#theme-picker input[value=system] + span');
+  const systemDark = await browser().execute(() => matchMedia('(prefers-color-scheme: dark)').matches);
+  assert.equal(await browser().$('html').getAttribute('data-palette'), systemDark ? 'dark' : 'white');
+  await click('#settings-close');
+  await send('First conversation'); const first = (await currentTask()).id;
+  await click('#tasks-button'); await click('#new-thread');
+  assert.equal(await browser().$('#log .msg').isExisting(), false);
+  await send('Slow request', false);
+  await fixtureReached('slow-request-started');
+  const active = (await currentTask()).id;
+  assert.notEqual(active, first);
+  await browser().$('#log .matrix-rain').waitForDisplayed();
+  await click('#tasks-button');
+  await textIncludes('#history-list', 'Today');
+  const rows = await browser().$$('#history-list .history-row');
+  assert.equal(await rows[0]?.getAttribute('data-task'), String(active));
+  await click(`#history-list [data-task="${active}"]`);
+  await browser().$('#log .matrix-rain').waitForDisplayed();
+  await click('#stop-task'); await idle();
+  assert.equal(await browser().$('#log .matrix-rain').isExisting(), false);
+});
+
+test('composer attachments and search-result removal use the selected file', { timeout: 60000 }, async () => {
+  await addDocument('other.txt', 'Other application fee: 90 euros.');
+  await click('#settings-close');
+  await browser().execute(() => {
+    const field = document.querySelector<HTMLInputElement>('#attachment-picker')!;
+    const data = new DataTransfer();
+    data.items.add(new File(['Permit filing fee: 23 euros.'], 'permit.txt'));
+    field.files = data.files;
+    field.dispatchEvent(new Event('change', {bubbles: true}));
+  });
+  await textIncludes('#attachments', 'permit.txt');
+  assert.equal(await browser().$('#research-online').isEnabled(), false);
+  await send('What is the permit filing fee?');
+  await textIncludes('#log', '23 euros');
+  assert.equal(await browser().$('#attachments .file-chip').isExisting(), false);
+  await settings('documents');
+  assert.equal(await browser().$('#file-results .document-row').isExisting(), false);
+  await searchFiles('permit.txt');
+  await textIncludes('#file-results', 'permit.txt');
+  assert.doesNotMatch(await browser().$('#file-results').getText(), /other.txt/);
+  await click('#file-results .document-row button=Remove');
+  await click('#remove-item-action');
+  await textIncludes('#file-results', 'No matching files.');
+  assert.equal((await invoke('list_documents')).length, 1);
+});
 
 test('Stop leaves a recoverable task and only explicit Retry resumes it', { timeout: 45000 }, async () => {
   await send('Slow request', false);
@@ -295,17 +364,56 @@ test('corrected memory survives restart; Forget requires confirmation and stays 
 
 // File selection is a fixture; change -> FileReader -> real import IPC -> encrypted
 // library is the production path. OS picker UI is covered by device testing.
-async function addDocument(name: string, text: string) {
+async function searchFiles(query: string) {
   await settings('documents');
-  await browser().execute((name, text) => {
-    const selected = new DataTransfer(); selected.items.add(new File([text], name, { type: 'text/plain' }));
+  await browser().$('[aria-label="Search documents"]').setValue(query);
+  await click('#documents button=Search');
+}
+async function selectFile(name: string) {
+  await searchFiles(name);
+  await click(`[aria-label="Select ${name}"]`);
+}
+
+async function addDocument(name: string, contents: string | Uint8Array) {
+  await settings('documents');
+  await browser().execute((name, encoded) => {
+    const bytes = Uint8Array.from(atob(encoded), ch => ch.charCodeAt(0));
+    const selected = new DataTransfer(); selected.items.add(new File([bytes], name));
     const input = document.querySelector<HTMLInputElement>('#documents input[type=file]');
     if (!input) throw new Error('Document picker is missing');
     input.files = selected.files;
     input.dispatchEvent(new Event('change', { bubbles: true }));
-  }, name, text);
+  }, name, Buffer.from(contents).toString("base64"));
   await textIncludes('#documents', name);
 }
+test('a long reply stays in chat and keeps its response time after restart', { timeout: 60000 }, async () => {
+  const footer = '#log .msg.assistant > .message-meta:last-child .response-time';
+  const prompt = 'Hello. ' + 'Here is another sentence. '.repeat(48) + 'End of the long message.';
+  await send(prompt);
+  await textIncludes('#log .msg.assistant', 'End of the long message.');
+  await browser().$(footer).waitForExist();
+  const elapsed = await browser().$(footer).getText();
+  assert.match(elapsed, /^Answered in \d+(?:\.\d+)? (?:ms|s)$/);
+  assert.equal(await browser().$('#log .msg.user .response-time').isExisting(), false);
+  assert.equal(await browser().$('dialog[open]').isExisting(), false);
+  await stop(); await launch();
+  await browser().$(footer).waitForExist();
+  assert.equal(await browser().$(footer).getText(), elapsed);
+});
+
+test('native PDF and Word imports retain page and table citations across restart', { timeout: 90000 }, async () => {
+  await addDocument('archive.pdf', await readFile(resolve('test/fixtures/documents/archive.pdf')));
+  await addDocument('inventory.docx', await readFile(resolve('test/fixtures/documents/inventory.docx')));
+  await stop(); await launch(); await settings('documents');
+  const query = await browser().$('[aria-label="Search documents"]');
+  await query.setValue('seal'); await click('#documents button=Search');
+  await textIncludes('#documents .document-passage', 'page 3');
+  await textIncludes('#documents .document-passage', 'drawer 83');
+  await query.setValue('کهربا'); await click('#documents button=Search');
+  await textIncludes('#documents .document-passage', 'inventory.docx');
+  await textIncludes('#documents .document-passage', 'کهربا & amber');
+});
+
 test('documents search, verified answer, restart, source inspection and deletion', { timeout: 90000 }, async () => {
   assert.equal(await browser().$('[data-tab=email]').isExisting(), false);
   await addDocument('permit.md', 'The permit code is JN-371.');
@@ -318,10 +426,13 @@ test('documents search, verified answer, restart, source inspection and deletion
   assert.doesNotMatch(await browser().$('#log').getText(), /MADE-UP|sent everything/);
   await stop(); await launch();
   await textIncludes('#log', 'JN-371');
-  await click('#log button=View source 1');
-  await textIncludes('#document-source-body', 'The permit code is JN-371.');
-  await click('#document-source-dialog button=Close');
-  await settings('documents'); await click('#documents .document-row button=Remove');
+  const citation = await browser().$('#log .chat-source summary');
+  await citation.click();
+  await textIncludes('#log .msg.assistant .chat-source[open] .source-body', 'The permit code is JN-371.');
+  assert.equal(await browser().$('dialog[open]').isExisting(), false);
+  await citation.click();
+  assert.equal(await browser().$('#log .chat-source[open]').isExisting(), false);
+  await searchFiles('permit.md'); await click('#file-results .document-row button=Remove');
   await click('#remove-item-dialog button[value=cancel]');
   assert.equal((await invoke('list_documents')).length, 1);
   await click('#documents .document-row button=Remove');
@@ -359,12 +470,13 @@ test('research compares sources, restores the report and removes dependent tasks
   await send('Continue with the saved sources');
   assert.equal((await currentTask()).id, originalTask);
   await textIncludes('#log', 'Research findings');
-  const sourceButtons = await browser().$('#log').$$('button=View source 2');
-  await sourceButtons[sourceButtons.length - 1]!.click();
-  await textIncludes('#document-source-body', 'Beta price is 40.');
-  await click('#document-source-dialog button=Close');
+  const citations = await browser().$('#log').$$('summary=View source 2');
+  const citation = citations[citations.length - 1]!;
+  await citation.click();
+  await textIncludes('#log .chat-source[open] .source-body', 'Beta price is 40.');
+  await citation.click();
   await settings('documents');
-  await click('#documents .document-row:last-child button=Remove');
+  await searchFiles('alpha.md'); await click('#file-results .document-row button=Remove');
   await click('#remove-item-action');
   await browser().waitUntil(async () => (await invoke('list_documents')).length === 1);
   assert.deepEqual(await invoke('list_tasks'), []);
@@ -375,16 +487,17 @@ test('research compares sources, restores the report and removes dependent tasks
 test('inline source controls reject invalid domains without opening a task', { timeout: 30000 }, async () => {
   await send('Hello');
   const task = (await currentTask()).id;
-  await click('#research-online');
+  await sources(); await click('#research-online');
   await click('#chat-sources summary');
   await browser().$('#research-websites').setValue('https://example.org');
   await send('Research prices');
   await textIncludes('#log', 'website domains');
   assert.equal((await currentTask()).id, task);
   assert.equal((await invoke('list_tasks')).length, 1);
+  await sources();
   await browser().$('#research-websites').setValue('sqlite.org');
   await browser().saveScreenshot(resolve(artifacts, 'chat-sources.png'));
-  await click('#research-online');
+  await sources(); await click('#research-online');
   await send('Hello again');
   await textIncludes('#log', 'We can continue with: Hello again');
   await send('New task');
@@ -431,13 +544,13 @@ test('search provider selection and separate keys survive restart and confirmed 
   assert.equal(database.includes(Buffer.from('synthetic-tavily-fixture-key')), false);
   assert.equal(database.includes(Buffer.from('synthetic-brave-fixture-key')), false);
   assert.deepEqual(await invoke('research_settings'), { provider: 'brave', configured: true, web_enabled: true });
-  await click('#research-online');
+  await sources(); await click('#research-online');
   await textIncludes('#research-scope', 'Brave Search');
   await settings('web');
   await chooseProvider('tavily');
   await textIncludes('#web', 'Tavily key saved on this device.');
   await browser().saveScreenshot(resolve(artifacts, 'search-settings.png'));
-  await click('#settings-close');
+  await click('#settings-close'); await sources();
   await textIncludes('#research-scope', 'Tavily');
   await settings('web');
   await click('#web button=Remove key');
@@ -447,7 +560,7 @@ test('search provider selection and separate keys survive restart and confirmed 
   assert.equal((await invoke('research_settings')).configured, true);
   await click('#web button=Remove key'); await click('#remove-item-action');
   await textIncludes('#web', 'Without a key for this provider');
-  await click('#settings-close');
+  await click('#settings-close'); await sources();
   await textIncludes('#research-scope', 'No Tavily key');
   await stop(); await launch();
   assert.deepEqual(await invoke('research_settings'), { provider: 'tavily', configured: false, web_enabled: true });
@@ -456,6 +569,85 @@ test('search provider selection and separate keys survive restart and confirmed 
   await textIncludes('#web', 'Brave Search key saved on this device.');
   await click('#web input[type=checkbox]');
   await browser().waitUntil(async () => !(await invoke('research_settings')).web_enabled);
-  await click('#settings-close'); await click('#research-online');
+  await click('#settings-close'); await sources(); await click('#research-online');
   await textIncludes('#research-scope', 'Web is off in Settings');
 });
+
+test('selected dispute forms have cited titles and verified original-file comparisons', {timeout: 120000}, async () => {
+  const pdf = await readFile(resolve('test/fixtures/documents/dispute-form.pdf'));
+  await addDocument('first.pdf', pdf);
+  await addDocument('copy.pdf', pdf);
+  await addDocument('revision.pdf', Buffer.concat([pdf, Buffer.from('% metadata revision\n')]));
+  await stop(); await launch(); await settings('documents');
+  await selectFile('first.pdf'); await selectFile('copy.pdf');
+  await browser().$('[aria-label="Search documents"]').setValue('What are these?');
+  await click('#documents button=Ask PR3'); await idle();
+  const titles = await browser().$('#log .msg.assistant').getText();
+  assert.match(titles, /first\.pdf/); assert.match(titles, /copy\.pdf/);
+  assert.match(titles, /Cardholder dispute form/); assert.doesNotMatch(titles, /revision\.pdf|charge slip/);
+  await send('Are these identical?'); await textIncludes('#log', 'byte-for-byte duplicates');
+  await send('What should I attach?'); await textIncludes('#log', 'Attach the charge slip and the marked statement.');
+  assert.match(await browser().$('#log').getText(), /page 2/);
+  await settings('documents');
+  await selectFile('copy.pdf'); await selectFile('revision.pdf');
+  await browser().$('[aria-label="Search documents"]').setValue('Are these identical?');
+  await click('#documents button=Ask PR3'); await idle();
+  await textIncludes('#log', 'These files differ.');
+});
+
+test('a form follow-up searches the selected file after restart', { timeout: 90000 }, async () => {
+  await addDocument('equipment.txt', 'Equipment claim form\n\nSubmission deadline: 31 March 2031.\n\nProcessing fee: €45.');
+  await addDocument('travel.txt', 'Travel claim form\n\nSubmission deadline: 18 March 2031.');
+  await selectFile('travel.txt');
+  await browser().$('[aria-label="Search documents"]').setValue('What are these?');
+  await click('#documents button=Ask PR3'); await idle();
+  await stop(); await launch();
+  await send('What is the submission deadline on that form?');
+  const reply = await browser().$$('#log .msg.assistant').at(-1);
+  assert.ok(reply);
+  const answer = await reply.getText();
+  assert.match(answer, /18 March 2031/);
+  assert.match(answer, /travel\.txt/);
+  assert.doesNotMatch(answer, /31 March|equipment\.txt/);
+  await send('What is the processing fee on that form?');
+  await textIncludes('#log', "I couldn't find a verified answer in the selected files.");
+  assert.doesNotMatch(await browser().$('#log').getText(), /€45/);
+});
+
+for (const [ext, other, track, reply, day] of [
+  ['pdf', 'docx', 'Expedited', 'expedited', '23'],
+  ['docx', 'pdf', 'Standard', 'The standard track, please.', '23'],
+  ['docx', 'pdf', 'Expedited', 'Expedited', '14'],
+  ['pdf', 'docx', 'Standard', 'standard', '14'],
+] as const) {
+  test(`a short deadline clarification selects ${track} in the ${ext} table`, { timeout: 60000 }, async () => {
+    const fixtures = resolve('../../bench/documents/fixtures/merged-deadlines');
+    for (const format of [other, ext]) {
+      const name = 'district.' + format;
+      await addDocument(name, await readFile(resolve(fixtures, name)));
+    }
+    await selectFile(`district.${ext}`);
+    await browser().$('[aria-label="Search documents"]').setValue("When is Alder Bay's appeal due?");
+    await click('#documents button=Ask PR3');
+    await idle();
+    const clarification = await browser().$$('#log .msg.assistant').at(-1)!.getText();
+    assert.match(clarification, /Which column group/);
+    assert.doesNotMatch(clarification, /2034-08-/);
+    for (const label of ['Expedited', 'Standard']) assert.ok(clarification.includes(label), clarification);
+    if (ext === 'pdf' && track === 'Standard') {
+      await send('the overnight track');
+      const repeated = await browser().$$('#log .msg.assistant').at(-1)!.getText();
+      assert.match(repeated, /Which column group/);
+      assert.doesNotMatch(repeated, /2034-08-/);
+    }
+    if (ext === 'docx') { await stop(); await launch(); }
+    await send(reply);
+    const answer = await browser().$$('#log .msg.assistant').at(-1)!.getText();
+    assert.deepEqual(answer.match(/2034-08-\d{2}/g), [`2034-08-${day}`], answer);
+    for (const expected of ['Alder Bay', track + ' / Appeal deadline', 'district.' + ext,
+      ...(ext === 'pdf' ? ['page 1, lines 9–9', 'page 1, lines 6–6'] : ['lines 6–6', 'lines 3–3'])]) {
+      assert.ok(answer.includes(expected), answer);
+    }
+    assert.ok(!answer.includes('district.' + other), answer);
+  });
+}

@@ -261,7 +261,7 @@ impl Run {
                 let start = Instant::now();
                 let first = Arc::new(Mutex::new(None));
                 let first_capture = first.clone();
-                let outcome = block_on(host.send(field(v, "question")?.into(), 0, move |event| {
+                let on_event = move |event| {
                     if matches!(event, TurnEvent::Token { .. } | TurnEvent::Result { .. })
                         && let Ok(mut time) = first_capture.lock()
                     {
@@ -270,7 +270,15 @@ impl Run {
                     if let Ok(mut all) = capture.lock() {
                         all.push(event);
                     }
-                }));
+                };
+                let question = field(v, "question")?.into();
+                let outcome = if let Some(controls) = v.get("research_controls") {
+                    let controls =
+                        serde_json::from_value(controls.clone()).map_err(|e| e.to_string())?;
+                    block_on(host.send_chat(question, controls, 0, on_event))
+                } else {
+                    block_on(host.send(question, 0, on_event))
+                };
                 let (answer, error) = match outcome {
                     Ok(actions) => (
                         actions

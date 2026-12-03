@@ -340,7 +340,7 @@ private final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
 }
 
 private func stopSpeaking() {
-    if let speaker = existingVoice(), speaker.isSpeaking {
+    if let speaker = existingVoice() {
         speaker.stopSpeaking(at: .immediate)
     }
 }

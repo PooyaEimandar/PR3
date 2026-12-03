@@ -1,15 +1,29 @@
 :root {
-  color-scheme: dark;
-  --bg: #050805;
-  --panel: #0b120b;
-  --line: #1d3a1d;
-  --text: #cfe8cf;
-  --muted: #6f9a6f;
-  --accent: #39ff6a;
-  --user: #12301a;
-  --error: #ff6b6b;
+  color-scheme: light;
+  --bg: #fcfdf9;
+  --panel: #ffffff;
+  --line: #d8dfd7;
+  --text: #19231c;
+  --muted: #536158;
+  --accent: #076435;
+  --action: #43f378;
+  --user: #edf3e9;
+  --error: #ae3437;
+  --hover: #e2f6e8;
 }
-
+:root[data-palette="dark"] {
+  color-scheme: dark;
+  --bg: #101512;
+  --panel: #19201b;
+  --line: #354038;
+  --text: #eff5ef;
+  --muted: #abb9ae;
+  --accent: #5bfa8d;
+  --user: #233128;
+  --error: #ff9697;
+  --hover: #273d2d;
+}
+[hidden] { display: none !important; }
 #storage-warning {
   padding: 0.75rem 1rem;
   color: var(--text);
@@ -41,7 +55,7 @@ body {
   flex-direction: column;
   background: var(--bg);
   color: var(--text);
-  font: 15px/1.45 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font: 16px/1.48 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
     env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
 }
@@ -50,24 +64,36 @@ header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px 10px;
+  flex: none;
+  min-height: 60px;
+  padding: 4px clamp(14px, 3vw, 32px);
   border-bottom: 1px solid var(--line);
 }
-
 h1 {
   margin: 0;
   color: var(--accent);
-  font-size: 18px;
-  letter-spacing: 0.12em;
+  font: 800 28px/1 ui-monospace, Menlo, Consolas, monospace;
+  letter-spacing: -2px;
 }
-
+header nav { display: flex; align-items: center; gap: 4px; }
+header nav button, .quiet, #settings .settings-row {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  background: transparent; color: var(--text); font-size: 15px; font-weight: 600;
+  min-height: 44px; padding: 6px 9px;
+}
+header nav button { min-width: 44px; }
+header nav button[aria-expanded="true"], header nav button:hover, .settings-row:hover {
+  background: var(--hover); color: var(--accent);
+}
+header svg, #attach-file svg, #settings .settings-row svg, .composer-line summary svg, #composer button[type=submit] svg {
+  width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7;
+  stroke-linecap: round; stroke-linejoin: round;
+}
+#settings-button svg { fill: currentColor; stroke: none; }
 #log {
-  flex: 1;
-  overflow-y: auto;
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 24px max(18px, calc((100% - 740px)/2));
+  display: flex; flex-direction: column; gap: 14px;
 }
 
 #log[hidden] {
@@ -85,25 +111,27 @@ h1 {
 .msg.user {
   align-self: flex-end;
   background: var(--user);
+  border-radius: 16px 16px 5px 16px;
 }
 
 .msg.assistant {
   align-self: flex-start;
-  background: var(--panel);
-  border: 1px solid var(--line);
+  padding: 4px 0;
+  max-width: 100%;
   white-space: normal;
 }
 
 /* When a message was said, small at its bottom right. */
-.msg > time.at {
+.msg > .message-meta {
   display: block;
   margin-top: 3px;
   color: var(--muted);
   font-size: 11px;
   line-height: 1.2;
   text-align: right;
-  white-space: nowrap;
 }
+
+.response-time::after { content: " · "; }
 
 /* The day, above its first message: "Today", "24 October". */
 .day {
@@ -135,6 +163,7 @@ h1 {
 }
 
 .msg.assistant .heading {
+  font-size: 1.18em; letter-spacing: -.025em;
   font-weight: 700;
 }
 
@@ -230,27 +259,24 @@ h1 {
   white-space: normal;
 }
 
-/* Close to the screen's edges, with narrow buttons, so the text box gets the width. */
 #composer {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 6px 14px;
-  border-top: 1px solid var(--line);
+  position: relative; flex: none;
+  width: min(calc(100% - 24px), 760px);
+  margin: 4px auto 12px;
 }
-
-.composer-line { display: flex; align-items: center; gap: 8px; min-width: 0; }
-
+.composer-line {
+  display: flex; align-items: center; gap: 4px; min-width: 0;
+  padding: 5px 7px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel);
+}
+.composer-line:focus-within { border-color: var(--accent); }
 #composer button[type="submit"] {
-  padding: 10px 12px;
+  display: grid; place-items: center; flex: none; width: 38px; height: 38px; border-radius: 50%; padding: 0;
 }
-
 /* Go to the end: round, over the chat a little above Send. */
 #to-end {
-  position: absolute;
-  right: 6px;
-  bottom: calc(100% + 12px);
+  position: fixed;
+  right: max(calc(env(safe-area-inset-right, 0px) + 16px), calc((100% - 740px)/2));
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 76px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -285,25 +311,24 @@ h1 {
 #text {
   flex: 1;
   min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel);
+  padding: 8px 2px;
+  border: 0;
+  background: transparent;
   color: var(--text);
   font: inherit;
   /* iOS WebKit zooms into inputs smaller than 16px on focus. */
   font-size: 16px;
 }
 
-#text:focus {
-  outline: 1px solid var(--accent);
-}
+#text:focus { outline: none; }
+button, summary { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 button {
   padding: 10px 14px;
   border: 0;
   border-radius: 10px;
-  background: var(--accent);
+  background: var(--action);
   color: #032108;
   font: inherit;
   font-weight: 700;
@@ -313,38 +338,19 @@ button {
   color: var(--muted);
 }
 
-/* Until the reply's first words: dots that come and go, ". .. ... .. .", a step at a
-   time. They are clipped rather than resized, so the bubble keeps its width; the font is
-   monospace, so each dot is 1ch. */
-.msg.pending:empty::after {
-  content: "...";
-  display: inline-block;
-  animation: dots 1.2s step-end infinite;
+.working { display: flex; gap: 8px; align-items: center; font-size: 14px; }
+.matrix-rain {
+  display: flex; justify-content: space-around; overflow: hidden; width: 28px; height: 22px;
+  flex: none; color: var(--accent); font: 700 8px/8px ui-monospace, Menlo, monospace;
+  -webkit-mask-image: linear-gradient(transparent, #000 25%, #000 75%, transparent);
+  mask-image: linear-gradient(transparent, #000 25%, #000 75%, transparent);
 }
-
-@keyframes dots {
-  0% {
-    clip-path: inset(0 2ch 0 0);
-  }
-  25% {
-    clip-path: inset(0 1ch 0 0);
-  }
-  50% {
-    clip-path: inset(0);
-  }
-  75% {
-    clip-path: inset(0 1ch 0 0);
-  }
-  100% {
-    clip-path: inset(0 2ch 0 0);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .msg.pending:empty::after {
-    animation: none;
-  }
-}
+.matrix-rain i { font-style: normal; align-self: flex-start; animation: binary-fall 2.3s linear infinite; }
+.matrix-rain i::before, .matrix-rain i::after { display: block; white-space: pre; content: attr(data-bits); }
+.matrix-rain i:nth-child(2) { animation-duration: 1.7s; animation-delay: -.8s; opacity: .7; }
+.matrix-rain i:nth-child(3) { animation-duration: 2.7s; animation-delay: -1.9s; }
+@keyframes binary-fall { from { transform: translateY(-50%); } to { transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) { .matrix-rain i { animation: none; } }
 
 button:disabled {
   opacity: 0.5;
@@ -452,91 +458,30 @@ button.small {
   font-size: 12px;
 }
 
-/* Settings: the whole screen, sliding in from the left over the conversation, clear of
-   the system's bars. One tab at a time; the tab scrolls, its row stays. Long words, such
-   as the models folder's path, wrap so that no tab scrolls sideways. */
 #settings {
-  position: fixed;
-  inset: 0;
-  z-index: 10;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: calc(env(safe-area-inset-top, 0px) + 12px) calc(env(safe-area-inset-right, 0px) + 16px)
-    calc(env(safe-area-inset-bottom, 0px) + 12px) calc(env(safe-area-inset-left, 0px) + 16px);
-  background: var(--panel);
-  overflow-wrap: anywhere;
-  animation: slide-in 0.2s ease-out;
+  position: fixed; z-index: 10; top: calc(env(safe-area-inset-top, 0px) + 54px);
+  right: calc(env(safe-area-inset-right, 0px) + 12px);
+  width: min(276px, calc(100% - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)));
+  max-height: calc(100% - 70px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  display: flex; flex-direction: column; gap: 8px; padding: 14px;
+  border: 1px solid var(--line); border-radius: 14px; background: var(--panel);
+  overflow-wrap: anywhere; box-shadow: 0 8px 32px #0002;
 }
-
-/* Closing: slides back out; main.ts hides it when the animation ends. */
-#settings.closing {
-  animation: slide-out 0.2s ease-in forwards;
-}
-
-@keyframes slide-in {
-  from {
-    transform: translateX(-100%);
-  }
-}
-
-@keyframes slide-out {
-  to {
-    transform: translateX(-100%);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  #settings,
-  #settings.closing {
-    animation: none;
-  }
-}
-
-#settings[hidden],
-#settings .pane[hidden] {
-  display: none;
-}
-
-/* Close at the top left, then the panel's name. */
-#settings .top {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 10px;
-}
-
-#settings .top h2 {
-  margin: 0;
-  font-size: 16px;
-  color: var(--accent);
-}
-
-/* One row; on a screen too narrow for it, it scrolls sideways rather than wrapping. */
-#settings .tabs {
-  display: flex;
-  flex: none;
-  gap: 6px;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-#settings .tabs::-webkit-scrollbar {
-  display: none;
-}
-
-/* Five tabs fit a 411-pixel phone; narrower screens scroll the row. */
-#settings .tabs button {
-  flex: none;
-  padding: 4px 8px;
-  white-space: nowrap;
-}
-
-#settings .tabs [aria-selected="true"] {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
+#settings.detail { width: min(510px, calc(100% - 24px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px))); }
+#settings-home { overflow-y: auto; }
+#settings .top { display: flex; flex: none; align-items: center; gap: 8px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+#settings-heading { margin: 0; font-size: 17px; }
+#settings #settings-close { margin-left: auto; min-width: 40px; height: 40px; padding: 0; color: var(--muted); border: 0; font-size: 22px; font-weight: 400; }
+#settings .settings-row { width: 100%; justify-content: flex-start; padding-inline: 6px; font-weight: 500; }
+.settings-row span { margin-left: auto; color: var(--muted); }
+#theme-picker { margin: 0; padding: 0; border: 0; }
+#theme-picker legend { font-weight: 650; padding: 3px 6px 8px; }
+#theme-picker label { display: block; position: relative; cursor: pointer; }
+#theme-picker input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+#theme-picker span { display: flex; align-items: center; min-height: 44px; padding: 8px; border-radius: 6px; }
+#theme-picker input:checked + span { color: var(--accent); background: var(--hover); font-weight: 650; }
+#theme-picker input:checked + span::after { content: "✓"; margin-left: auto; }
+#theme-picker input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
 .pane {
   display: flex;
   flex-direction: column;
@@ -687,28 +632,7 @@ button.small {
   gap: 8px;
 }
 
-/* The composer's icon buttons: Settings, Tasks, and push-to-talk. */
-#composer button.icon,
-#talk {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 8px;
-  background: transparent;
-  color: var(--accent);
-  border: 1px solid var(--line);
-}
-
-#composer button.icon svg {
-  width: 20px;
-  height: 20px;
-  fill: currentColor;
-}
-
-/* Settings or Tasks while open; more specific than the rule above, so it wins. */
-#composer button.icon[aria-expanded="true"] {
-  border-color: var(--accent);
-}
+#talk { display: grid; place-items: center; padding: 0; width: 40px; height: 40px; background: transparent; color: var(--muted); }
 
 /* Push-to-talk: held, so no text selection, callouts or scrolling on touch. */
 #talk {
@@ -729,7 +653,7 @@ button.small {
 }
 
 #talk.listening {
-  background: var(--accent);
+  background: var(--action);
   color: #032108;
   animation: listening 1.2s ease-in-out infinite;
 }
@@ -740,73 +664,22 @@ button.small {
   }
 }
 
-/* Tasks (docs Sec. 4.8): in place of the conversation, three pages side by side that
-   snap as they are swiped, with their names on top to tap. Casual: a task is its title,
-   one plain line and when. */
-#tasks {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-  overflow-wrap: anywhere;
+#tasks, #task-list {
+  display: flex; flex: 1; flex-direction: column; min-height: 0; overflow-wrap: anywhere;
 }
-
-#tasks[hidden],
-#task-list[hidden],
-#task-detail[hidden] {
-  display: none;
+#task-list { overflow: auto; padding: 20px max(18px, calc((100% - 740px)/2)); }
+.history-heading { display: flex; align-items: center; justify-content: space-between; }
+.history-heading h2 { margin: 0; font-size: 25px; letter-spacing: -.04em; }
+.quiet { color: var(--accent); }
+#history-list h3 { font-size: 13px; color: var(--muted); margin: 20px 0 4px; }
+.history-row {
+  background: transparent; color: var(--text); border-bottom: 1px solid var(--line); border-radius: 0;
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  text-align: start; width: 100%; padding: 14px 2px; font-weight: 500; overflow-wrap: anywhere;
 }
-
-#task-list {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-}
-
-#tasks .page-names {
-  display: flex;
-  justify-content: center;
-  gap: 6px;
-  padding: 12px 16px 6px;
-}
-
-#tasks .page-names button {
-  flex: 1;
-  max-width: 120px;
-}
-
-#tasks .page-names [aria-selected="true"] {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-
-#tasks .pages {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scroll-snap-type: x mandatory;
-  overscroll-behavior-x: contain;
-  scrollbar-width: none;
-}
-
-#tasks .pages::-webkit-scrollbar {
-  display: none;
-}
-
-#tasks .page {
-  display: flex;
-  flex: 0 0 100%;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px 16px 16px;
-  overflow-y: auto;
-  scroll-snap-align: start;
-  scroll-snap-stop: always;
-}
-
+.history-row::after { content: "›"; color: var(--muted); }
+.history-row:hover { background: var(--hover); }
+.resume-thread { align-self: center; margin: 8px 12px 14px; }
 #tasks .empty {
   margin: 32px 0 0;
   color: var(--muted);
@@ -834,12 +707,6 @@ button.task-card {
 .task-card .line {
   color: var(--muted);
   font-size: 12px;
-}
-
-/* A task: Back, its title and More stay at the top while its chat scrolls under them, in
-   place of the PR3 header. */
-body:has(#tasks:not([hidden]) #task-detail:not([hidden])) > header {
-  display: none;
 }
 
 #task-detail {
@@ -870,7 +737,7 @@ body:has(#tasks:not([hidden]) #task-detail:not([hidden])) > header {
   flex-direction: column;
   gap: 10px;
   min-height: 0;
-  padding: 12px 16px 16px;
+  padding: 16px max(18px, calc((100% - 740px)/2));
   overflow-y: auto;
 }
 
@@ -952,10 +819,22 @@ button.danger {
 .document-passage { border: 1px solid var(--line); border-radius: 12px; padding: 14px; margin: 12px 0; }
 .document-passage h3 { color: var(--accent); font-size: 14px; overflow-wrap: anywhere; }
 .document-passage pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
-#document-source-dialog { width: min(640px, 90vw); max-height: 85dvh; overflow: auto; }
-#document-source-body pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
-.composer-options { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 0 4px; }
-.composer-options > .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin: 0; font-size: 12px; }
+.chat-source summary { width: fit-content; padding: 6px 0; color: var(--accent); font-size: 13px; cursor: pointer; }
+.chat-source summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chat-source .source-body { margin: 4px 0 8px; }
+.chat-source pre { font: inherit; }
+#message-sources > summary {
+  display: grid; place-items: center; width: 40px; height: 40px;
+  color: var(--muted); list-style: none; border-radius: 8px;
+}
+#message-sources > summary::-webkit-details-marker { display: none; }
+#message-sources.online > summary, #message-sources[open] > summary { color: var(--accent); background: var(--hover); }
+.composer-options {
+  position: absolute; z-index: 5; bottom: calc(100% + 8px); left: 0; width: min(320px, 100%);
+  max-height: 45vh; overflow: auto; display: flex; flex-direction: column; align-items: stretch; gap: 10px;
+  padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: 0 4px 16px #0002;
+}
+.composer-options > .meta { font-size: 12px; color: var(--muted); }
 .chat-web { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
 .chat-web input { appearance: none; width: 32px; height: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); position: relative; margin: 0; cursor: pointer; }
 .chat-web input::before { content: ""; position: absolute; width: 12px; height: 12px; border-radius: 50%; left: 3px; top: 3px; background: var(--muted); transition: transform .15s; }
@@ -965,7 +844,7 @@ button.danger {
 .chat-web input:disabled { opacity: .5; cursor: default; }
 #chat-sources summary { font-size: 13px; cursor: pointer; color: var(--accent); }
 #chat-sources[hidden] { display: none; }
-.source-options { position: absolute; bottom: calc(100% + 8px); left: 6px; right: 6px; z-index: 5; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); box-shadow: 0 4px 16px rgba(0,0,0,.25); }
+.source-options { padding: 8px 0; }
 .source-options label { display: block; font-size: 14px; margin-bottom: 8px; }
 #research-websites { box-sizing: border-box; width: 100%; background: var(--bg); color: var(--text); font: inherit; font-size: 16px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
 .source-options p { margin-bottom: 0; }
@@ -1034,3 +913,37 @@ button.danger {
 /* Device names wrap on phones; controls keep a readable label. */
 #devices .row > button { flex-shrink: 0; white-space: nowrap; }
 #devices .continuity-settings { margin-top: 24px; }
+
+#voice-switch { align-self: flex-start; min-height: 42px; display: flex; gap: 8px; align-items: center; padding: 8px; background: transparent; color: var(--muted); border: 0; border-radius: 5px; }
+#voice-switch svg { width: 21px; height: 21px; }
+#voice-switch[aria-pressed="true"] { color: var(--accent); }
+#voice-switch:disabled { opacity: .48; }
+#voice-switch[aria-pressed="false"] .sound-on, #voice-switch[aria-pressed="true"] .sound-off { display: none; }
+
+#voice-switch[aria-pressed="true"] { background: var(--hover); }
+button.danger { color: var(--panel); }
+
+.answer-table { max-width: 100%; overflow-x: auto; margin: 8px 0; }
+.answer-table table { border-collapse: collapse; font-size: .95em; }
+.answer-table th, .answer-table td { padding: 7px 12px 7px 0; text-align: start; vertical-align: top; }
+.answer-table th { color: var(--muted); }
+.answer-table thead { border-bottom: 1px solid var(--line); }
+.answer-table tbody tr + tr { border-top: 1px solid var(--line); }
+/* iOS draws its status icons in the system appearance over the top safe area. */
+body.ios::before {
+  content: ""; pointer-events: none; position: fixed; inset: 0 0 auto; z-index: 11;
+  height: env(safe-area-inset-top, 0px); background: #fcfdf9;
+}
+@media (prefers-color-scheme: dark) { body.ios::before { background: #101512; } }
+
+#attach-file { display: grid; place-items: center; flex: none; width: 38px; height: 40px; padding: 0; background: transparent; color: var(--muted); }
+.file-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+.file-chips:empty, #attach-status:empty, #file-results:empty { display: none; }
+#attachments:not(:empty), #attach-status:not(:empty) { margin: 4px 4px 8px; }
+.file-chip { padding: 5px 9px; max-width: 100%; overflow-wrap: anywhere; background: var(--hover); color: var(--accent); font-size: 13px; }
+#attach-status { font-size: 13px; color: var(--muted); }
+#documents .document-search { margin: 6px 0; }
+#file-results section { margin-bottom: 12px; }
+#documents .document-row input[type=checkbox] { flex: none; }
+#file-results .document-row > span { flex: 1; }
+#file-results .document-row > button { flex: none; }

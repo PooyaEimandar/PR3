@@ -2,7 +2,7 @@
 
 Part of the [PR3 documentation](README.md). Section numbers are stable; code comments cite them as “docs Sec. N”.
 
-**Current product direction (14 November 2026):** make personal documents useful offline: select files, retrieve evidence, inspect source-backed quotations, retain/correct user-confirmed details, and resume tasks across the user's devices. Email/contact features are retired. Private cross-device continuity and measured usefulness are the intended differentiators; superiority to OpenJarvis remains a hypothesis to test. [Implementation and priorities](roadmap.md#implementation-status-and-next-work-2026-11-15).
+PR3’s reference app answers questions about local documents, shows the supporting passages and resumes tasks across the user’s devices. The [roadmap](roadmap.md) tracks implementation and acceptance.
 
 ## 1. Executive Summary
 
@@ -57,8 +57,8 @@ Most personal-agent offerings emphasize capabilities, integrations, and cloud-ba
 
 **Positioning:** *the layer underneath - an embeddable runtime that decides what an agent may do, owned by the user, portable across devices and operating systems.* The model is SQLite: embedded, in-process, portable, and boring in a way people trust.
 
-- **Platform models are backends; OS hooks are connectors.** Apple Foundation Models and Gemini Nano sit behind the inference trait ([Sec. 4.3](architecture.md#43-inference-strategy)); App Intents and AppFunctions are action surfaces behind typed connectors ([Sec. 4.7](architecture.md#47-connector-and-plugin-model)). PR3 adds what no single platform will: one policy, memory and audit layer across all of them.
-- **Cross-device is the user-visible feature.** The phone confirms what the desktop or node prepared ([Sec. 6.3](deployment.md#63-private-hybrid-mobile--desktop)), and memory follows the user across Apple, Android, Windows and Linux - something platform owners structurally do not offer across each other's systems.
+- **Inference backends and OS integrations.** The current runtime uses local GGUF models and a paired computer. Apple Foundation Models, Gemini Nano and OS-specific connectors are proposed integrations. [Inference strategy](architecture.md#43-inference-strategy)
+- **Cross-device continuity.** A phone can use its own computer for inference, share selected memories or transfer ownership of a task. Physical-device recovery and source continuity are acceptance gates. [Private hybrid](deployment.md#63-private-hybrid-mobile--desktop)
 - **Security is the measurable claim.** The headline result is authorization under attack - no unauthorized consequential actions and no tool-argument exfiltration with the same model where plain harnesses fail ([Sec. 8.1](benchmarks.md#81-equal-conditions-openjarvis-comparison)) - not a task-accuracy delta.
 - **A private model of you, voice first.** You talk; PR3 answers in text or speech, remembers, drafts like you and learns your routine choices - on your own devices, never acting as you without your say ([Sec. 4.5](architecture.md#45-learning-architecture)) and you own your data.
 
@@ -95,7 +95,7 @@ CaMeL is a research system. PR3's contribution is to make the propose/dispose sp
 
 - structured intents with runtime-stamped envelopes, so the same core runs in apps, games, browsers and embedded hosts ([Sec. 4.2](architecture.md#42-rust-workspace-host-api-c-abi-and-protocol-client), [Sec. 4.6](architecture.md#46-structured-intent-and-execution-sequence));
 - approvals bound to the user's own devices - phone-side confirmation and vault-signed, one-use capabilities ([Sec. 6.3](deployment.md#63-private-hybrid-mobile--desktop), [Sec. 7.2](security.md#72-required-controls));
-- a policy core checked with Kani and a handoff protocol checked in TLA+ ([Sec. 12](quality-gates.md#12-build-cicd--quality-gates));
+- planned Kani checks for the policy core and a formal model of the handoff protocol ([Sec. 12](quality-gates.md#12-build-cicd--quality-gates));
 - evaluation on the same suite, AgentDojo, so results compare directly with CaMeL's published numbers ([Sec. 8.1](benchmarks.md#81-equal-conditions-openjarvis-comparison)).
 
 ## 3. Guiding Engineering Principles

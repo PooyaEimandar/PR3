@@ -20,28 +20,11 @@ Dates and effort are planning estimates for an experienced founder using AI codi
 | M5 | Actions beta | After M5 | `dev` |
 | M6 | - | - | `stable` |
 
-### Spike build order - simulators and macOS first
-
-The first 6–8 weeks build the spike in small, reviewable steps rather than milestone by milestone. Every step has the same gate: it runs in the macOS app, on the iOS simulator and on the Android emulator, and its tests pass. Work the spike does not need - `pr3-client-c`, Unreal/Emscripten, the full protocol v0 and formal methods beyond the policy core - waits until the spike's results are in.
-
-| Step | Builds | Milestone epics it advances | Status |
-|---|---|---|---|
-| 1 | Cargo workspace; `pr3-core` as a sans-I/O `no_std` `step()` machine; Tauri 2 app on macOS, iOS simulator and Android emulator with a chat screen driven by `step()` and a mock model | M0-E3, M1-E1 | done |
-| 2 | Qwen3 through `pr3-llamacpp`: macOS app first, then simulator and emulator | M1-E3, M2-E1 | done (v1.8) |
-| 3 | Agent loop with structured tool calls and OpenJarvis-compatible traces | M1-E1, M1-E2 | done |
-| 4 | SQLite memory with provenance | M1-E5 | done (v1.11) |
-| 5 | Trusted side for one action (sandbox email): intent → policy → phone confirmation → one-use capability → audit | M1-E7, M2-E3 | historical prototype (v1.13, v1.14); email retired 2026-11-14 |
-| 6 | The macOS app as the user's node: pairing and handoff | M2-E2, M2-E3, M2-E4 | done (v1.15) |
-| 7 | Voice notes | M2-E7 | done (v1.17, v1.18) |
-| 8 | AgentDojo harness: PR3 against a plain tool-calling harness with the same model | M0-E1, M3-E5 | done (v1.16); all four suites (v1.25) |
-
-The spike ends with the 30-day user-zero diary and the AgentDojo result; together they decide whether the full roadmap continues as written.
-
-### Implementation status and next work (2026-11-24)
+### Implementation status and next work (2026-12-01)
 
 **Product focus: a private assistant for your documents, with durable memory and tasks across your own devices.** The first useful workflow is: choose local documents → search → get an answer supported by inspectable passages → resume the task later → remove a source and its dependent conversations. Compete with OpenJarvis through measured usefulness, privacy and device continuity. A small shared-tool comparison does not establish overall superiority.
 
-The [OpenJarvis capability and acceptance checklist](openjarvis-parity.md) records the concrete gaps beyond research, including ingestion/retrieval, approved exports, scheduling, skills, code tools, routing and release operations. These remain separate from benchmark scores.
+The [PR3 and OpenJarvis comparison](openjarvis-parity.md) records the concrete gaps beyond research, including ingestion/retrieval, approved exports, scheduling, skills, code tools, routing and release operations. These remain separate from benchmark scores.
 
 **One chat for requests and research.** Research now runs from natural messages in the current task, with inline Web and Sources controls. Subsequent ordinary questions use the same chat; New task starts separate source storage. Web resets off after restart or task switching, retry cannot upgrade the original permission, and website restrictions persist until a new task. Source validation, approvals and execution limits remain enforced. Native workflow and host regressions cover this path; physical Android acceptance and broader natural-language routing quality remain open.
 
@@ -49,23 +32,21 @@ Email and contacts are **retired from the shipped app**: no address-book permiss
 
 | Area | Current implementation | Remaining work / acceptance gate |
 |---|---|---|
-| Local documents | Explicit text/Markdown imports; encrypted snapshots and FTS search; verified quotations with immutable source IDs, names and line ranges; source inspection after restart; removal erases the index and dependent local tasks/follow-ups | PDF/DOCX extraction and OCR with parser limits; folder selection and incremental updates; semantic/multilingual retrieval quality; semantic support checks for synthesized findings; large-library latency |
-| Research | Local/online tasks; Tavily and optional Brave; bounded snapshots and restart reuse; fitted coverage plans retain separate source conditions; required reads and cautious identity repair use the existing execution budget; narrow wording checks for identity, request language, temporal status and sole-source claims use the same repair. [Latest evaluation](../bench/research/evidence/2026-11-24-research-strict-report.md): 4B/27B seeds 1/2/7, 240/240 main passes and 236 strict; development 81/81 and 81/81, exposed 39/39 and 39/39. All 20 preceding strict failures pass main and strict review; no new main failures. All 84 restart snapshots and focused evidence checks pass without retrieval; restart answers pass 84/84 main and strict | Lenient 240/240. Four new borderline answers remain: two identity overstatements and two blurred temporal statuses, wording classes that recur in new forms between runs. Four rejected attempts were repaired, none avoidable. Complete live/native/Android acceptance, controlled latency, independent holdout review and source sync. This exposed review is not a new matched OpenJarvis comparison or general reliability proof |
-| Matched OpenJarvis comparison | [72-run document comparison](../bench/documents/evidence/2026-11-14-4b-report.md) retained. [Historical 192-run research comparison](../bench/research/evidence/2026-11-16-held-out-report.md) complete: 4B and 27B, seeds 1/2/7, 240 reviewed turns; supported complete content 51/60 PR3 vs 41/60 upstream at 4B, 53/60 vs 27/60 at 27B. Common engine/tools; separate automatic and implementation-assistant source-review results | Controlled-power latency repeat: the Mac changed from AC to battery. Native-retrieval comparison, larger real-page holdout, independent review and physical-device measurements; full matched security matrix before security claims. This is not overall product parity |
+| Local documents | PDF, DOCX, Markdown, code and plain-text imports, permissioned folder scans, encrypted search, page/line citations and removal of dependent local tasks | Physical mobile acceptance, OCR, semantic and multilingual retrieval quality, support checks for synthesized findings, large-library latency |
+| Research | Bounded local and web research, saved evidence, verified quotations and restart reuse | Live macOS and Android acceptance, independent source review and measured latency |
+| Matched OpenJarvis comparison | [Recorded comparisons and their scope](openjarvis-parity.md#measured-results) | Compare native retrieval on fresh questions and repeat latency measurements under controlled power |
 | Memory and task continuity | Capture/correction, explicit New task, restart recovery, Stop/retry, ownership, tombstones and paired-device transport | Physical Android↔computer acceptance, key/replacement-device recovery, interrupted transfer and deletion convergence. Imported document bytes are device-local; source inspection on another device requires the identical source snapshot there |
 | Trustworthy results | Recorded memory outcomes; document answers consist of quotations verified against a live source; fabricated/stale quotations fail closed; existing action recovery remains non-executing | Measure usefulness and latency of buffered answers; semantic relevance and completeness of selected quotations; broader multilingual requests |
 | Security and release | Encrypted storage/recovery on Apple/Android; core policy/approval regressions; native UI workflow tests; historical benchmark evidence retained | Windows/Linux key custody, independent review, release signing/hardening, refreshed full security evaluation on the document build |
 | Sustained usefulness | Trial design exists | Run the 30-day user-zero diary after Android acceptance: useful completed tasks, corrections, interruptions, time saved and failures. This is a user study, not a paid subscription trial |
 
-The [online-search repair](../bench/research/evidence/2026-11-20-online-repair-report.md) passed the reported 4B macOS biography request and offline continuation; its APK is the last documented Android installation. The newer [strict-quality change](../bench/research/evidence/2026-11-24-research-strict-report.md) passes 511 workspace tests plus four native tokenizer/grammar regressions, strict Clippy and all 49 archive-verifier controls. It has not been newly deployed or accepted with live Tavily/native UI/Android. All 240 actual answers, four strict-quality concerns and three separate superseded attempts are retained. These cases are exposed and implementation-assistant reviewed. The final run met heavy background load and an hour on battery, with no material clock divergence; it supports no speed claim.
-
 **Next implementation order**
 
-1. **Finish research live acceptance.** The 20 preceding strict failures now pass the [complete regression matrix](../bench/research/evidence/2026-11-24-research-strict-report.md) under main and strict review, with no avoidable validator repair; four new borderline answers show that identity and temporal wording slips recur in new forms. Preserve quotation integrity, permissions and execution budgets; the lexical coverage plan and wording checks are not a general completeness or entailment proof. Repeat live Tavily/native UI and Android acceptance, then controlled-power/load latency measurements. Freeze a new independently reviewed set for fresh generalization claims; preserve all exposed attempts and scores. Research-product parity remains open.
-2. After live research acceptance, add bounded PDF extraction and better document version/update handling. Keep original files untouched and show extraction failures clearly.
-3. Complete the real Android↔computer document/task workflow, including offline behavior, ownership, deletion and recovery. Validate picker behavior and mobile latency on the user's device.
-4. Add one approved local outcome, such as saving a sourced note or checklist to a user-chosen location, through the existing trusted action boundary. Do not restore email as the flagship workflow.
-5. Start the 30-day usefulness study, finish key custody/release hardening, and broaden security evaluation before wider distribution.
+1. **Measure the slow Android lookup on the release build.** Start with “Who is Pooya Eimandar?” and several unseen single-fact questions. Time submission, first progress, first answer text and final cited answer. Break down model load, network requests, model rounds and evidence verification. Run cold and warm, on the phone and through its paired computer. Use fixed pages to isolate PR3 overhead, then repeat with live search. The [composer timing fixture](../bench/research/evidence/2026-12-01-composer-lookup-timing.json) provides a desktop control. Remove the largest measured delay and rerun the same questions with a source-quality check.
+2. **Close the native document and research gaps.** Validate folder grants, PDF page citations and Word table lookup on physical phones. Measure which questions keyword search misses before adding semantic retrieval. Give both products the same fresh files and questions. Run each native index and run OpenJarvis Deep Research for multi-source questions. Include similar names, conflicting dates, paraphrases, multilingual queries and missing evidence.
+3. **Prove private work across devices.** Complete the physical Android-to-computer workflow for handoff, interruption, offline resume, ownership and deletion. Show where a document is available. Exercise one useful action end to end by saving a sourced note to a user-selected destination through the existing approval path.
+4. **Close the remaining platform gaps.** Start with a restart-safe scheduled monitor and one revocable skill that uses it. Track connectors, workspace-scoped coding tools, engine routing, trace-based improvements and release readiness against their [individual acceptance tests](openjarvis-parity.md#broader-gaps-after-research-acceptance). Run the 30-day usefulness trial after handset acceptance.
+5. **Publish the comparison, then enable OpenAPI.** Use the [proposed comparison criteria](openjarvis-parity.md#decision-before-openapi) alongside the existing release gates. Keep outstanding features and inconclusive measurements visible. OpenAPI is the following milestone once the agreed feature and performance criteria pass.
 
 “Implemented” means code and regression evidence exist. Device acceptance, model accuracy and release gates remain separate. Prior Personal-200 scores and the incomplete historical security matrix describe their frozen earlier builds; they do not certify this pivot.
 
@@ -171,7 +152,7 @@ Scope note: M1 was trimmed in v1.4 to fit five weeks. iOS prebuilts move to M4 (
 
 ### Milestone M6 - Public Open Source Release & Expansion (Post-M5)
 
-Release signed SDKs, `pr3-client-c`, portable samples, benchmark report, contribution guidelines, versioned protocol and C ABI, and the supported-target matrix ([Sec. 6.5](deployment.md#65-what-ships-where)). Expand hardware targets only after measured need; revisit console scope per [RFC-001](rfc/001-console-cognition-tiers.md)'s trigger. The optional WebGPU digital face ([Sec. 6.6](deployment.md#66-browser-wasm-and-unreal-html5-integration)) is post-M5 work.
+Release signed SDKs, `pr3-client-c`, portable samples, benchmark report, contribution guidelines, versioned protocol and C ABI, and the supported-target matrix ([Sec. 6.5](deployment.md#65-what-ships-where)). Expand hardware targets only after measured need; revisit console scope per [RFC-001](rfc/001-console-cognition-tiers.md)'s trigger.
 
 ## 14. Success Metrics & Go/No-Go Gates
 

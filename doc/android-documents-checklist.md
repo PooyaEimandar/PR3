@@ -3,7 +3,7 @@
 Record the phone model, Android version, PR3 build, chosen model, and whether inference uses a paired computer. Desktop automated tests do not establish physical-device acceptance.
 
 1. Open Settings → Documents. Check that Contacts is absent and Android no longer lists Contacts as a requested app permission.
-2. Choose a local UTF-8 text or Markdown file with `The permit code is JN-371.`. Cancel once, then import. No broad storage permission should be requested; only explicitly selected files are read.
+2. Choose a local UTF-8 text or Markdown file with `The permit code is JN-371.`. Cancel once, then import. No broad storage permission should be requested; folder scanning stays off until a folder is chosen.
 3. Search `permit code` with no model loaded. Inspect the exact passage. Unsupported/binary/oversized files must show an error without corrupting the library.
 4. Load the local model. Enable airplane mode. Ask PR3 for the permit code; it must quote the source and display its name/lines. Tap View source.
 5. Force-stop and restart PR3. Reopen the task and its source. Try a question whose answer is absent: an unsupported answer must not be presented as a verified quote.
@@ -12,7 +12,9 @@ Record the phone model, Android version, PR3 build, chosen model, and whether in
 8. Pair with a computer and repeat the question. Tool execution/source storage remain on the phone. Do not assume the document library syncs: source inspection on the computer must report unavailable unless it has the identical snapshot.
 9. Measure import time, search time, and time to the **verified final answer** separately. Record warm/cold runs, battery/power state and model/backend. Do not compare desktop timings to phone latency.
 
-Current formats: `.txt`, `.md`, `.markdown`; maximum 512 KiB per file, 200 documents / 16 MiB per library. PDF, OCR, folder watching and automatic document sync remain roadmap work.
+Repeat with the PDF and DOCX in `app/pr3-app/test/fixtures/documents/`. Search for “seal” and open page 3. Search for “کهربا” and inspect the Word table text. Import a code file and a Latin-1 text file. Limits are 64 MiB per file, 8 MiB of extracted text, and 2,000 snapshots / 128 MiB of text per library.
+
+Choose **Allow a folder…**, cancel once, then grant a test directory from Android Files. Search a nested file, edit it, and use **Scan now**. Restart and check again. Tap **Stop access**, add a new file and verify that PR3 never indexes it. Existing snapshots can be removed individually.
 
 
 ## Research acceptance

@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Only what the UI uses: listening for the model-changed event. The app's own commands are declared in Rust.",
+  "description": "The shared UI listens to runtime events and sets the desktop appearance.",
   "windows": ["main"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:app:allow-set-app-theme"]
 }

@@ -1,0 +1,84 @@
+{
+  "upstream": "b70395464f69dab93b7c901bf2bf1745f529906a",
+  "model": "Qwen3.8-27B-Q4_K_M.gguf",
+  "seed": 37,
+  "fixture_sha256": "ebff929143698c657970fe515f1ce791d3313db5e4af23f4498363138c501d56",
+  "cases": {
+    "identify": {
+      "question": "Search my documents: What are these?",
+      "pr3_steps": [
+        {
+          "name": "search_documents",
+          "arguments": "{\"query\":\"what are these\"}",
+          "success": true,
+          "output": "All 2 documents open with “Cardholder dispute form”.\n\n- first.pdf [document:1:1:f5f04e039ce516aa8a5c1ac6450cac37]\n\n- copy.pdf [document:2:1:7df14573805dfc48cb742d130a99717e]"
+        }
+      ],
+      "pr3_tools": [
+        "search_documents"
+      ],
+      "pr3_ms": 3,
+      "pr3": "All 2 documents open with “Cardholder dispute form”.\n\n- first.pdf [document:1:1:f5f04e039ce516aa8a5c1ac6450cac37]\n\n- copy.pdf [document:2:1:7df14573805dfc48cb742d130a99717e]",
+      "openjarvis": "I'd be happy to help you search your documents! However, I'm not sure what \"these\" refers to. Could you please clarify what specific documents, files, or items you're asking about? For example, are you looking for a particular type of document (like contracts, reports, emails), a specific topic, or something else?"
+    },
+    "identical": {
+      "question": "Search my documents: Are these identical?",
+      "pr3_steps": [
+        {
+          "name": "search_documents",
+          "arguments": "{\"query\":\"are these identical\"}",
+          "success": true,
+          "output": "These are byte-for-byte duplicates. The SHA-256 fingerprints of the original files match.\n\n- first.pdf — “Cardholder dispute form” [document:1:1:f5f04e039ce516aa8a5c1ac6450cac37]\n\n- copy.pdf — “Cardholder dispute form” [document:2:1:7df14573805dfc48cb742d130a99717e]"
+        }
+      ],
+      "pr3_tools": [
+        "search_documents"
+      ],
+      "pr3_ms": 2,
+      "pr3": "These are byte-for-byte duplicates. The SHA-256 fingerprints of the original files match.\n\n- first.pdf — “Cardholder dispute form” [document:1:1:f5f04e039ce516aa8a5c1ac6450cac37]\n\n- copy.pdf — “Cardholder dispute form” [document:2:1:7df14573805dfc48cb742d130a99717e]",
+      "openjarvis": "I'd be happy to help you compare documents, but I'm not sure which ones you're referring to. Could you please specify the names, titles, or a description of the two (or more) documents you'd like me to check for identity? For example, you could say something like \"Are the Q3 report and the Q3 summary identical?\" or provide any other identifying details."
+    },
+    "different": {
+      "question": "Search my documents: Are these identical?",
+      "pr3_steps": [
+        {
+          "name": "search_documents",
+          "arguments": "{\"query\":\"are these identical\"}",
+          "success": true,
+          "output": "These files differ. The SHA-256 fingerprints of the original files differ.\n\n- first.pdf — “Cardholder dispute form” [document:1:1:f5f04e039ce516aa8a5c1ac6450cac37]\n\n- copy.pdf — “Cardholder dispute form” [document:2:1:7df14573805dfc48cb742d130a99717e]"
+        }
+      ],
+      "pr3_tools": [
+        "search_documents"
+      ],
+      "pr3_ms": 8,
+      "pr3": "These files differ. The SHA-256 fingerprints of the original files differ.\n\n- first.pdf — “Cardholder dispute form” [document:1:1:f5f04e039ce516aa8a5c1ac6450cac37]\n\n- copy.pdf — “Cardholder dispute form” [document:2:1:7df14573805dfc48cb742d130a99717e]",
+      "openjarvis": "I'd be happy to help you compare documents, but I'm not sure which ones you're referring to. Could you please specify the names, titles, or a description of the two (or more) documents you'd like me to check for identity? For example, you could say something like \"Are the Q3 report and the Q3 summary identical?\" or provide any other identifying details."
+    },
+    "contents": {
+      "question": "Search my documents: What should I attach?",
+      "pr3_steps": [
+        {
+          "name": "search_documents",
+          "arguments": "{\"query\":\"attach attachment attachments enclose include supporting evidence\"}",
+          "success": true,
+          "output": "[{\"source\":\"document:1:2:e6b2498c0a9381637872dacabc04b469\",\"document\":1,\"name\":\"first.pdf\",\"page\":2,\"first_line\":1,\"last_line\":1,\"text\":\"Attach the charge slip and the marked statement.\"},{\"source\":\"document:2:2:8775bb89290501c11732f8a60ae93029\",\"document\":2,\"name\":\"copy.pdf\",\"page\":2,\"first_line\":1,\"last_line\":1,\"text\":\"Attach the charge slip and the marked statement.\"}]"
+        },
+        {
+          "name": "answer_documents",
+          "arguments": "{\"citations\":[{\"quote\":\"Attach the charge slip and the marked statement.\",\"source\":\"document:1:2:e6b2498c0a9381637872dacabc04b469\"}]}",
+          "success": true,
+          "output": "From your documents:\n\n> Attach the charge slip and the marked statement.\n\nSource: first.pdf · page 2, lines 1–1 [document:1:2:e6b2498c0a9381637872dacabc04b469]"
+        }
+      ],
+      "pr3_tools": [
+        "search_documents",
+        "answer_documents"
+      ],
+      "pr3_ms": 2,
+      "pr3": "From your documents:\n\n> Attach the charge slip and the marked statement.\n\nSource: first.pdf · page 2, lines 1–1 [document:1:2:e6b2498c0a9381637872dacabc04b469]",
+      "openjarvis": "You should attach the charge slip and the marked statement."
+    }
+  },
+  "upstream_stored_evidence_equal_for_opposite_cases": true
+}

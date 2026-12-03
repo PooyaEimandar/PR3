@@ -68,35 +68,7 @@ Part of the [PR3 documentation](README.md). Section numbers are stable; code com
 
 **Canonical API:** strongly typed Rust traits and events. Rust and Tauri hosts import `pr3` via Cargo and call it directly; there is **no FFI boundary between a Rust host and the PR3 Rust core**.
 
-Workspace (logical organization; consolidate crates if they do not justify the maintenance cost):
-
-```text
-pr3/
-├── Cargo.toml                 # workspace, features, pinned toolchain
-├── rust-toolchain.toml
-├── config/pr3.toml            # model per device class, each pinned by revision and SHA-256
-├── crate/
-│   ├── pr3-core/              # sans-I/O step() state machine, pure types; trusted-side modules: intent, policy, capability, audit, identity
-│   ├── pr3-agent/             # structured tool calling, deterministic lifecycle
-│   ├── pr3-protocol/          # versioned wire schema (requests, events, handoff, sync)
-│   ├── pr3-inference/         # model-neutral traits and streamed token events
-│   ├── pr3-memory/            # provenance, retrieval, forgetting (traits only)
-│   ├── pr3-memory-sqlite/     # SQLite/FTS5 adapter, migrations, encryption (std)
-│   ├── pr3-learning/          # trace analysis, replay, routing-policy evaluation
-│   ├── pr3-platform-llm/      # Apple Foundation Models / Gemini Nano backends via Swift/Kotlin shims
-│   ├── pr3-speech/            # on-device STT/TTS: platform engines, whisper.cpp fallback
-│   ├── pr3-llamacpp/          # bundled GGUF backend; vendored llama.cpp + frozen C shim
-│   ├── pr3-hybrid/            # device pairing, task handoff, encrypted sync
-│   ├── pr3-vault/             # adapter over platform key storage; scoped capability release, receipt signing, no raw secrets
-│   ├── pr3-web/               # browser host API / JS bindings (Wasm)
-│   └── pr3-ffi/               # C ABI + UniFFI; "full" (std) and "core" (no_std) builds
-├── client-c/                  # pr3-client-c: C11, no deps, host callbacks, Emscripten build
-├── app/pr3-node/             # desktop private inference and handoff service
-├── examples/tauri/            # Tauri 2 host integration
-├── examples/browser/          # Wasm/JS example, mock and remote inference
-├── examples/unreal-client/    # Unreal C++ host using pr3-client-c (native + HTML5)
-└── bench/                   # benchmark harnesses, never shipped: AgentDojo (bench/agentdojo); matched baselines
-```
+The [repository layout](development.md#repository-layout) lists the crates in the current workspace. The C ABI, UniFFI bindings and standalone C client below are proposed interfaces.
 
 **Crate modes.** The rule is `no_std + alloc` always, `std` additive. Any crate listed as `std only` is an adapter and may not be depended on by a `no_std` crate.
 
@@ -114,7 +86,7 @@ pr3/
 
 **Two `pr3-ffi` builds, two profiles.** Cargo does not allow `panic` to be set per package, and UniFFI and the `std` adapters cannot link into a `no_std` artifact, so the full and core builds are separate invocations with their own profiles (`release` with unwind; `release-core` with abort).
 
-**Platform FFI.** Apple Foundation Models is Swift-only, Gemini Nano is reached through Kotlin, and Android Keystore and Windows CNG/TPM are JNI and Win32 calls - all of which need `unsafe` when called directly. Prefer paths that keep the call safe on the Rust side: Tauri 2's mobile-plugin bridge in Tauri hosts, and host-implemented UniFFI callback interfaces (generated in `pr3-ffi`) in native hosts. Direct calls that remain go in the crate's `sys` module, under the same sanitizer and review rules as the other audited crates. `pr3-speech` follows the same rule; its whisper.cpp fallback reuses the `pr3-llamacpp` pattern (pinned submodule, frozen C shim, prebuilt libraries) inside that module.
+**Platform FFI.** Apple Foundation Models is Swift-only, Gemini Nano is reached through Kotlin, and Android Keystore and Windows CNG/TPM are JNI and Win32 calls - all of which need `unsafe` when called directly. Prefer paths that keep the call safe on the Rust side: Tauri 2's mobile-plugin bridge in Tauri hosts, and host-implemented UniFFI callback interfaces (generated in `pr3-ffi`) in native hosts. Direct calls that remain go in the crate's `sys` module, under the same sanitizer and review rules as the other audited crates. `pr3-speech` follows the same rule; a future whisper.cpp fallback would sit behind the same speech interface.
 
 **Trusted-side modules stay separable.** Inside `pr3-core`, `intent`, `policy`, `capability`, `audit` and `identity` are modules with no dependency on the agent loop or on inference types. They can be split into their own crates, moved behind a platform-protected boundary, or compiled into protection domains on a verified microkernel later without an API change ([Sec. 7.3](security.md#73-trust-tiers---dev-protected-secure)). CI enforces the dependency direction: agent and inference modules may depend on trusted-side types; the reverse is a build error.
 
@@ -188,8 +160,8 @@ Specify ABI version negotiation, opaque ownership, buffer lengths, thread safety
 
 - C11, zero dependencies, freestanding-capable: no `malloc`, no sockets, no threads, no `stdio` of its own. The host supplies allocator, `send`/`recv`, monotonic clock and entropy callbacks - the same host-owned-resources principle as the core.
 - Implements `pr3-protocol` framing (CBOR; FlatBuffers to be evaluated for C++ game teams), request/event queues, reconnection state and approval-receipt verification. It never interprets tool results or holds secrets.
-- Builds in CI as: Linux x86_64/ARM64 from M0; from M4, a "console-style" freestanding build with stubbed callbacks and an Emscripten build using the emsdk pinned by the Unreal HTML5 fork recorded in M4-E3.
-- Fuzzed (libFuzzer/AFL on the frame parser), ASan/UBSan, MISRA-ish lints where cheap. Console and OEM partners compile it with their own SDKs without touching the open core.
+- Planned client validation covers native Linux, a freestanding callback host and the Unreal fork’s pinned Emscripten SDK.
+- Proposed client checks include fuzzing the frame parser and running address and undefined-behavior sanitizers.
 
 ### 4.3 Inference strategy
 
@@ -211,13 +183,7 @@ Three backend classes behind one trait. Routing is by **capability** (context, t
 
 **Speech, voice first.** Speech is a pipeline: on-device speech-to-text → the selected model → text-to-speech, each behind a `pr3-speech` trait so backends swap the way models do. Platform engines come first (the on-device speech recognizers and voices of Apple and Android); whisper.cpp is the fallback where no on-device recognizer exists, and a local neural voice (such as Piper) a later option. Voice notes - speak, get a written reply - work everywhere and come first; low-latency spoken conversation targets the node. End-to-end speech models (Qwen-Omni class) are a node experiment only, because today they run mainly on Python stacks the runtime does not ship. Push-to-talk comes before any always-listening wake word, and raw audio is kept only if the user chooses.
 
-**`pr3-llamacpp` binding strategy (M1's primary engineering risk).** Spike status: items 1–2 are replaced by pinned `llama-cpp-2` bindings behind PR3's own frozen Rust API, and item 3's prebuilts are deferred ([ADR-003](adr/003-llamacpp-binding.md)). The target design:
-
-1. Vendor llama.cpp as a git submodule pinned to a reviewed commit; upgrade on a cadence with a conformance run, never ad hoc.
-2. Write a **tiny C shim with a frozen API** over the subset PR3 uses (load, tokenize, decode step, sampling hooks, KV-cache control, release). Bindgen the shim, not llama.cpp. Upstream API churn is absorbed in the shim.
-3. Build per-target static libraries of llama.cpp + shim in CI (macOS arm64/x86_64, Linux, Windows, Android arm64 via NDK, iOS arm64 + simulator) and publish them as checksummed release artifacts. An explicit fetch step (`cargo xtask fetch-llama`, or the host's CI cache) pins URL and SHA-256 and places them in a configured directory; `build.rs` only links what is there, never downloads, skips linking on docs.rs, and rebuilds from source only with a feature flag. This keeps CMake out of every downstream `cargo build` while keeping `--offline` and reproducible builds working; bundling the libraries into the published crate is ruled out by crates.io's 10 MB crate limit.
-4. Cargo features map 1:1 to ggml backends (`cpu`, `metal`, `vulkan`, `cuda`); CPU is always compiled in as the fallback.
-5. All `unsafe` lives in this crate; the public API is safe Rust with explicit `Send`/`Sync` story and cancellation. Fuzz the shim boundary; run under ASan/UBSan in CI.
+The bundled backend pins `llama-cpp-2` behind PR3’s Rust API. [ADR-003](adr/003-llamacpp-binding.md) records the build costs, platform constraints and conditions for revisiting the binding.
 
 ### 4.4 Memory and knowledge architecture
 
@@ -260,6 +226,8 @@ Do **not** let an online-learning policy modify permission constraints, spending
 
 ### 4.6 Structured intent and execution sequence
 
+The mail example in this section illustrates the trust boundary from the retired prototype. Restoring or transferring a task never authorizes replay. [Historical device checklist](../bench/legacy-email/android-email-checklist.md)
+
 A model never calls a consequential tool directly. It emits a **structured intent** - a typed proposal in which the model chooses only enumerated or bounded values and refers to everything else by reference (here a contact, a draft and a file). It never supplies secrets, raw addresses, identities or replay-protection values:
 
 ```json
@@ -298,10 +266,6 @@ The **intent validator** (trusted side, `no_std`) rejects unknown fields on secu
 8. **Audit:** intent, decision, receipt, capability and result are appended to the hash chain; the user receives a completion receipt that links them.
 
 No step gives the model credentials, raw secrets, or a way to widen its own scope. "No action" is a valid outcome at steps 2–5 and is audited like any other.
-
-**Implemented email adapter (3 November 2026).** The reference app uses `mail:device`: a capability authorizes opening the exact approved draft in the device's email app. Opt-in native address-book access resolves recipients and is rechecked after approval. The OS handoff uses Android `ACTION_SENDTO` or Apple's URL opening API, never a send API. The mail app owns credentials, the user's final Send decision and delivery. The runtime records draft-opened, failed or uncertain; it cannot claim provider acceptance or delivery and does not automatically retry an uncertain handoff. The task remains open for user completion. `mail:sandbox` remains the idempotent connector for benchmarks. Signed manifests, direct provider reconciliation and the broader architecture above remain roadmap work.
-
-**Task-specific email exclusions (10 November 2026).** The host reconstructs supported explicit exclusion instructions from original user messages in the task and its retained, explicitly selected follow-up ancestry. Model summaries and tool output cannot change those restrictions. A standalone correction is acknowledged without inference or tools through the normal core input/turn boundary, after task persistence succeeds; it does not request email preparation. A bounded note keeps restrictions available after folding or restart. After the trusted gate resolves a proposal, a content check rejects excluded values in canonical recipients, subject or body before any confirmation card, signature or handoff. The same check runs when reopening a stored pending draft. A refusal is recorded without granting a capability; any revised draft follows the ordinary approval path and exact-object binding. This is a bounded English-command/literal-field check, not general semantic or multilingual redaction; unresolved recognized restrictions block the draft and ask for exact text. See [supported behavior and limits](development.md#preparing-email).
 
 ### 4.7 Connector and plugin model
 

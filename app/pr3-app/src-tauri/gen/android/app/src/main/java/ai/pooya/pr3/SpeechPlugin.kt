@@ -54,6 +54,8 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
   private var recognizer: SpeechRecognizer? = null
   private var session: Session? = null
   private var tts: TextToSpeech? = null
+  private var nextReply = 0L
+  private var currentReply: String? = null
   private var ttsReady: Boolean? = null
   private val waitingForTts = mutableListOf<(TextToSpeech?) -> Unit>()
   /** How often to look for an on-device voice, half a second apart. */
@@ -143,7 +145,7 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.reject("no on-device speech recognition on this phone", "unavailable")
         return@post
       }
-      tts?.stop()
+      stopVoice()
       val engine = recognizer
         ?: SpeechRecognizer.createOnDeviceSpeechRecognizer(activity).also { recognizer = it }
       val started = Session(engine, args.onEvent, args.locale)
@@ -184,17 +186,26 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
   fun speak(invoke: Invoke) {
     val args = invoke.parseArgs(SpeakArgs::class.java)
     main.post {
+      stopVoice()
+      val id = (++nextReply).toString()
+      currentReply = id
       withTts { engine ->
-        if (engine == null) {
+        if (currentReply != id) {
+          invoke.resolve()
+        } else if (engine == null) {
           invoke.reject("text-to-speech is unavailable on this phone", "unavailable")
         } else {
-          speakWith(engine, args, invoke, voiceTries)
+          speakWith(engine, args, invoke, voiceTries, id)
         }
       }
     }
   }
 
-  private fun speakWith(engine: TextToSpeech, args: SpeakArgs, invoke: Invoke, tries: Int) {
+  private fun speakWith(engine: TextToSpeech, args: SpeakArgs, invoke: Invoke, tries: Int, id: String) {
+    if (id != currentReply) {
+      invoke.resolve()
+      return
+    }
     val locale = Locale.forLanguageTag(args.locale)
     // Only a voice that runs on the phone: none that needs the network.
     val voice = engine.voices.orEmpty()
@@ -208,24 +219,29 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     if (voice == null) {
       // A freshly started engine may still be installing its voices; wait for them.
       if (tries > 1) {
-        main.postDelayed({ speakWith(engine, args, invoke, tries - 1) }, 500)
+        main.postDelayed({ speakWith(engine, args, invoke, tries - 1, id) }, 500)
       } else {
         invoke.reject("no on-device voice for ${locale.displayName}", "unavailable")
       }
       return
     }
     engine.voice = voice
-    if (engine.speak(args.text, TextToSpeech.QUEUE_FLUSH, null, "pr3-reply") == TextToSpeech.SUCCESS) {
+    if (engine.speak(args.text, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS) {
       invoke.resolve()
     } else {
       invoke.reject("could not speak", "failed")
     }
   }
 
+  private fun stopVoice() {
+    currentReply = null
+    tts?.stop()
+  }
+
   @Command
   fun stopSpeaking(invoke: Invoke) {
     main.post {
-      tts?.stop()
+      stopVoice()
       invoke.resolve()
     }
   }

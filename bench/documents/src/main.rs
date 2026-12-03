@@ -30,8 +30,15 @@ fn init(v: &Value) -> Result<Run, String> {
         .and_then(Value::as_array)
         .ok_or("documents required")?
     {
-        db.import_document(string(d, "name")?, string(d, "text")?)
-            .map_err(|e| e.to_string())?;
+        let name = string(d, "name")?;
+        if let Some(path) = d["file"].as_str() {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let text = pr3_app_lib::bench::extract_document(name, &bytes)?;
+            db.index_file_snapshot(name, &text, &bytes, None)
+        } else {
+            db.import_document(name, string(d, "text")?)
+        }
+        .map_err(|e| e.to_string())?;
     }
     let library = Arc::new(Mutex::new(db));
     let model = Path::new(string(v, "model")?);
@@ -95,15 +102,21 @@ fn request(run: &mut Run, v: &Value) -> Result<Value, String> {
                     }
                 }));
             let start = Instant::now();
-            let outcome = block_on(run.host.as_ref().ok_or("PR3 not initialized")?.send(
-                string(v, "question")?.into(),
-                0,
-                move |event| {
-                    if let Ok(mut e) = captured.lock() {
-                        e.push(event)
-                    }
-                },
-            ));
+            let host = run.host.as_ref().ok_or("PR3 not initialized")?;
+            let question = string(v, "question")?.into();
+            let record = move |event| {
+                if let Ok(mut e) = captured.lock() {
+                    e.push(event);
+                }
+            };
+            let outcome = if v["chat"] == true {
+                let controls =
+                    serde_json::from_value(v.get("controls").cloned().unwrap_or_else(|| json!({})))
+                        .map_err(|e| e.to_string())?;
+                block_on(host.send_chat(question, controls, 0, record))
+            } else {
+                block_on(host.send(question, 0, record))
+            };
             let (answer, error) = match outcome {
                 Ok(actions) => (
                     actions
@@ -120,6 +133,13 @@ fn request(run: &mut Run, v: &Value) -> Result<Value, String> {
             Ok(
                 json!({"answer":answer,"error":error,"seconds":start.elapsed().as_secs_f64(),"events":*events.lock().map_err(|_|"events lock")?,"traces":*traces.lock().map_err(|_|"traces lock")?}),
             )
+        }
+        // The upstream agent starts a fresh tool and inference budget on each
+        // user message. Keep the loaded GGUF for the rest of the conversation.
+        "next_turn" if run.engine.is_some() => {
+            run.calls = 0;
+            run.rounds = 0;
+            Ok(json!({"ready":true}))
         }
         "generate" => {
             run.rounds += 1;

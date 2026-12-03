@@ -142,6 +142,8 @@ pub enum TurnEvent {
     /// Actual side effects of this exchange, independent of the generated reply.
     Result {
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        response_ms: Option<u64>,
     },
     Token {
         text: String,
@@ -656,8 +658,8 @@ impl Host {
                     .unwrap_or_else(|| task::STOPPED.into())
             };
             tasks.end(id, Err(reason.clone()), now());
-            if let Some(text) = tasks.result_line(id) {
-                on_event(TurnEvent::Result { text });
+            if let Some(event) = tasks.result_event(id) {
+                on_event(event);
             }
             return Err(tasks
                 .persistence_result(id)
@@ -679,8 +681,8 @@ impl Host {
             }
         };
         tasks.end(id, Ok(reply.clone()), now());
-        if let Some(text) = tasks.result_line(id) {
-            on_event(TurnEvent::Result { text });
+        if let Some(event) = tasks.result_event(id) {
+            on_event(event);
         }
         tasks.persistence_result(id)?;
         Ok(reply)
@@ -801,6 +803,7 @@ impl Host {
             let mut original = controls.unwrap_or_else(|| chat::ChatControls {
                 web: pr3_tool::research::command(&text).is_some_and(|(_, web)| web),
                 websites: String::new(),
+                ..Default::default()
             });
             // The visible Web switch can revoke an old retry permission. It may
             // never upgrade an originally local request or broaden source scope.
@@ -854,9 +857,25 @@ impl Host {
                 emit(event);
             }
         };
+        let mut documents = None;
         let persisted = if let Some(controls) = &controls {
             (|| {
                 controls.validate().map_err(HostError::Host)?;
+                // Resolve the previous local selection before replacing the retry record.
+                let lookup = if self.tools.contains_key(pr3_tool::documents::SEARCH) {
+                    self.document_lookup(session, &text, controls)
+                } else {
+                    Ok(None)
+                };
+                let local = lookup
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .filter(|d| !d.ids.is_empty())
+                    .map(|d| chat::ChatControls {
+                        document_ids: d.ids.clone(),
+                        ..Default::default()
+                    });
                 self.research_store
                     .as_ref()
                     .ok_or_else(|| HostError::Host("Chat needs persistent task storage".into()))?
@@ -865,10 +884,12 @@ impl Host {
                     .save_chat_request(
                         session.0,
                         &text,
-                        &serde_json::to_string(controls)
+                        &serde_json::to_string(local.as_ref().unwrap_or(controls))
                             .map_err(|e| HostError::Host(e.to_string()))?,
                     )
-                    .map_err(|e| HostError::Host(e.to_string()))
+                    .map_err(|e| HostError::Host(e.to_string()))?;
+                documents = lookup?;
+                Ok(())
             })()
         } else if let Some(db) = &self.research_store {
             db.lock()
@@ -888,12 +909,26 @@ impl Host {
             if self.tasks()?.email_instruction(session) {
                 self.capture_email_instruction(session, &text).await
             } else {
-                self.turn(session, text, controls, utc_offset_minutes, recorded)
-                    .await
+                self.turn(
+                    session,
+                    text,
+                    controls,
+                    documents,
+                    utc_offset_minutes,
+                    recorded,
+                )
+                .await
             }
             #[cfg(not(feature = "legacy-email-bench"))]
-            self.turn(session, text, controls, utc_offset_minutes, recorded)
-                .await
+            self.turn(
+                session,
+                text,
+                controls,
+                documents,
+                utc_offset_minutes,
+                recorded,
+            )
+            .await
         };
         let outcome = match &result {
             Ok(actions) => actions
@@ -906,19 +941,19 @@ impl Host {
                 .unwrap_or_else(|| Err("the turn ended without an answer".to_string())),
             Err(error) => Err(error.to_string()),
         };
-        let (seems_new, result_line, saved) = {
+        let (seems_new, result_event, saved) = {
             let mut tasks = self.tasks()?;
             tasks.end(session, outcome, now());
             (
                 tasks.seems_new(session),
-                tasks.result_line(session),
+                tasks.result_event(session),
                 tasks.persistence_result(session),
             )
         };
-        if let Some(text) = result_line
+        if let Some(event) = result_event
             && let Ok(mut emit) = on_event.lock()
         {
-            emit(TurnEvent::Result { text });
+            emit(event);
         }
         if seems_new && let Ok(mut emit) = on_event.lock() {
             emit(TurnEvent::NewTask);
@@ -1087,6 +1122,7 @@ impl Host {
         session: SessionId,
         text: String,
         controls: Option<chat::ChatControls>,
+        documents: Option<chat::document_lookup::Lookup>,
         utc_offset_minutes: i32,
         on_event: F,
     ) -> Result<Vec<Action>, HostError>
@@ -1098,12 +1134,19 @@ impl Host {
         let restoring = self.core()?.history(session).next().is_none();
         self.restore(session)?;
         let on_event = Arc::new(Mutex::new(on_event));
-        let research_turn = if controls.is_some() {
-            chat::direct_research(&text, self.research_state(session)?.is_some())
+        let research_turn = if documents.is_some() {
+            false
+        } else if let Some(controls) = &controls {
+            (controls.web && chat::lookup_name(&text).is_some())
+                || chat::direct_research(
+                    &text,
+                    self.research_state(session)?.is_some(),
+                    self.tasks()?.chat_entries(session),
+                )
         } else {
             self.research_state(session)?.is_some() || pr3_tool::research::command(&text).is_some()
         };
-        if !research_turn && self.research_state(session)?.is_none() {
+        if documents.is_none() && !research_turn && self.research_state(session)?.is_none() {
             self.catch_up(session, &on_event).await?;
         }
         self.cancelled(session)?;
@@ -1127,7 +1170,7 @@ impl Host {
                 .map_err(|e| HostError::Host(e.to_string()))?;
         }
         let mut notes = match &self.memory {
-            Some(memory) if text.len() <= MAX_LOOKUP_BYTES => {
+            Some(memory) if documents.is_none() && text.len() <= MAX_LOOKUP_BYTES => {
                 pr3_tool::notes_for(memory, &text, session, now())
             }
             _ => Vec::new(),
@@ -1140,10 +1183,12 @@ impl Host {
             .filter(|m| m.role == pr3_core::Role::User)
             .count();
         let research = self.research_state(session)?;
-        let context = {
+        let context = if documents.is_some() {
+            None
+        } else {
             let tasks = self.tasks()?;
             let earlier = tasks.said(session);
-            if restoring || research.is_some() {
+            if restoring || research_turn || chat::lookup_name(&text).is_some() {
                 pr3_tool::memory::task_context(&earlier, &text)
             } else if earlier.len().saturating_sub(1) > remembered {
                 // The current user message is persisted before entering the core.
@@ -1185,6 +1230,7 @@ impl Host {
                     utterance: &utterance,
                     controls,
                     research: research_turn,
+                    documents,
                 },
                 on_event,
                 &mut generated,
@@ -1323,11 +1369,16 @@ impl Host {
             utterance,
             controls,
             research: mut research_turn,
+            documents,
         } = routing;
         let mut for_ui = Vec::new();
-        let mut document_turn = utterance.starts_with("Search my documents:")
+        let inspection = documents.as_ref().and_then(|d| d.inspection);
+        let mut document_turn = documents.is_some()
+            || utterance.starts_with("Search my documents:")
             || (controls.is_none() && self.tasks()?.has_document_sources(session));
         let mut document_answer: Option<String> = None;
+        let mut document_hits: Option<Vec<String>> = None;
+        let mut document_citations = None;
         research_turn |= controls.is_none() && self.tasks()?.has_research_sources(session);
         let mut research_answer: Option<String> = None;
         // Turn-local runtime state, never inferred from messages or source text.
@@ -1347,19 +1398,43 @@ impl Host {
             }
             match action {
                 Action::Infer(mut request) => {
-                    if research_turn || controls.is_none() {
+                    if documents.is_some() {
+                        let ready = document_hits.as_ref().is_some_and(|hits| !hits.is_empty());
+                        request.tools.retain(|t| {
+                            if ready {
+                                t.name == pr3_tool::documents::ANSWER
+                            } else {
+                                t.name == pr3_tool::documents::SEARCH
+                            }
+                        });
+                        if ready {
+                            request.messages.push(Message::new(Role::System, "Use answer_documents now if the retrieved passages answer the latest question. Choose an exact quotation and its source ID. Cite each distinct requirement once. If evidence is insufficient, say so.".into(), now()));
+                            if let Some(spec) = request.tools.first_mut() {
+                                let mut schema: Value = serde_json::from_str(&spec.parameters)
+                                    .map_err(|e| HostError::Host(e.to_string()))?;
+                                schema["properties"]["citations"]["items"] = serde_json::json!({
+                                    "type":"object", "properties":{"source":{"type":"string","enum":document_hits},"quote":{"type":"string"}},
+                                    "required":["source","quote"],"additionalProperties":false
+                                });
+                                spec.parameters = schema.to_string();
+                            }
+                        }
+                    } else if research_turn || controls.is_none() {
                         request.tools.retain(|tool| {
                             pr3_tool::research::is_tool(&tool.name) == research_turn
                         });
                     } else {
-                        self.chat_discovery(&mut request, utterance);
+                        self.chat_discovery(&mut request, utterance)?;
                     }
-                    if research_turn && research_answer.is_none() {
-                        self.research_context(&mut request, utterance)?;
+                    let retrieval = if research_turn && research_answer.is_none() {
+                        let retrieval = self.research_context(&mut request, utterance)?;
                         if identity_repair {
                             research_context::restrict_identity_repair(&mut request)?;
                         }
-                    }
+                        retrieval
+                    } else {
+                        None
+                    };
                     offered_research_tools.clear();
                     offered_research_tools.extend(request.tools.iter().map(|t| t.name.clone()));
                     offered_source_refs = request
@@ -1379,11 +1454,34 @@ impl Host {
                     // The checked report is already the final product. Route it through
                     // the core's ordinary completion boundary without another model
                     // generation that could fail or rewrite the validated quotations.
-                    let generated = if let Some(report) = &research_answer {
+                    let generated = if let Some(report) = research_answer
+                        .as_ref()
+                        .or(document_answer.as_ref().filter(|_| documents.is_some()))
+                    {
                         Ok(Ok(Generation {
                             content: report.clone(),
                             info: GenerationInfo {
-                                model: "PR3 research report".into(),
+                                model: "PR3 source report".into(),
+                                engine: "runtime".into(),
+                                ..GenerationInfo::default()
+                            },
+                            ..Generation::default()
+                        }))
+                    } else if let Some(call) =
+                        retrieval.or_else(|| document_citations.take()).or_else(|| {
+                            documents
+                                .as_ref()
+                                .filter(|_| document_hits.is_none())
+                                .map(|scope| ProposedToolCall {
+                                    name: pr3_tool::documents::SEARCH.into(),
+                                    arguments: serde_json::json!({"query":scope.query}).to_string(),
+                                })
+                        })
+                    {
+                        Ok(Ok(Generation {
+                            tool_calls: vec![call],
+                            info: GenerationInfo {
+                                model: "PR3 source lookup".into(),
                                 engine: "runtime".into(),
                                 ..GenerationInfo::default()
                             },
@@ -1423,6 +1521,7 @@ impl Host {
                             // call in a mixed batch to the core. A model cannot pair
                             // research with an unrelated action to escape its limits.
                             if !research_turn
+                                && documents.is_none()
                                 && let Some(controls) = &controls
                                 && g.tool_calls
                                     .iter()
@@ -1439,7 +1538,10 @@ impl Host {
                                 } else if document_turn || g.content.contains("[document:") {
                                     g.content = document_answer
                                         .clone()
-                                        .unwrap_or_else(|| pr3_tool::documents::NO_ANSWER.into());
+                                        .unwrap_or_else(|| match documents.as_ref() {
+                                            Some(scope) if !scope.ids.is_empty() => "I couldn't find a verified answer in the selected files.".into(),
+                                            _ => pr3_tool::documents::NO_ANSWER.into(),
+                                        });
                                 }
                                 if let Some(content) =
                                     self.tasks()?.completion(session, utterance, &g.content)
@@ -1517,7 +1619,8 @@ impl Host {
                     {
                         Err("Read one of the currently offered, unread requested candidate references. A cached reread was not executed; the existing call budget still applies.".to_string()).into()
                     } else {
-                        self.run_tool(&call, ctx, research_turn).await
+                        self.run_tool(&call, ctx, research_turn, documents.as_ref())
+                            .await
                     };
                     // Keep the actual tool result even if the core lock is unavailable.
                     // Feeding its outcome below still reports that runtime failure.
@@ -1525,6 +1628,18 @@ impl Host {
                         .core()
                         .ok()
                         .and_then(|core| core.tool_sources(&call.name, &sources));
+                    if documents.is_some() && call.name == pr3_tool::documents::SEARCH {
+                        document_hits = Some(sources.clone());
+                        if let (Some(scope), Ok(output)) = (&documents, &result)
+                            && let Some(answer) =
+                                scope.passage_answer(output, self.research_store.as_ref())
+                        {
+                            match answer {
+                                Ok(call) => document_citations = Some(call),
+                                Err(reason) => document_answer = Some(reason),
+                            }
+                        }
+                    }
                     let (success, output) = match result {
                         Ok(text) => (true, text),
                         Err(error) => (false, error),
@@ -1540,7 +1655,9 @@ impl Host {
                         pr3_tool::documents::SEARCH | pr3_tool::documents::ANSWER
                     ) {
                         document_turn = true;
-                        if call.name == pr3_tool::documents::ANSWER {
+                        if inspection.is_some() {
+                            document_answer = Some(output.clone());
+                        } else if call.name == pr3_tool::documents::ANSWER {
                             document_answer = success.then(|| output.clone());
                         }
                     }
@@ -1781,7 +1898,13 @@ impl Host {
     /// Runs a call the core has already validated against the tool's schema, on a
     /// blocking worker thread, since a tool may wait on the network as `read_web_page`
     /// does.
-    async fn run_tool(&self, call: &ToolCall, ctx: ToolContext, researching: bool) -> ToolOutput {
+    async fn run_tool(
+        &self,
+        call: &ToolCall,
+        ctx: ToolContext,
+        researching: bool,
+        documents: Option<&chat::document_lookup::Lookup>,
+    ) -> ToolOutput {
         if researching && !pr3_tool::research::is_tool(&call.name) {
             return Err("Research can only collect, read and cite sources. Other tools need a separate user request.".into()).into();
         }
@@ -1791,6 +1914,27 @@ impl Host {
         let arguments: Map<String, Value> = match serde_json::from_str(&call.arguments) {
             Ok(Value::Object(map)) => map,
             _ => return Err("arguments must be a JSON object".to_string()).into(),
+        };
+        let tool = if let Some(scope) = documents {
+            let Some(db) = &self.research_store else {
+                return Err("Document library is unavailable".to_owned()).into();
+            };
+            let answer = match call.name.as_str() {
+                pr3_tool::documents::SEARCH => false,
+                pr3_tool::documents::ANSWER => true,
+                _ => {
+                    return Err("Only document tools are available for this request.".to_owned())
+                        .into();
+                }
+            };
+            Arc::from(pr3_tool::documents::selected(
+                db.clone(),
+                answer,
+                scope.ids.clone(),
+                scope.inspection,
+            ))
+        } else {
+            tool
         };
         let ran = tauri::async_runtime::spawn_blocking(move || {
             // A tool that panics fails its call instead of the whole turn.
@@ -3628,9 +3772,7 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, TurnEvent::Token { .. } | TurnEvent::Approval { .. }))
         );
-        assert!(events.contains(&TurnEvent::Result {
-            text: "1 memory note saved".into()
-        }));
+        assert!(events.iter().any(|e| matches!(e, TurnEvent::Result { text, response_ms: Some(_) } if text == "1 memory note saved")));
         let saved = store.lock().unwrap().recent(10, now()).unwrap();
         assert_eq!(saved[0].text, "the meeting is at 14:30.");
         assert_eq!(saved[0].status, Status::Confirmed);
@@ -3643,7 +3785,8 @@ mod tests {
                 matches!(result.unwrap().as_slice(), [Action::Failed { reason, .. }] if reason.starts_with("Memory was not changed:"))
             );
             assert!(events.contains(&TurnEvent::Result {
-                text: "1 memory save failed".into()
+                text: "1 memory save failed".into(),
+                response_ms: None,
             }));
         }
         assert_eq!(store.lock().unwrap().recent(10, now()).unwrap().len(), 1);
@@ -3804,7 +3947,7 @@ mod tests {
                 let mail: serde_json::Value = serde_json::from_str(rows.trim()).unwrap();
                 assert_eq!(mail["body"], "The project meeting is at 14:30.");
             }
-            assert!(events.lock().unwrap().iter().any(|event| matches!(event, TurnEvent::Result { text } if if approve { text.contains("added to sandbox outbox") } else { text.contains("No email sent") && text.contains("not completed") })));
+            assert!(events.lock().unwrap().iter().any(|event| matches!(event, TurnEvent::Result { text, .. } if if approve { text.contains("added to sandbox outbox") } else { text.contains("No email sent") && text.contains("not completed") })));
             second.finish_task(id).unwrap();
             drop(second);
             let store = Arc::new(Mutex::new(SqliteMemory::open(&db_path).unwrap()));

@@ -29,9 +29,14 @@ path = "src/e2e_main.rs"
 required-features = ["e2e"]
 
 [build-dependencies]
+cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+lopdf = { version = "0.47", default-features = false }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+roxmltree = "0.20"
+base64 = "0.22"
 pr3-core = { workspace = true, features = ["std"] }
 pr3-llamacpp = { path = "../../../crate/pr3-llamacpp" }
 pr3-memory = { workspace = true, features = ["std"] }
@@ -52,6 +57,12 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 sha2 = "0.10"
 zeroize = "1"
 tauri-plugin-wdio-webdriver = { version = "=1.5.1", optional = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+cap-std = "4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
 # The computer's name, shown on paired phones.
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]

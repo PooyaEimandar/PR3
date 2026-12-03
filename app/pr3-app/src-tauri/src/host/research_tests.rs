@@ -243,7 +243,7 @@ fn stop_requires_explicit_retry_and_research_cannot_call_unrelated_tools() {
         arguments: "{}".into(),
     };
     assert!(
-        tauri::async_runtime::block_on(host.run_tool(&call, ctx, true))
+        tauri::async_runtime::block_on(host.run_tool(&call, ctx, true, None))
             .result
             .is_err()
     );
@@ -888,6 +888,7 @@ fn online_search_and_batched_reads_leave_a_round_for_a_rejected_citation() {
         super::chat::ChatControls {
             web: true,
             websites: String::new(),
+            ..Default::default()
         },
         0,
         move |event| sink.lock().unwrap().push(event),

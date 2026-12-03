@@ -5,3 +5,5 @@
 *.png binary
 *.icns binary
 *.ico binary
+*.pdf binary
+*.docx binary

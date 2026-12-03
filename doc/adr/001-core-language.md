@@ -16,7 +16,7 @@ Part of the [PR3 documentation](../README.md).
 **Costs accepted (where C++ would have been easier).**
 - llama.cpp is C/C++; Rust owns the bindings. Mitigated by the `pr3-llamacpp` strategy ([Sec. 4.3](../architecture.md#43-inference-strategy)).
 - Toolchain reach: console SDKs, some certified OEM toolchains and exotic MCUs are C/C++-only. Mitigated by the protocol-first reach model and `pr3-client-c` ([Sec. 4.2](../architecture.md#42-rust-workspace-host-api-c-abi-and-protocol-client), [Sec. 6.5](../deployment.md#65-what-ships-where)).
-- A single Rust+Unreal Emscripten binary is fragile. Mitigated by compiling the C client with the Unreal fork's own emsdk ([Sec. 6.6](../deployment.md#66-browser-wasm-and-unreal-html5-integration)).
+- A single Rust+Unreal Emscripten binary is fragile. Mitigated by compiling the C client with the Unreal fork's own emsdk.
 - Core ML/MLX/ExecuTorch have native C++/ObjC APIs. Not blocking; llama.cpp and the platform-model shims cover the baseline.
 
 **Alternatives rejected.**

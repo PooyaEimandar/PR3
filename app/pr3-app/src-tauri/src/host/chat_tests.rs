@@ -6,6 +6,7 @@ use serde_json::json;
 struct ChatModel {
     db: pr3_tool::documents::Library,
     mixed: bool,
+    calls: std::sync::atomic::AtomicUsize,
 }
 impl Backend for ChatModel {
     fn label(&self) -> String {
@@ -16,6 +17,7 @@ impl Backend for ChatModel {
         r: &InferenceRequest,
         _: &mut dyn FnMut(&str),
     ) -> Result<Generation, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let text = r
             .messages
             .iter()
@@ -32,6 +34,22 @@ impl Backend for ChatModel {
             arguments: args.to_string(),
         };
         if text == "Hello" {
+            return Ok(Generation {
+                content: "Hello!".into(),
+                ..Generation::default()
+            });
+        }
+        if text == "Repeat the greeting" {
+            assert!(
+                r.messages
+                    .iter()
+                    .any(|m| m.role == Role::Assistant && m.content == "Hello!")
+            );
+            assert!(
+                !r.messages
+                    .iter()
+                    .any(|m| m.role == Role::Tool || m.content.contains("Alpha price is 25."))
+            );
             return Ok(Generation {
                 content: "Hello!".into(),
                 ..Generation::default()
@@ -119,6 +137,7 @@ fn make_host(db: pr3_tool::documents::Library, search: Arc<SearchLog>, mixed: bo
         Arc::new(ChatModel {
             db: db.clone(),
             mixed,
+            calls: Default::default(),
         }),
         tools,
     )
@@ -176,6 +195,10 @@ fn natural_research_and_ordinary_tools_share_a_task_and_saved_sources_survive_re
     assert_eq!(
         chat(&host, "What time is it?", ChatControls::default()).0,
         "The clock returned the time."
+    );
+    assert_eq!(
+        chat(&host, "Repeat the greeting", ChatControls::default()).0,
+        "Hello!"
     );
     assert_eq!(host.current_task().unwrap().unwrap().card.id, id);
     assert_eq!(host.task_cards().unwrap().len(), 1);
@@ -257,6 +280,7 @@ fn web_requires_composer_permission_and_uses_only_the_actual_message() {
         ChatControls {
             web: true,
             websites: String::new(),
+            ..Default::default()
         },
     );
     assert_eq!(*search.0.lock().unwrap(), ["Research the latest plans"]);
@@ -267,6 +291,7 @@ fn web_requires_composer_permission_and_uses_only_the_actual_message() {
         ChatControls {
             web: true,
             websites: String::new(),
+            ..Default::default()
         },
     );
     assert_eq!(search.0.lock().unwrap().len(), 1);
@@ -281,7 +306,8 @@ fn inline_scope_is_validated_before_task_creation_and_survives_changed_questions
             "Research plans".into(),
             ChatControls {
                 web: true,
-                websites: "https://example.org".into()
+                websites: "https://example.org".into(),
+                ..Default::default()
             },
             0,
             |_| {}
@@ -295,6 +321,7 @@ fn inline_scope_is_validated_before_task_creation_and_survives_changed_questions
         ChatControls {
             web: true,
             websites: "example.org".into(),
+            ..Default::default()
         },
     );
     let id = host.current_task().unwrap().unwrap().card.id;
@@ -304,6 +331,7 @@ fn inline_scope_is_validated_before_task_creation_and_survives_changed_questions
         ChatControls {
             web: true,
             websites: "docs.example.org".into(),
+            ..Default::default()
         },
     );
     assert_eq!(host.chat_scope().unwrap(), ["docs.example.org"]);
@@ -313,6 +341,7 @@ fn inline_scope_is_validated_before_task_creation_and_survives_changed_questions
         ChatControls {
             web: true,
             websites: String::new(),
+            ..Default::default()
         },
     );
     assert_eq!(host.chat_scope().unwrap(), ["docs.example.org"]);
@@ -330,6 +359,7 @@ fn inline_scope_is_validated_before_task_creation_and_survives_changed_questions
         ChatControls {
             web: true,
             websites: "other.example".into(),
+            ..Default::default()
         },
         0,
         |_| {},
@@ -348,6 +378,7 @@ fn retry_restores_only_the_controls_of_that_request() {
         ChatControls {
             web: true,
             websites: String::new(),
+            ..Default::default()
         },
         0,
         move |event| {
@@ -398,6 +429,7 @@ fn retry_web_control_can_revoke_but_cannot_upgrade_permission() {
             ChatControls {
                 web: original_web,
                 websites: String::new(),
+                ..Default::default()
             },
             0,
             move |event| {
@@ -415,6 +447,7 @@ fn retry_web_control_can_revoke_but_cannot_upgrade_permission() {
             Some(ChatControls {
                 web: !original_web,
                 websites: String::new(),
+                ..Default::default()
             }),
             0,
             |_| {},
@@ -425,5 +458,98 @@ fn retry_web_control_can_revoke_but_cannot_upgrade_permission() {
         ));
         assert!(!db.lock().unwrap().research(id).unwrap().unwrap().web);
         assert_eq!(search.0.lock().unwrap().len(), searched);
+    }
+}
+
+#[test]
+fn online_full_name_lookup_spends_one_model_round_on_a_single_matching_page() {
+    const QUESTION: &str = "Who is Mira Vale?";
+    const FACT: &str = "Mira Vale is an illustrator and author.";
+    struct Profiles;
+    impl pr3_tool::research::SearchWeb for Profiles {
+        fn search(&self, topic: &str) -> Result<Vec<pr3_tool::research::SearchHit>, String> {
+            assert_eq!(topic, QUESTION);
+            Ok(["Other author", "Mira Vale"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| pr3_tool::research::SearchHit {
+                    url: format!("https://example.org/p{i}"),
+                    title: name.into(),
+                    snippet: "Unverified preview.".into(),
+                })
+                .collect())
+        }
+    }
+    impl pr3_tool::web::Fetch for Profiles {
+        fn fetch(&self, url: &str) -> Result<pr3_tool::web::Fetched, String> {
+            assert_eq!(url, "https://example.org/p1");
+            Ok(pr3_tool::web::Fetched {
+                url: url.into(),
+                media_type: "text/plain".into(),
+                body: FACT.as_bytes().into(),
+            })
+        }
+    }
+
+    let db = library();
+    let model = Arc::new(ChatModel {
+        db: db.clone(),
+        mixed: false,
+        calls: Default::default(),
+    });
+    let host = Host::new(
+        model.clone(),
+        pr3_tool::research::tools(
+            db.clone(),
+            Some(Arc::new(Profiles)),
+            Some(Arc::new(Profiles)),
+        ),
+    )
+    .unwrap()
+    .with_tasks(db, 30)
+    .unwrap();
+    let (answer, events) = chat(
+        &host,
+        QUESTION,
+        ChatControls {
+            web: true,
+            websites: String::new(),
+            ..Default::default()
+        },
+    );
+    assert!(
+        answer.contains(FACT)
+            && answer.contains("[research:")
+            && !answer.contains("Unverified preview")
+    );
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            TurnEvent::Tool {
+                name,
+                success: true,
+                ..
+            } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, [SEARCH, READ, ANSWER]);
+    assert_eq!(model.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn only_standalone_names_qualify_for_direct_web_lookup() {
+    assert_eq!(
+        chat::lookup_name("Who is Mira Vale?").as_deref(),
+        Some("mira vale")
+    );
+    for other in [
+        "Who is my doctor?",
+        "Who is My Friend?",
+        "Who is Mira Vale? Compare both profiles.",
+        "Who is Mira Vale, using my documents?",
+        "What time is it?",
+    ] {
+        assert!(chat::lookup_name(other).is_none(), "{other}");
     }
 }

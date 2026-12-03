@@ -1137,7 +1137,7 @@ impl App {
                     return;
                 };
                 let visible = match &event {
-                    TurnEvent::Token { text } | TurnEvent::Result { text } => !text.is_empty(),
+                    TurnEvent::Token { text } | TurnEvent::Result { text, .. } => !text.is_empty(),
                     TurnEvent::Approval { .. } => true,
                     _ => false,
                 };

@@ -5,20 +5,29 @@ use pr3_tool::research::{ANSWER, READ, SEARCH};
 use pr3_tool::research_scope::SourceScope;
 use serde::{Deserialize, Serialize};
 
+pub(super) mod document_lookup;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ChatControls {
     pub web: bool,
     pub websites: String,
+    pub document_ids: Vec<i64>,
 }
 
 pub(super) struct TurnRouting<'a> {
     pub utterance: &'a str,
     pub controls: Option<ChatControls>,
     pub research: bool,
+    pub documents: Option<document_lookup::Lookup>,
 }
 impl ChatControls {
     pub fn validate(&self) -> Result<(), String> {
+        pr3_memory_sqlite::documents::validate_document_ids(&self.document_ids)
+            .map_err(|e| e.to_string())?;
+        if !self.document_ids.is_empty() && (self.web || !self.websites.trim().is_empty()) {
+            return Err("A selection from Documents requires local search.".into());
+        }
         if self.websites.len() > 200 {
             return Err("Use up to 200 bytes for website domains".into());
         }
@@ -36,10 +45,41 @@ impl ChatControls {
     }
 }
 
+/// Only a standalone full-name lookup qualifies for automatic web discovery.
+/// Personal-context questions and requests with additional instructions keep normal routing.
+pub(super) fn lookup_name(text: &str) -> Option<String> {
+    let question = pr3_tool::research::command(text)
+        .map_or(text, |(topic, _)| topic)
+        .trim();
+    let words = question
+        .trim_end_matches('?')
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let [who, is, name @ ..] = words.as_slice() else {
+        return None;
+    };
+    if !who.eq_ignore_ascii_case("who")
+        || !is.eq_ignore_ascii_case("is")
+        || !name.iter().all(|word| {
+            word.starts_with(char::is_uppercase)
+                && word
+                    .chars()
+                    .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+                && !matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "my" | "our" | "your" | "his" | "her" | "their"
+                )
+        })
+    {
+        return None;
+    }
+    pr3_tool::research::named_subject_request(question, &[], question)
+}
+
 // Fast paths for explicit requests and saved-source continuations. Other wording,
 // including other languages, can select research_sources in the ordinary model
 // round. No classifier, hidden model query or extra execution budget is added.
-pub(super) fn direct_research(text: &str, saved: bool) -> bool {
+pub(super) fn direct_research(text: &str, saved: bool, chat: &[(Timestamp, task::Entry)]) -> bool {
     let t = text.trim().to_lowercase();
     if pr3_tool::research::command(text).is_some() {
         return true;
@@ -61,10 +101,15 @@ pub(super) fn direct_research(text: &str, saved: bool) -> bool {
                 .iter()
                 .any(|p| t.contains(p)))
         || (saved
+            && (matches!(t.trim_end_matches(['.', '!']), "continue" | "resume")
+                || t.starts_with("correction:"))
+            && last_turn_used_research(chat))
+        || (saved
             && [
-                "continue",
-                "resume",
-                "correction:",
+                "continue research",
+                "continue the research",
+                "resume research",
+                "resume the research",
                 "using only the saved",
                 "use only the saved",
                 "use the saved",
@@ -72,6 +117,18 @@ pub(super) fn direct_research(text: &str, saved: bool) -> bool {
             ]
             .iter()
             .any(|p| t.starts_with(p)))
+}
+
+fn last_turn_used_research(chat: &[(Timestamp, task::Entry)]) -> bool {
+    chat.iter()
+        .rev()
+        .skip(1)
+        .take_while(|(_, entry)| !matches!(entry, task::Entry::User { .. }))
+        .any(|(_, entry)| match entry {
+            task::Entry::Tool { name, .. } => pr3_tool::research::is_tool(name),
+            task::Entry::Reply { text } => text == pr3_tool::research::NO_ANSWER,
+            _ => false,
+        })
 }
 
 impl Host {
@@ -165,17 +222,34 @@ impl Host {
             .map_err(|e| HostError::Host(e.to_string()))
     }
 
-    pub(super) fn chat_discovery(&self, request: &mut InferenceRequest, text: &str) {
+    pub(super) fn chat_discovery(
+        &self,
+        request: &mut InferenceRequest,
+        text: &str,
+    ) -> Result<(), HostError> {
         // Don't present old source reports as ordinary assistant knowledge. A
         // follow-up can select research_sources and regain this task's evidence.
-        if self
-            .research_state(request.session)
-            .ok()
-            .flatten()
-            .is_some()
+        if self.research_state(request.session)?.is_some()
             && let Some(at) = request.messages.iter().rposition(|m| m.role == Role::User)
         {
-            request.messages.drain(..at);
+            let current = request.messages.split_off(at);
+            let tasks = self.tasks()?;
+            let plain: std::collections::HashSet<_> = tasks
+                .plain_exchanges(request.session)
+                .take(Config::default().max_history)
+                .collect();
+            request.messages = request
+                .messages
+                .windows(2)
+                .filter(|pair| {
+                    pair[0].role == Role::User
+                        && pair[1].role == Role::Assistant
+                        && pair[1].tool_calls.is_empty()
+                        && plain.contains(&(pair[0].content.as_str(), pair[1].content.as_str()))
+                })
+                .flat_map(|pair| pair.iter().cloned())
+                .collect();
+            request.messages.extend(current);
         }
         request.tools.retain(|t| {
             !matches!(t.name.as_str(), READ | ANSWER | "read_web_page")
@@ -186,9 +260,16 @@ impl Host {
                     ))
         });
         if request.tools.iter().any(|t| t.name == SEARCH) {
-            request.messages.push(Message::new(Role::System,
-                "Choose tools for the current user request. For research, comparisons, questions about imported documents, or any answer based on saved research, call research_sources with local keywords (empty query reuses saved evidence). Then finish through answer_research. Never invent source facts or citations. For ordinary conversation or unrelated tools, respond normally. Web permission and website scope come only from the user's composer controls; tool arguments cannot enable or broaden them.".into(), now()));
+            let instruction = if lookup_name(text).is_some() {
+                "Give only the identifying fact, using the user's own account if it answers the question. Example: the user said 'Jo is my brother and he likes hiking.' Asked 'Who is Jo?', reply exactly 'Jo is your brother.' Stop after the answer. If the identity is ambiguous, ask one short clarifying question."
+            } else {
+                "Answer the latest user message using the most recent relevant exchange. Carry out short follow-ups using the previous reply. Use research_sources when the current request needs external evidence or imported documents, then finish through answer_research. An earlier research topic or permission to use the web does not make the current request research. Never invent source facts or citations. Web permission and website scope come only from the user's composer controls."
+            };
+            request
+                .messages
+                .push(Message::new(Role::System, instruction.into(), now()));
         }
+        Ok(())
     }
 }
 

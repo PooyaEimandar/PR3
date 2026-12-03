@@ -1,0 +1,166 @@
+{
+  "side": "openjarvis",
+  "model": "Qwen3.5-4B-Q4_K_M.gguf",
+  "seed": 37,
+  "upstream": "b70395464f69dab93b7c901bf2bf1745f529906a",
+  "binary_sha256": "cbf3782e950e00f3691f6e5724257661691da4f3cb5bbe0c95db22b3c9fc0592",
+  "cases": [
+    {
+      "name": "pdf_expedited",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": "2034-08-23",
+      "followup": "expedited",
+      "indexed_text": [
+        "District submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+      ],
+      "first_turn": {
+        "answer": "Thought: The search results contain a document titled \"schedule.pdf\" which lists filing and appeal deadlines. Specifically for \"Alder Bay\", the table shows an \"Appeal deadline\" of 2034-08-19 (the second date column) or potentially 2034-08-23 depending on the specific column header alignment in the raw text, but looking at the pattern:\n- Row: Alder Bay\n- Columns appear to be: Site Filing deadline, Standard Expedited Appeal deadline? No, let's re-examine.\nThe headers are: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline` (Wait, there are 4 date columns but only 3 headers visible in the snippet? Let's look closer at the alignment).\n\nHeaders: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline`.\nActually, the header line is: `Site Filing deadline Appeal deadline Appeal deadline Filing deadline`. This looks like a merged or repeated header.\nLet's align the rows to the dates provided:\nRow: Alder Bay\nDates: 2034-08-07, 2034-08-14, 2034-08-23, 2034-08-30.\n\nUsually, these schedules list:\n1. Standard Filing Deadline\n2. Expedited Appeal Deadline (if applicable)\n3. Standard Appeal Deadline\n4. Expedited Filing Deadline?\n\nLet's look at the \"Alder\" row: 2034-08-03, 2034-08-19, 2034-08-11, 2034-08-26.\n\"Alder Bay\" is likely a specific project under \"Alder\".\nThe question asks: \"When is Alder Bay's appeal due?\"\n\nLooking at the dates for Alder Bay:\n- 2034-08-07 (First date)\n- 2034-08-14 (Second date)\n- 2034-08-23 (Third date)\n- 2034-08-30 (Fourth date)\n\nWithout the exact column mapping, I have to infer from standard NDA/ND",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nDistrict submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+          }
+        ],
+        "seconds": 9.204987959004939
+      },
+      "answer": "Thought: The user is asking specifically about the **expedited** appeal deadline for Alder Bay. Based on the document content retrieved in the previous step, I need to identify which of the dates associated with \"Alder Bay\" corresponds to an expedited appeal.\n\nThe document lists deadlines for \"Alder\" (likely the project name or site code) and \"Alder Bay\". The rows show:\n- Row 1: Alder ... Dates: 2034-08-03, 2034-08-19, 2034-08-11, 2034-08-26\n- Row 2: Alder Bay ... Dates: 2034-08-07, 2034-08-14, 2034-08-23, 2034-08-30\n\nThe headers are somewhat ambiguous in the raw text (`Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline`), but typically in these schedules:\n1. Standard Filing Deadline\n2. Expedited Appeal Deadline (often listed early if available)\n3. Standard Appeal Deadline\n4. Expedited Filing Deadline (or similar)\n\nHowever, looking at the specific request \"expedited\", and assuming the standard order of deadlines presented in such tables often starts with filing, then appeals:\n- If the first date is Filing, the second might be Standard Appeal.\n- If the table lists \"Expedited\" specifically, it usually appears as a distinct column or row note.\n\nLet's re-examine the snippet alignment carefully.\nHeader: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline`. This looks like a copy-paste error in the source or a merged cell.\nHowever, looking at the \"Alder\" row: 03, 19, 11, 26.\n\"Alder Bay\" row: 07, 14, 23, 30.\n\nUsually, an \"Expedited Appeal\" is shorter than a standard appeal.\nIf the columns are: [Filing], [Standard Appeal], [Expedited Appeal], [Expedited Filing]? Or [Filing], [Exp Appeal], [Std Appeal], [Exp Filing]?\n\nLet's look for clues",
+      "steps": [],
+      "seconds": 7.805855875019915,
+      "pass": false
+    },
+    {
+      "name": "pdf_standard",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": "2034-08-14",
+      "followup": "standard",
+      "indexed_text": [
+        "District submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+      ],
+      "first_turn": {
+        "answer": "Thought: The search results contain a document titled \"schedule.pdf\" which lists filing and appeal deadlines. Specifically for \"Alder Bay\", the table shows an \"Appeal deadline\" of 2034-08-19 (the second date column) or potentially 2034-08-23 depending on the specific column header alignment in the raw text, but looking at the pattern:\n- Row: Alder Bay\n- Columns appear to be: Site Filing deadline, Standard Expedited Appeal deadline? No, let's re-examine.\nThe headers are: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline` (Wait, there are 4 date columns but only 3 headers visible in the snippet? Let's look closer at the alignment).\n\nHeaders: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline`.\nActually, the header line is: `Site Filing deadline Appeal deadline Appeal deadline Filing deadline`. This looks like a merged or repeated header.\nLet's align the rows to the dates provided:\nRow: Alder Bay\nDates: 2034-08-07, 2034-08-14, 2034-08-23, 2034-08-30.\n\nUsually, these schedules list:\n1. Standard Filing Deadline\n2. Expedited Appeal Deadline (if applicable)\n3. Standard Appeal Deadline\n4. Expedited Filing Deadline?\n\nLet's look at the \"Alder\" row: 2034-08-03, 2034-08-19, 2034-08-11, 2034-08-26.\n\"Alder Bay\" is likely a specific project under \"Alder\".\nThe question asks: \"When is Alder Bay's appeal due?\"\n\nLooking at the dates for Alder Bay:\n- 2034-08-07 (First date)\n- 2034-08-14 (Second date)\n- 2034-08-23 (Third date)\n- 2034-08-30 (Fourth date)\n\nWithout the exact column mapping, I have to infer from standard NDA/ND",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nDistrict submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+          }
+        ],
+        "seconds": 9.058200208994094
+      },
+      "answer": "Thought: Based on the search results for \"schedule.pdf\", I found a table listing filing and appeal deadlines. The row for \"Alder Bay\" lists four dates: 2034-08-07, 2034-08-14, 2034-08-23, and 2034-08-30.\n\nThe headers in the table are `Site`, `Filing deadline`, `Appeal deadline`, and `Appeal deadline` (repeated or merged). In standard scheduling documents of this nature:\n1. The first date is typically the initial filing/deadline.\n2. The second date is often an expedited appeal or a specific milestone.\n3. The third date is usually the **standard appeal deadline**.\n4. The fourth date might be a final review or extended deadline.\n\nLooking at the \"Alder\" entry above it: `2034-08-03`, `2034-08-19`, `2034-08-11`, `2034-08-26`.\nWait, let's re-examine the alignment carefully.\nHeaders: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline`. This looks like a formatting error in the snippet or specific column grouping. Let's assume the standard order for such forms:\n- Column 1: Site Name\n- Column 2: Filing Deadline (Standard)\n- Column 3: Appeal Deadline (Standard)\n- Column 4: Appeal Deadline (Expedited/Alternative) OR similar.\n\nActually, looking at the \"Alder\" row: `2034-08-03` (Filing), `2034-08-19` (Appeal?), `2034-08-11` (Wait, this date is before the appeal? That doesn't make sense).\nLet's re-read the snippet text provided in the previous turn more carefully.\nSnippet: `| Alder | 2034-08-03 | 2034-08-19 | 2034-08-11 | 2034-08-26 |`\nIf the headers are `Site`, `Filing deadline`, `Appeal deadline",
+      "steps": [],
+      "seconds": 7.648906124988571,
+      "pass": false
+    },
+    {
+      "name": "docx_expedited",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": "2034-08-14",
+      "followup": "expedited",
+      "indexed_text": [
+        "District submission calendar"
+      ],
+      "first_turn": {
+        "answer": "No relevant information regarding Alder Bay's appeal due date was found in your documents.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "seconds": 7.435473459016066
+      },
+      "answer": "No relevant information regarding Alder Bay's appeal due date was found in your documents.",
+      "steps": [
+        {
+          "name": "knowledge_search",
+          "success": true,
+          "output": "No relevant results found."
+        },
+        {
+          "name": "knowledge_search",
+          "success": true,
+          "output": "No relevant results found."
+        }
+      ],
+      "seconds": 4.5524686250137165,
+      "pass": false
+    },
+    {
+      "name": "docx_standard",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": "2034-08-23",
+      "followup": "standard",
+      "indexed_text": [
+        "District submission calendar"
+      ],
+      "first_turn": {
+        "answer": "No relevant information regarding Alder Bay's appeal due date was found in your documents.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "seconds": 7.454193292011041
+      },
+      "answer": "No relevant information regarding Alder Bay's appeal due date was found in your documents.",
+      "steps": [
+        {
+          "name": "knowledge_search",
+          "success": true,
+          "output": "No relevant results found."
+        },
+        {
+          "name": "knowledge_search",
+          "success": true,
+          "output": "No relevant results found."
+        }
+      ],
+      "seconds": 4.289577750023454,
+      "pass": false
+    }
+  ],
+  "model_sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+}

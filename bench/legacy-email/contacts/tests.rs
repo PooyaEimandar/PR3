@@ -447,7 +447,7 @@ fn installed_model_captures_corrects_resumes_and_opens_the_approved_draft() {
         assert!(view.card.line.contains("email app"));
         assert!(!view.finished);
         assert!(events.lock().unwrap().iter().any(
-            |e| matches!(e, TurnEvent::Result { text } if text.contains("delivery unverified"))
+            |e| matches!(e, TurnEvent::Result { text, .. } if text.contains("delivery unverified"))
         ));
         println!(
             "email_workflow seed={seed} approved_drafts=1 turn_ms={} total_ms={} sending_verified=false",

@@ -10,6 +10,15 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        let source = "src/documents/folders/picker.m";
+        println!("cargo:rerun-if-changed={source}");
+        println!("cargo:rustc-link-lib=framework=UniformTypeIdentifiers");
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .compile("pr3_folder_picker");
+    }
     // Folders are named in the singular, so Tauri is told where the capabilities are.
     let attributes = tauri_build::Attributes::new().capabilities_path_pattern("./capability/**/*");
     if let Err(error) = tauri_build::try_build(attributes) {

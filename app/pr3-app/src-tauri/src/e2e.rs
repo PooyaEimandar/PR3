@@ -234,5 +234,6 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // synthetic provider keys can never reach the network in these workflows.
     app.manage(crate::web::open(Some(&dir), true).0);
     app.manage(crate::speech::Speech::open(app.handle()));
+    crate::documents::folders::start(app.handle());
     Ok(())
 }

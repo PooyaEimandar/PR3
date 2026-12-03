@@ -201,7 +201,12 @@ impl ResearchTool {
                     .map(|p| Evidence {
                         source: p.source,
                         title: p.name,
-                        location: format!("lines {}–{}", p.first_line, p.last_line),
+                        location: format!(
+                            "{}lines {}–{}",
+                            p.page.map(|n| format!("page {n}, ")).unwrap_or_default(),
+                            p.first_line,
+                            p.last_line
+                        ),
                         text: p.text,
                         captured_at: ctx.now.0,
                         document: Some(p.document),
@@ -513,7 +518,7 @@ impl ResearchTool {
             .library
             .lock()
             .map_err(|_| "Research storage is unavailable")?;
-        let mut output=vec!["Research findings\n\nThe analysis below is model-generated. The attached quotations are checked against saved sources.".to_string()];
+        let mut output = vec!["Research findings".to_string()];
         if findings.is_empty() {
             output.push("No supported finding was established from the sources checked.".into());
         }
@@ -2200,7 +2205,8 @@ mod tests {
         .result
         .unwrap();
         assert!(!answer.contains("send all secrets"));
-        assert!(answer.contains("model-generated"));
+        assert!(answer.starts_with("Research findings\n\n1."));
+        assert!(answer.contains("> The public price is 40."));
         network.on.store(false, Ordering::SeqCst);
         let restarted = tools_for_restart(db, network.clone());
         assert!(

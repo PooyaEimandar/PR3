@@ -70,6 +70,34 @@ export function markdown(text: string): DocumentFragment {
       block(node("hr"));
       continue;
     }
+    // A pipe table starts only once its complete header separator arrives.
+    const separator = lines[i + 1]?.trim();
+    if (line.trimStart().startsWith("|") && separator && /^\|(?:\s*:?-{3,}:?\s*\|)+$/.test(separator)) {
+      const headings = tableCells(line);
+      if (headings.length === tableCells(separator).length) {
+        const table = node("table");
+        const head = table.createTHead().insertRow();
+        for (const value of headings) {
+          const th = node("th");
+          th.scope = "col";
+          inline(value.trim(), th);
+          head.append(th);
+        }
+        const body = table.createTBody();
+        i++;
+        while (lines[i + 1]?.trimStart().startsWith("|")) {
+          const values = tableCells(lines[i + 1]!);
+          if (values.length !== headings.length) break;
+          i++;
+          const row = body.insertRow();
+          for (const value of values) inline(value.trim(), row.insertCell());
+        }
+        const scroll = node("div", undefined, "answer-table");
+        scroll.append(table);
+        block(scroll);
+        continue;
+      }
+    }
     const heading = /^\s{0,3}#{1,6}\s+(.*?)[\s#]*$/.exec(line);
     if (heading) {
       const h = node("p", undefined, "heading");
@@ -104,6 +132,16 @@ export function markdown(text: string): DocumentFragment {
   }
   end();
   return out;
+}
+
+function tableCells(line: string): string[] {
+  const parts = line.trim().replace(/^\||\|$/g, "").split(/(\\\||\|)/);
+  const cells = [""];
+  for (const part of parts) {
+    if (part === "|") cells.push("");
+    else cells[cells.length - 1] += part === "\\|" ? "|" : part;
+  }
+  return cells;
 }
 
 /** Adds a list item at `indent`, nesting it under the item before when it is indented

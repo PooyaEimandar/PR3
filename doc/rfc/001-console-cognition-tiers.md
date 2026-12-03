@@ -36,4 +36,4 @@ Devkit/SDK access, TRC/XR/Lotcheck review, platform policy on cross-title user d
 
 ## 6. Trigger to schedule this work
 
-Any one of: a studio with SDK access asks and co-funds the port; a next-generation platform ships an on-device ML/LLM API usable by third-party titles; or a devkit and idle time make a ggml-CPU + `no_std` core experiment on Xbox cheap enough to produce a real datapoint. Absent these, the only console work is keeping `pr3-core` `no_std`-clean and `pr3-client-c` building.
+Any one of: a studio with SDK access asks and co-funds the port; a next-generation platform ships an on-device ML/LLM API usable by third-party titles; or a devkit and idle time make a ggml-CPU + `no_std` core experiment on Xbox cheap enough to produce a real datapoint. Until then, shared portability work is limited to the existing `no_std` core checks.

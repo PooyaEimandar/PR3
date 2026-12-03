@@ -12,6 +12,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_macros))] // tests may assert (clippy.toml)
 
 pub mod continuity;
+pub mod document_folders;
 pub mod documents;
 pub mod encryption;
 pub mod research;
@@ -212,6 +213,18 @@ const MIGRATIONS: &[&str] = &[
     // different task or transferred as permission to another device.
     "CREATE TABLE chat_requests(task INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
       utterance_hash TEXT NOT NULL, controls TEXT NOT NULL);",
+    // v12: local folder permissions and scan checkpoints never enter continuity.
+    "ALTER TABLE documents ADD COLUMN manual INTEGER NOT NULL DEFAULT 1;
+     ALTER TABLE document_passages ADD COLUMN page INTEGER;
+     CREATE TABLE document_folders(id INTEGER PRIMARY KEY AUTOINCREMENT, grant TEXT NOT NULL UNIQUE, label TEXT NOT NULL);
+     CREATE TABLE document_files(folder INTEGER NOT NULL REFERENCES document_folders(id) ON DELETE CASCADE,
+       path TEXT NOT NULL, stamp TEXT NOT NULL, document INTEGER REFERENCES documents(id) ON DELETE SET NULL,
+       PRIMARY KEY(folder,path));
+     CREATE INDEX document_files_snapshot ON document_files(document);",
+    // Old imports have no original-byte evidence. Revisit retained folder grants on the next scan.
+    "ALTER TABLE documents ADD COLUMN file_sha256 BLOB CHECK(length(file_sha256)=32);
+     CREATE INDEX documents_name_hash ON documents(name,file_sha256);
+     UPDATE document_files SET stamp='' WHERE document IS NOT NULL;",
 ];
 
 const COLUMNS: &str = "m.id, m.text, m.status, m.principal, m.created_at, m.valid_at,

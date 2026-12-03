@@ -24,7 +24,7 @@ For an existing plaintext database, PR3 persists the new key first, takes an exc
 
 The linked SQLCipher engine must embed SQLite **3.54.0 or newer** for the mismatched-WAL page-size fix in [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html). The lockfile selects SQLCipher 4.20.0 / SQLite 3.54.1 through `rusqlite 0.42`. An encrypted-storage regression checks the runtime SQLite version: an audit-clean version of the plain SQLite bundle alone does not establish that the SQLCipher build contains the fix.
 
-Migration removes the live plaintext file; it cannot erase old filesystem snapshots, backups, or physical remnants on flash storage. Existing plaintext diagnostic traces and explicitly exported chats are outside database encryption. Tracing remains opt-in. Contacts are held in memory and reread from the device address book; this change does not add a persistent contacts database. Pairing credentials and approval/audit files are separate from the database and retain their existing protection.
+Migration removes the live plaintext file; it cannot erase old filesystem snapshots, backups, or physical remnants on flash storage. Existing plaintext diagnostic traces and explicitly exported chats are outside database encryption. Tracing remains opt-in. Pairing credentials and approval/audit files are separate from the database and retain their existing protection.
 
 ## Acceptance on Android
 
@@ -32,9 +32,9 @@ Use synthetic data first and save the recovery code before testing key loss.
 
 1. Upgrade a build with a remembered fact and an unfinished task. Verify both survive the migration, restart, correction, and deletion. Pending/uncertain actions must still require review and must not replay.
 2. Open Storage, authenticate, save the code somewhere private, and dismiss the dialog. Check that the code disappears when the app backgrounds. Canceling authentication must reveal nothing.
-3. Lock/unlock and restart the phone; repeat after changing biometrics. Confirm ordinary storage access and the separate email-approval prompt still behave correctly.
+3. Lock/unlock and restart the phone; repeat after changing biometrics. Confirm the database opens after unlock and showing the recovery code still requires authentication.
 4. With an isolated debug test database, remove its wrapping key without deleting the database. Check that the app shows the locked state, cannot send messages or actions, and leaves the file intact. A wrong code must change neither the database nor the key store. The right code, followed by restart, must restore the same facts and tasks.
-5. Repeat with an invalidated wrapping key and with interrupted migration/key-wrapper writes. Verify recovery uses the fresh alias and no successful/uncertain email handoff is replayed.
+5. Repeat with an invalidated wrapping key and with interrupted migration/key-wrapper writes. Verify recovery uses the fresh alias and reopening the database never replays an action.
 
 [Recorded checks and artifact hashes](../bench/rebaseline/evidence/storage-2026-11-07.json) cover encrypted round trips, plaintext migration, interrupted/blocked migration, wrong keys, tampered ciphertext, missing keys, failed vault writes, and an isolated native UI recovery workflow. The UI fixture replaces only key custody/authentication with a marked temporary fixture; production SQLCipher, IPC, storage recovery, and chat gating execute normally. It is debug-only and cannot be compiled into a release.
 

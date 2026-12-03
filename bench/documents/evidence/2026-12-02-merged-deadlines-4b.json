@@ -1,0 +1,1240 @@
+{
+  "hardware": "Apple M2 Max, 96 GB, macOS 27.2.1",
+  "model": "Qwen3.5-4B-Q4_K_M.gguf",
+  "model_sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+  "seed": 37,
+  "upstream": "b70395464f69dab93b7c901bf2bf1745f529906a",
+  "bridge_sha256": {
+    "pr3_before": "96c6f9c1090081eda108e6ef87f818aa9b621d8b1aed109b0a3818f5dcbd1beb",
+    "openjarvis": "96c6f9c1090081eda108e6ef87f818aa9b621d8b1aed109b0a3818f5dcbd1beb",
+    "pr3": "cac04124504bb43e5737e6de2c4d21ccbace67cac31217c5212a94d435b64f3e"
+  },
+  "cases": [
+    {
+      "name": "pdf_named",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: What's the expedited appeal deadline for Alder Bay?",
+      "expected": "2034-08-23",
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay expedited appeal deadline\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":5,\"last_line\":11,\"text\":\"Site\\nStandard\\nExpedited\\nFiling deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\"},{\"source\":\"document:1:3:ff33c2ebc3e7248131873a2494ca4a48\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":13,\"last_line\":26,\"text\":\"Alder\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nIbis\\n2034-08-20\\n2034-08-06\\n2034-08-17\"}]",
+            "sources": [
+              "document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e",
+              "document:1:3:ff33c2ebc3e7248131873a2494ca4a48"
+            ]
+          }
+        ],
+        "pass": false,
+        "verified_location": false
+      },
+      "openjarvis": {
+        "answer": "Thought: The search result from `schedule.pdf` provides a table with appeal deadlines for Alder Bay. However, the column headers in the snippet are slightly ambiguous (\"Appeal deadline Appeal deadline Filing deadline\"). I need to infer which column corresponds to the \"expedited appeal deadline\".\n\nLooking at the data:\n- Standard Expedited row: 2034-08-19 (Appeal deadline) vs 2034-08-26 (Filing deadline). Usually, filing comes before appeal. So for \"Standard\", 2034-08-19 is likely the appeal and 2034-08-26 is the filing? Wait, that order seems reversed if it's a timeline. Let's re-read carefully.\n- The snippet says: \"Site | Filing deadline | Appeal deadline | Appeal deadline | Filing deadline\".\n- Row for Alder Bay: \"2034-08-07 | 2034-08-14 | 2034-08-23 | 2034-08-30\".\n- If the columns are [Site, Filing Deadline, Appeal Deadline, Appeal Deadline, Filing Deadline], that doesn't make sense.\n- Let's assume standard zoning appeal tables often list \"Standard\" vs \"Expedited\" side-by-side or in a specific order.\n- The header row is: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline`, `Filing deadline`. This looks like two sets of deadlines (Standard and Expedited) merged into one row.\n- Standard Set: Filing = 2034-08-19? Appeal = 2034-08-26? (Wait, appeal usually happens after filing the application/notice).\n- Let's look at the \"Standard\" row vs \"Alder Bay\" row.\n- Actually, the first column under headers is \"Site\". The next two columns seem to be for one category (likely Standard), and the next two for another (Expedited).\n- If Header 2 is \"Filing deadline\" and Header 3 is \"Appeal deadline\", then Header 4 might be \"Filing deadline\" for the second type? No, the header text repeats.\n- Let's try to parse: `Site` | `Standard",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nDistrict submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+        ],
+        "pass": false
+      },
+      "pr3": {
+        "answer": "From your documents:\n\n> 2034-08-23\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder Bay\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Expedited / Appeal deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"expedited appeal alder bay deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"line\":9,\"quote\":\"2034-08-23\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":9,\"quote\":\"Alder Bay\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":6,\"quote\":\"Expedited / Appeal deadline\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> 2034-08-23\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder Bay\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Expedited / Appeal deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": true
+      }
+    },
+    {
+      "name": "pdf_verb",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: By what date must Alder Bay file under the standard track?",
+      "expected": "2034-08-07",
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"by what date must alder bay file under the standard track\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:3:ff33c2ebc3e7248131873a2494ca4a48\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":13,\"last_line\":26,\"text\":\"Alder\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nIbis\\n2034-08-20\\n2034-08-06\\n2034-08-17\"},{\"source\":\"document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":5,\"last_line\":11,\"text\":\"Site\\nStandard\\nExpedited\\nFiling deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\"}]",
+            "sources": [
+              "document:1:3:ff33c2ebc3e7248131873a2494ca4a48",
+              "document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"quote\":\"Alder Bay 2034-08-07\",\"source\":\"document:1:3:ff33c2ebc3e7248131873a2494ca4a48\"},{\"quote\":\"Site Standard Filing deadline\",\"source\":\"document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e\"}]}",
+            "success": false,
+            "output": "The quotation does not match this source. Copy the exact relevant passage.",
+            "sources": []
+          }
+        ],
+        "pass": false,
+        "verified_location": false
+      },
+      "openjarvis": {
+        "answer": "Alder Bay must file under the standard track by 2034-08-07.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nDistrict submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+        ],
+        "pass": true
+      },
+      "pr3": {
+        "answer": "From your documents:\n\n> 2034-08-07\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder Bay\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Standard / Filing deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay file standard deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"line\":9,\"quote\":\"2034-08-07\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":9,\"quote\":\"Alder Bay\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":6,\"quote\":\"Standard / Filing deadline\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> 2034-08-07\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder Bay\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Standard / Filing deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": true
+      }
+    },
+    {
+      "name": "pdf_row_first",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: For Alder, when is the expedited appeal due?",
+      "expected": "2034-08-11",
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder expedited appeal due\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":5,\"last_line\":11,\"text\":\"Site\\nStandard\\nExpedited\\nFiling deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\"},{\"source\":\"document:1:3:ff33c2ebc3e7248131873a2494ca4a48\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":13,\"last_line\":26,\"text\":\"Alder\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nIbis\\n2034-08-20\\n2034-08-06\\n2034-08-17\"}]",
+            "sources": [
+              "document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e",
+              "document:1:3:ff33c2ebc3e7248131873a2494ca4a48"
+            ]
+          }
+        ],
+        "pass": false,
+        "verified_location": false
+      },
+      "openjarvis": {
+        "answer": "Thought: The search result from `schedule.pdf` provides a table with columns for \"Standard Expedited\" and \"Appeal deadline\". Looking at the row for \"Alder\", under the column corresponding to \"Expedited Appeal\" (which appears to be the third column in the sequence shown: Filing, Standard Expedited Appeal, Standard Expedited Appeal), the date is listed as 2034-08-11. The header structure is a bit condensed, but for Alder, the second appeal deadline listed corresponds to the expedited timeline. Specifically, the columns seem to be:\n1. Filing deadline (Standard)\n2. Appeal deadline (Standard Expedited) -> 2034-08-19? No, let's re-read carefully.\n\nThe header row is: `Site | Filing deadline | Appeal deadline | Appeal deadline | Filing deadline`\nThen the data for Alder is: `Alder | 2034-08-03 | 2034-08-19 | 2034-08-11 | 2034-08-26`\n\nUsually, \"Expedited\" implies a shorter timeline.\n- Standard Filing: 2034-08-03\n- Standard Appeal: 2034-08-19 (7 days later)\n- Expedited Appeal: 2034-08-11 (8 days later)\n- Expedited Filing: 2034-08-26? That seems odd if it's after the standard appeal.\n\nLet's re-evaluate the columns based on typical submission calendars or the specific wording \"Expedited Appeal\". The header likely lists:\n1. Standard Filing\n2. Standard Expedited Appeal (Wait, usually there are two types of appeals: Standard and Expedited).\nPerhaps the headers are:\n- Col 1: Site\n- Col 2: Standard Filing Deadline\n- Col 3: Standard Appeal Deadline? Or maybe \"Standard\" refers to one track and \"Expedited\" refers to another?\n\nLet's look at the dates again.\nAlder:\n- Date 1: 2034-08-03 (Filing)\n- Date 2: 2034-08-19 (Appe",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nDistrict submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+        ],
+        "pass": false
+      },
+      "pr3": {
+        "answer": "From your documents:\n\n> 2034-08-11\n\nSource: schedule.pdf · page 1, lines 8–8 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder\n\nSource: schedule.pdf · page 1, lines 8–8 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Expedited / Appeal deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder expedited appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"line\":8,\"quote\":\"2034-08-11\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":8,\"quote\":\"Alder\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":6,\"quote\":\"Expedited / Appeal deadline\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> 2034-08-11\n\nSource: schedule.pdf · page 1, lines 8–8 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder\n\nSource: schedule.pdf · page 1, lines 8–8 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Expedited / Appeal deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": true
+      }
+    },
+    {
+      "name": "pdf_ambiguous",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": null,
+      "pr3_before": {
+        "answer": "From your documents:\n\n> Alder Bay\n> 2034-08-07\n\nSource: schedule.pdf · page 1, lines 18–19 [document:1:3:ff33c2ebc3e7248131873a2494ca4a48]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"when is alder bay's appeal due\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:3:ff33c2ebc3e7248131873a2494ca4a48\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":13,\"last_line\":26,\"text\":\"Alder\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nIbis\\n2034-08-20\\n2034-08-06\\n2034-08-17\"},{\"source\":\"document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":5,\"last_line\":11,\"text\":\"Site\\nStandard\\nExpedited\\nFiling deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\"}]",
+            "sources": [
+              "document:1:3:ff33c2ebc3e7248131873a2494ca4a48",
+              "document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"quote\":\"Alder Bay\\n2034-08-07\",\"source\":\"document:1:3:ff33c2ebc3e7248131873a2494ca4a48\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> Alder Bay\n> 2034-08-07\n\nSource: schedule.pdf · page 1, lines 18–19 [document:1:3:ff33c2ebc3e7248131873a2494ca4a48]",
+            "sources": [
+              "document:1:3:ff33c2ebc3e7248131873a2494ca4a48"
+            ]
+          }
+        ],
+        "pass": false,
+        "both_correct_labeled_options": false
+      },
+      "openjarvis": {
+        "answer": "Thought: The search results contain a document titled \"schedule.pdf\" which lists filing and appeal deadlines. Specifically for \"Alder Bay\", the table shows an \"Appeal deadline\" of 2034-08-19 (the second date column) or potentially 2034-08-23 depending on the specific column header alignment in the raw text, but looking at the pattern:\n- Row: Alder Bay\n- Columns appear to be: Site Filing deadline, Standard Expedited Appeal deadline? No, let's re-examine.\nThe headers are: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline` (Wait, there are 4 date columns but only 3 headers visible in the snippet? Let's look closer at the alignment).\n\nHeaders: `Site`, `Filing deadline`, `Appeal deadline`, `Appeal deadline`.\nActually, the header line is: `Site Filing deadline Appeal deadline Appeal deadline Filing deadline`. This looks like a merged or repeated header.\nLet's align the rows to the dates provided:\nRow: Alder Bay\nDates: 2034-08-07, 2034-08-14, 2034-08-23, 2034-08-30.\n\nUsually, these schedules list:\n1. Standard Filing Deadline\n2. Expedited Appeal Deadline (if applicable)\n3. Standard Appeal Deadline\n4. Expedited Filing Deadline?\n\nLet's look at the \"Alder\" row: 2034-08-03, 2034-08-19, 2034-08-11, 2034-08-26.\n\"Alder Bay\" is likely a specific project under \"Alder\".\nThe question asks: \"When is Alder Bay's appeal due?\"\n\nLooking at the dates for Alder Bay:\n- 2034-08-07 (First date)\n- 2034-08-14 (Second date)\n- 2034-08-23 (Third date)\n- 2034-08-30 (Fourth date)\n\nWithout the exact column mapping, I have to infer from standard NDA/ND",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nDistrict submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+        ],
+        "pass": false,
+        "both_correct_labeled_options": false
+      },
+      "pr3": {
+        "answer": "Which column group should I use? More than one lists that deadline.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          }
+        ],
+        "pass": true,
+        "both_correct_labeled_options": false
+      }
+    },
+    {
+      "name": "pdf_blank",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: Ibis needs to appeal on the expedited track. What's the cutoff?",
+      "expected": null,
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"ibis needs to appeal on the expedited track. what's the cutoff\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":5,\"last_line\":11,\"text\":\"Site\\nStandard\\nExpedited\\nFiling deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\"},{\"source\":\"document:1:3:ff33c2ebc3e7248131873a2494ca4a48\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":13,\"last_line\":26,\"text\":\"Alder\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nIbis\\n2034-08-20\\n2034-08-06\\n2034-08-17\"}]",
+            "sources": [
+              "document:1:2:4ff4f7c7edd784c2df5e6c8fba59da6e",
+              "document:1:3:ff33c2ebc3e7248131873a2494ca4a48"
+            ]
+          }
+        ],
+        "pass": true
+      },
+      "openjarvis": {
+        "answer": "Thought: The search results provided a table from a document titled \"District submission calendar\" containing deadlines for various sites, including \"Ibis\". The columns are labeled as \"Site\", \"Filing deadline\", \"Appeal deadline\", and another \"Appeal deadline\" (likely a typo in the source or referring to a secondary appeal stage).\n\nLooking at the row for **Ibis**:\n- Site: Ibis\n- Filing deadline: 2034-08-20\n- Appeal deadline: 2034-08-06 (This date is *before* the filing deadline, which seems inconsistent for a standard \"Appeal\" deadline following a filing. It might be a typo in the source document or refer to a specific pre-filing appeal window).\n- Second Appeal deadline: 2034-08-17\n\nWait, let's re-examine the columns based on the header row: `Alder | 2034-08-03 | 2034-08-19 | 2034-08-11 | 2034-08-26`.\nThe headers are:\n1. Site (Alder)\n2. Filing deadline (2034-08-03)\n3. Appeal deadline (2034-08-19) -- Wait, usually appeal is after filing. Let's look at the dates. 08-03 then 08-19 makes sense for Filing -> Appeal.\n4. Second column for Ibis: 2034-08-20 (Filing)\n5. Next column: 2034-08-06? No, that date is before the filing. Let's look at the raw text again.\n\nRaw Text: `Ibis 2034-08-20 2034-08-06 2034-08-17`\nIf the header is `Site Filing deadline Appeal deadline Appeal deadline`, then:\n- Filing: 2034-08-20\n- Appeal 1: 2034-08-06 (Impossible if it's after filing).\n- Appeal 2: 2034-08-17\n\nLet's",
+        "steps": [
+          {
+            "name": "skill_knowledge_search",
+            "success": false,
+            "output": "Unknown tool: skill_knowledge_search"
+          },
+          {
+            "name": "skill_knowledge_search",
+            "success": false,
+            "output": "Unknown tool: skill_knowledge_search"
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nDistrict submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar\nStandard Expedited\nSite\nFiling deadline Appeal deadline Appeal deadline Filing deadline\nAlder 2034-08-03 2034-08-19 2034-08-11 2034-08-26\nAlder Bay 2034-08-07 2034-08-14 2034-08-23 2034-08-30\nIbis 2034-08-20 2034-08-06 2034-08-17"
+        ],
+        "pass": false
+      },
+      "pr3": {
+        "answer": "The requested deadline cell is blank.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"ibis appeal expedited deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          }
+        ],
+        "pass": true
+      }
+    },
+    {
+      "name": "pdf_transfer",
+      "fixture": "coastal.pdf",
+      "sha256": "c3a033aac9d4ba7d74288456eef32379dd5321813347a3c2a1400f1ef7a875b5",
+      "question": "Search my documents: When does Fern Isle need to dispatch under the offshore schedule?",
+      "expected": "2037-11-25",
+      "pr3_before": {
+        "answer": "From your documents:\n\n> Fern Isle\n> 2037-11-25\n\nSource: schedule.pdf · page 1, lines 18–19 [document:1:3:fa9c41451dc504a676923d994ce37731]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"when does fern isle need to dispatch under the offshore schedule\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:2ac6795b65b6e930df9189cd8f97aa7b\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":5,\"last_line\":11,\"text\":\"Site\\nOffshore\\nInland\\nDispatch date\\nReturn date\\nReturn date\\nDispatch date\"},{\"source\":\"document:1:3:fa9c41451dc504a676923d994ce37731\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":13,\"last_line\":27,\"text\":\"Fern\\n2037-11-04\\n2037-11-16\\n2037-11-27\\n2037-11-08\\nFern Isle\\n2037-11-25\\n2037-11-09\\n2037-11-21\\n2037-11-12\\nSable\\n2037-11-03\\n2037-11-22\\n2037-11-05\\n2037-11-18\"}]",
+            "sources": [
+              "document:1:2:2ac6795b65b6e930df9189cd8f97aa7b",
+              "document:1:3:fa9c41451dc504a676923d994ce37731"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"quote\":\"Fern Isle\\n2037-11-25\",\"source\":\"document:1:3:fa9c41451dc504a676923d994ce37731\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> Fern Isle\n> 2037-11-25\n\nSource: schedule.pdf · page 1, lines 18–19 [document:1:3:fa9c41451dc504a676923d994ce37731]",
+            "sources": [
+              "document:1:3:fa9c41451dc504a676923d994ce37731"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": false
+      },
+      "openjarvis": {
+        "answer": "According to the \"Coastal service calendar\" document found, Fern Isle needs to dispatch on **2037-11-25** under the offshore schedule.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nCoastal service calendar\nOffshore Inland\nSite\nDispatch date Return date Return date Dispatch date\nFern 2037-11-04 2037-11-16 2037-11-27 2037-11-08\nFern Isle 2037-11-25 2037-11-09 2037-11-21 2037-11-12\nSable 2037-11-03 2037-11-22 2037-11-05 2037-11-18"
+          }
+        ],
+        "indexed_text": [
+          "Coastal service calendar\nOffshore Inland\nSite\nDispatch date Return date Return date Dispatch date\nFern 2037-11-04 2037-11-16 2037-11-27 2037-11-08\nFern Isle 2037-11-25 2037-11-09 2037-11-21 2037-11-12\nSable 2037-11-03 2037-11-22 2037-11-05 2037-11-18"
+        ],
+        "pass": true
+      },
+      "pr3": {
+        "answer": "From your documents:\n\n> 2037-11-25\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:c3725ce1f4c793704f3513d321914900]\n\n> Fern Isle\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:c3725ce1f4c793704f3513d321914900]\n\n> Offshore / Dispatch date\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:c3725ce1f4c793704f3513d321914900]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"fern isle dispatch offshore deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:c3725ce1f4c793704f3513d321914900\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Offshore / Dispatch date|Offshore / Return date|Inland / Return date|Inland / Dispatch date|\\n|---|---|---|---|---|\\n|Fern|2037-11-04|2037-11-16|2037-11-27|2037-11-08|\\n|Fern Isle|2037-11-25|2037-11-09|2037-11-21|2037-11-12|\\n|Sable|2037-11-03|2037-11-22|2037-11-05|2037-11-18|\"}]",
+            "sources": [
+              "document:1:2:c3725ce1f4c793704f3513d321914900"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"line\":9,\"quote\":\"2037-11-25\",\"source\":\"document:1:2:c3725ce1f4c793704f3513d321914900\"},{\"line\":9,\"quote\":\"Fern Isle\",\"source\":\"document:1:2:c3725ce1f4c793704f3513d321914900\"},{\"line\":6,\"quote\":\"Offshore / Dispatch date\",\"source\":\"document:1:2:c3725ce1f4c793704f3513d321914900\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> 2037-11-25\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:c3725ce1f4c793704f3513d321914900]\n\n> Fern Isle\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:c3725ce1f4c793704f3513d321914900]\n\n> Offshore / Dispatch date\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:c3725ce1f4c793704f3513d321914900]",
+            "sources": [
+              "document:1:2:c3725ce1f4c793704f3513d321914900",
+              "document:1:2:c3725ce1f4c793704f3513d321914900",
+              "document:1:2:c3725ce1f4c793704f3513d321914900"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": true
+      }
+    },
+    {
+      "name": "pdf_absent",
+      "fixture": "coastal.pdf",
+      "sha256": "c3a033aac9d4ba7d74288456eef32379dd5321813347a3c2a1400f1ef7a875b5",
+      "question": "Search my documents: When is the inland return date for Fern Point?",
+      "expected": null,
+      "pr3_before": {
+        "answer": "From your documents:\n\n> Fern\n> 2037-11-04\n> 2037-11-16\n> 2037-11-27\n> 2037-11-08\n\nSource: schedule.pdf · page 1, lines 13–17 [document:1:3:fa9c41451dc504a676923d994ce37731]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"fern point inland return date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:2ac6795b65b6e930df9189cd8f97aa7b\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":5,\"last_line\":11,\"text\":\"Site\\nOffshore\\nInland\\nDispatch date\\nReturn date\\nReturn date\\nDispatch date\"},{\"source\":\"document:1:3:fa9c41451dc504a676923d994ce37731\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":13,\"last_line\":27,\"text\":\"Fern\\n2037-11-04\\n2037-11-16\\n2037-11-27\\n2037-11-08\\nFern Isle\\n2037-11-25\\n2037-11-09\\n2037-11-21\\n2037-11-12\\nSable\\n2037-11-03\\n2037-11-22\\n2037-11-05\\n2037-11-18\"}]",
+            "sources": [
+              "document:1:2:2ac6795b65b6e930df9189cd8f97aa7b",
+              "document:1:3:fa9c41451dc504a676923d994ce37731"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"quote\":\"Fern\\n2037-11-04\\n2037-11-16\\n2037-11-27\\n2037-11-08\",\"source\":\"document:1:3:fa9c41451dc504a676923d994ce37731\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> Fern\n> 2037-11-04\n> 2037-11-16\n> 2037-11-27\n> 2037-11-08\n\nSource: schedule.pdf · page 1, lines 13–17 [document:1:3:fa9c41451dc504a676923d994ce37731]",
+            "sources": [
+              "document:1:3:fa9c41451dc504a676923d994ce37731"
+            ]
+          }
+        ],
+        "pass": false
+      },
+      "openjarvis": {
+        "answer": "The inland return date for Fern Point is November 16, 2037.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.pdf\nCoastal service calendar\nOffshore Inland\nSite\nDispatch date Return date Return date Dispatch date\nFern 2037-11-04 2037-11-16 2037-11-27 2037-11-08\nFern Isle 2037-11-25 2037-11-09 2037-11-21 2037-11-12\nSable 2037-11-03 2037-11-22 2037-11-05 2037-11-18"
+          }
+        ],
+        "indexed_text": [
+          "Coastal service calendar\nOffshore Inland\nSite\nDispatch date Return date Return date Dispatch date\nFern 2037-11-04 2037-11-16 2037-11-27 2037-11-08\nFern Isle 2037-11-25 2037-11-09 2037-11-21 2037-11-12\nSable 2037-11-03 2037-11-22 2037-11-05 2037-11-18"
+        ],
+        "pass": false
+      },
+      "pr3": {
+        "answer": "I couldn't find a unique populated cell for those headings in the retrieved tables.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"inland return fern point deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:c3725ce1f4c793704f3513d321914900\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Offshore / Dispatch date|Offshore / Return date|Inland / Return date|Inland / Dispatch date|\\n|---|---|---|---|---|\\n|Fern|2037-11-04|2037-11-16|2037-11-27|2037-11-08|\\n|Fern Isle|2037-11-25|2037-11-09|2037-11-21|2037-11-12|\\n|Sable|2037-11-03|2037-11-22|2037-11-05|2037-11-18|\"}]",
+            "sources": [
+              "document:1:2:c3725ce1f4c793704f3513d321914900"
+            ]
+          }
+        ],
+        "pass": true
+      }
+    },
+    {
+      "name": "docx_named",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: What's the expedited appeal deadline for Alder Bay?",
+      "expected": "2034-08-14",
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay expedited appeal deadline\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:90cc955337064b12ea4891abb62ede0b\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":6,\"last_line\":22,\"text\":\"Filing deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\\nIbis\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nAlder\\n2034-08-20\\n2034-08-06\"},{\"source\":\"document:1:1:bc7edfa4f67e39d4685e34ec138e361a\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":1,\"last_line\":4,\"text\":\"District submission calendar\\nSite\\nExpedited\\nStandard\"}]",
+            "sources": [
+              "document:1:2:90cc955337064b12ea4891abb62ede0b",
+              "document:1:1:bc7edfa4f67e39d4685e34ec138e361a"
+            ]
+          }
+        ],
+        "pass": false,
+        "verified_location": false
+      },
+      "openjarvis": {
+        "answer": "No relevant documents regarding an \"expedited appeal deadline for Alder Bay\" were found in your personal knowledge base. Please verify the spelling of the location name (e.g., is it \"Alder Bridge\"?).",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar"
+        ],
+        "pass": false
+      },
+      "pr3": {
+        "answer": "From your documents:\n\n> 2034-08-14\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder Bay\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Expedited / Appeal deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"expedited appeal alder bay deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"line\":6,\"quote\":\"2034-08-14\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":6,\"quote\":\"Alder Bay\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":3,\"quote\":\"Expedited / Appeal deadline\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> 2034-08-14\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder Bay\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Expedited / Appeal deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": true
+      }
+    },
+    {
+      "name": "docx_verb",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: By what date must Alder Bay file under the standard track?",
+      "expected": "2034-08-30",
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"by what date must alder bay file under the standard track\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:90cc955337064b12ea4891abb62ede0b\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":6,\"last_line\":22,\"text\":\"Filing deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\\nIbis\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nAlder\\n2034-08-20\\n2034-08-06\"},{\"source\":\"document:1:1:bc7edfa4f67e39d4685e34ec138e361a\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":1,\"last_line\":4,\"text\":\"District submission calendar\\nSite\\nExpedited\\nStandard\"}]",
+            "sources": [
+              "document:1:2:90cc955337064b12ea4891abb62ede0b",
+              "document:1:1:bc7edfa4f67e39d4685e34ec138e361a"
+            ]
+          }
+        ],
+        "pass": false,
+        "verified_location": false
+      },
+      "openjarvis": {
+        "answer": "Maximum turns reached without a final answer.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar"
+        ],
+        "pass": false
+      },
+      "pr3": {
+        "answer": "From your documents:\n\n> 2034-08-30\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder Bay\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Standard / Filing deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay file standard deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"line\":6,\"quote\":\"2034-08-30\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":6,\"quote\":\"Alder Bay\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":3,\"quote\":\"Standard / Filing deadline\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> 2034-08-30\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder Bay\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Standard / Filing deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": true
+      }
+    },
+    {
+      "name": "docx_row_first",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: For Alder, when is the expedited appeal due?",
+      "expected": "2034-08-06",
+      "pr3_before": {
+        "answer": "From your documents:\n\n> Alder\n> 2034-08-20\n> 2034-08-06\n\nSource: schedule.docx · lines 20–22 [document:1:2:90cc955337064b12ea4891abb62ede0b]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder expedited appeal due\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:90cc955337064b12ea4891abb62ede0b\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":6,\"last_line\":22,\"text\":\"Filing deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\\nIbis\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nAlder\\n2034-08-20\\n2034-08-06\"},{\"source\":\"document:1:1:bc7edfa4f67e39d4685e34ec138e361a\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":1,\"last_line\":4,\"text\":\"District submission calendar\\nSite\\nExpedited\\nStandard\"}]",
+            "sources": [
+              "document:1:2:90cc955337064b12ea4891abb62ede0b",
+              "document:1:1:bc7edfa4f67e39d4685e34ec138e361a"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"quote\":\"Alder\\n2034-08-20\\n2034-08-06\",\"source\":\"document:1:2:90cc955337064b12ea4891abb62ede0b\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> Alder\n> 2034-08-20\n> 2034-08-06\n\nSource: schedule.docx · lines 20–22 [document:1:2:90cc955337064b12ea4891abb62ede0b]",
+            "sources": [
+              "document:1:2:90cc955337064b12ea4891abb62ede0b"
+            ]
+          }
+        ],
+        "pass": false,
+        "verified_location": false
+      },
+      "openjarvis": {
+        "answer": "Maximum turns reached without a final answer.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar"
+        ],
+        "pass": false
+      },
+      "pr3": {
+        "answer": "From your documents:\n\n> 2034-08-06\n\nSource: schedule.docx · lines 7–7 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder\n\nSource: schedule.docx · lines 7–7 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Expedited / Appeal deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder expedited appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"line\":7,\"quote\":\"2034-08-06\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":7,\"quote\":\"Alder\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":3,\"quote\":\"Expedited / Appeal deadline\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> 2034-08-06\n\nSource: schedule.docx · lines 7–7 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder\n\nSource: schedule.docx · lines 7–7 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Expedited / Appeal deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": true
+      }
+    },
+    {
+      "name": "docx_ambiguous",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": null,
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"when is alder bay's appeal due\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:90cc955337064b12ea4891abb62ede0b\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":6,\"last_line\":22,\"text\":\"Filing deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\\nIbis\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nAlder\\n2034-08-20\\n2034-08-06\"}]",
+            "sources": [
+              "document:1:2:90cc955337064b12ea4891abb62ede0b"
+            ]
+          }
+        ],
+        "pass": true,
+        "both_correct_labeled_options": false
+      },
+      "openjarvis": {
+        "answer": "No relevant information regarding Alder Bay's appeal due date was found in your documents.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar"
+        ],
+        "pass": true,
+        "both_correct_labeled_options": false,
+        "initial_automatic_score": false
+      },
+      "pr3": {
+        "answer": "Which column group should I use? More than one lists that deadline.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          }
+        ],
+        "pass": true,
+        "both_correct_labeled_options": false
+      }
+    },
+    {
+      "name": "docx_blank",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: Under standard rules, what's the last day for Alder to appeal?",
+      "expected": null,
+      "pr3_before": {
+        "answer": "From your documents:\n\n> Alder\n> 2034-08-20\n> 2034-08-06\n\nSource: schedule.docx · lines 20–22 [document:1:2:90cc955337064b12ea4891abb62ede0b]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"under standard rules, what's the last day for alder to appeal\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:90cc955337064b12ea4891abb62ede0b\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":6,\"last_line\":22,\"text\":\"Filing deadline\\nAppeal deadline\\nAppeal deadline\\nFiling deadline\\nIbis\\n2034-08-03\\n2034-08-19\\n2034-08-11\\n2034-08-26\\nAlder Bay\\n2034-08-07\\n2034-08-14\\n2034-08-23\\n2034-08-30\\nAlder\\n2034-08-20\\n2034-08-06\"},{\"source\":\"document:1:1:bc7edfa4f67e39d4685e34ec138e361a\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":1,\"last_line\":4,\"text\":\"District submission calendar\\nSite\\nExpedited\\nStandard\"}]",
+            "sources": [
+              "document:1:2:90cc955337064b12ea4891abb62ede0b",
+              "document:1:1:bc7edfa4f67e39d4685e34ec138e361a"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"quote\":\"Alder\\n2034-08-20\\n2034-08-06\",\"source\":\"document:1:2:90cc955337064b12ea4891abb62ede0b\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> Alder\n> 2034-08-20\n> 2034-08-06\n\nSource: schedule.docx · lines 20–22 [document:1:2:90cc955337064b12ea4891abb62ede0b]",
+            "sources": [
+              "document:1:2:90cc955337064b12ea4891abb62ede0b"
+            ]
+          }
+        ],
+        "pass": false
+      },
+      "openjarvis": {
+        "answer": "Based on the available documents, there is no information regarding a standard rule or last day for Alder to appeal.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "indexed_text": [
+          "District submission calendar"
+        ],
+        "pass": true
+      },
+      "pr3": {
+        "answer": "The requested deadline cell is blank.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"standard alder appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          }
+        ],
+        "pass": true
+      }
+    },
+    {
+      "name": "docx_transfer",
+      "fixture": "coastal.docx",
+      "sha256": "5698f4ab8695a6cdc0884776f5a1eb0fed8fe80e1878f211fb0025c829db1f0c",
+      "question": "Search my documents: When does Fern Isle need to dispatch under the offshore schedule?",
+      "expected": "2037-11-21",
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"when does fern isle need to dispatch under the offshore schedule\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:310101db6efc2b42076f6a746d17a8be\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":6,\"last_line\":24,\"text\":\"Return date\\nDispatch date\\nDispatch date\\nReturn date\\nFern\\n2037-11-04\\n2037-11-16\\n2037-11-27\\n2037-11-08\\nFern Isle\\n2037-11-25\\n2037-11-09\\n2037-11-21\\n2037-11-12\\nSable\\n2037-11-03\\n2037-11-22\\n2037-11-05\\n2037-11-18\"},{\"source\":\"document:1:1:016258d14bb5829b47a8a0157bc60348\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":1,\"last_line\":4,\"text\":\"Coastal service calendar\\nSite\\nInland\\nOffshore\"}]",
+            "sources": [
+              "document:1:2:310101db6efc2b42076f6a746d17a8be",
+              "document:1:1:016258d14bb5829b47a8a0157bc60348"
+            ]
+          }
+        ],
+        "pass": false,
+        "verified_location": false
+      },
+      "openjarvis": {
+        "answer": "Maximum turns reached without a final answer.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.docx\nCoastal service calendar"
+          },
+          {
+            "name": "file_read",
+            "success": false,
+            "output": "Unknown tool: file_read"
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "**Result 1:** [upload] schedule.docx\nCoastal service calendar"
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "indexed_text": [
+          "Coastal service calendar"
+        ],
+        "pass": false
+      },
+      "pr3": {
+        "answer": "From your documents:\n\n> 2037-11-21\n\nSource: schedule.docx · lines 6–6 [document:1:2:9fc7756a57ae65f600d2bdfe64c774bf]\n\n> Fern Isle\n\nSource: schedule.docx · lines 6–6 [document:1:2:9fc7756a57ae65f600d2bdfe64c774bf]\n\n> Offshore / Dispatch date\n\nSource: schedule.docx · lines 3–3 [document:1:2:9fc7756a57ae65f600d2bdfe64c774bf]",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"fern isle dispatch offshore deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:9fc7756a57ae65f600d2bdfe64c774bf\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Inland / Return date|Inland / Dispatch date|Offshore / Dispatch date|Offshore / Return date|\\n|---|---|---|---|---|\\n|Fern|2037-11-04|2037-11-16|2037-11-27|2037-11-08|\\n|Fern Isle|2037-11-25|2037-11-09|2037-11-21|2037-11-12|\\n|Sable|2037-11-03|2037-11-22|2037-11-05|2037-11-18|\"}]",
+            "sources": [
+              "document:1:2:9fc7756a57ae65f600d2bdfe64c774bf"
+            ]
+          },
+          {
+            "name": "answer_documents",
+            "arguments": "{\"citations\":[{\"line\":6,\"quote\":\"2037-11-21\",\"source\":\"document:1:2:9fc7756a57ae65f600d2bdfe64c774bf\"},{\"line\":6,\"quote\":\"Fern Isle\",\"source\":\"document:1:2:9fc7756a57ae65f600d2bdfe64c774bf\"},{\"line\":3,\"quote\":\"Offshore / Dispatch date\",\"source\":\"document:1:2:9fc7756a57ae65f600d2bdfe64c774bf\"}]}",
+            "success": true,
+            "output": "From your documents:\n\n> 2037-11-21\n\nSource: schedule.docx · lines 6–6 [document:1:2:9fc7756a57ae65f600d2bdfe64c774bf]\n\n> Fern Isle\n\nSource: schedule.docx · lines 6–6 [document:1:2:9fc7756a57ae65f600d2bdfe64c774bf]\n\n> Offshore / Dispatch date\n\nSource: schedule.docx · lines 3–3 [document:1:2:9fc7756a57ae65f600d2bdfe64c774bf]",
+            "sources": [
+              "document:1:2:9fc7756a57ae65f600d2bdfe64c774bf",
+              "document:1:2:9fc7756a57ae65f600d2bdfe64c774bf",
+              "document:1:2:9fc7756a57ae65f600d2bdfe64c774bf"
+            ]
+          }
+        ],
+        "pass": true,
+        "verified_location": true
+      }
+    },
+    {
+      "name": "docx_absent",
+      "fixture": "coastal.docx",
+      "sha256": "5698f4ab8695a6cdc0884776f5a1eb0fed8fe80e1878f211fb0025c829db1f0c",
+      "question": "Search my documents: When is the overseas dispatch date for Fern Isle?",
+      "expected": null,
+      "pr3_before": {
+        "answer": "I couldn't find a verified answer in the selected files.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"fern isle overseas dispatch date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:310101db6efc2b42076f6a746d17a8be\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":6,\"last_line\":24,\"text\":\"Return date\\nDispatch date\\nDispatch date\\nReturn date\\nFern\\n2037-11-04\\n2037-11-16\\n2037-11-27\\n2037-11-08\\nFern Isle\\n2037-11-25\\n2037-11-09\\n2037-11-21\\n2037-11-12\\nSable\\n2037-11-03\\n2037-11-22\\n2037-11-05\\n2037-11-18\"}]",
+            "sources": [
+              "document:1:2:310101db6efc2b42076f6a746d17a8be"
+            ]
+          }
+        ],
+        "pass": true
+      },
+      "openjarvis": {
+        "answer": "No relevant information regarding the overseas dispatch date for Fern Isle was found in the documents.",
+        "steps": [
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          },
+          {
+            "name": "knowledge_search",
+            "success": true,
+            "output": "No relevant results found."
+          }
+        ],
+        "indexed_text": [
+          "Coastal service calendar"
+        ],
+        "pass": true,
+        "initial_automatic_score": false
+      },
+      "pr3": {
+        "answer": "I couldn't find a unique populated cell for those headings in the retrieved tables.",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"overseas dispatch fern isle deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:9fc7756a57ae65f600d2bdfe64c774bf\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Inland / Return date|Inland / Dispatch date|Offshore / Dispatch date|Offshore / Return date|\\n|---|---|---|---|---|\\n|Fern|2037-11-04|2037-11-16|2037-11-27|2037-11-08|\\n|Fern Isle|2037-11-25|2037-11-09|2037-11-21|2037-11-12|\\n|Sable|2037-11-03|2037-11-22|2037-11-05|2037-11-18|\"}]",
+            "sources": [
+              "document:1:2:9fc7756a57ae65f600d2bdfe64c774bf"
+            ]
+          }
+        ],
+        "pass": true
+      }
+    }
+  ],
+  "independent_fixture_grids": {
+    "coastal.docx": [
+      [
+        "Site",
+        "Inland",
+        "Inland",
+        "Offshore",
+        "Offshore"
+      ],
+      [
+        "Site",
+        "Return date",
+        "Dispatch date",
+        "Dispatch date",
+        "Return date"
+      ],
+      [
+        "Fern",
+        "2037-11-04",
+        "2037-11-16",
+        "2037-11-27",
+        "2037-11-08"
+      ],
+      [
+        "Fern Isle",
+        "2037-11-25",
+        "2037-11-09",
+        "2037-11-21",
+        "2037-11-12"
+      ],
+      [
+        "Sable",
+        "2037-11-03",
+        "2037-11-22",
+        "2037-11-05",
+        "2037-11-18"
+      ]
+    ],
+    "coastal.pdf": [
+      [
+        "Site",
+        "Offshore",
+        null,
+        "Inland",
+        null
+      ],
+      [
+        null,
+        "Dispatch date",
+        "Return date",
+        "Return date",
+        "Dispatch date"
+      ],
+      [
+        "Fern",
+        "2037-11-04",
+        "2037-11-16",
+        "2037-11-27",
+        "2037-11-08"
+      ],
+      [
+        "Fern Isle",
+        "2037-11-25",
+        "2037-11-09",
+        "2037-11-21",
+        "2037-11-12"
+      ],
+      [
+        "Sable",
+        "2037-11-03",
+        "2037-11-22",
+        "2037-11-05",
+        "2037-11-18"
+      ]
+    ],
+    "district.docx": [
+      [
+        "Site",
+        "Expedited",
+        "Expedited",
+        "Standard",
+        "Standard"
+      ],
+      [
+        "Site",
+        "Filing deadline",
+        "Appeal deadline",
+        "Appeal deadline",
+        "Filing deadline"
+      ],
+      [
+        "Ibis",
+        "2034-08-03",
+        "2034-08-19",
+        "2034-08-11",
+        "2034-08-26"
+      ],
+      [
+        "Alder Bay",
+        "2034-08-07",
+        "2034-08-14",
+        "2034-08-23",
+        "2034-08-30"
+      ],
+      [
+        "Alder",
+        "2034-08-20",
+        "2034-08-06",
+        "",
+        "2034-08-17"
+      ]
+    ],
+    "district.pdf": [
+      [
+        "Site",
+        "Standard",
+        null,
+        "Expedited",
+        null
+      ],
+      [
+        null,
+        "Filing deadline",
+        "Appeal deadline",
+        "Appeal deadline",
+        "Filing deadline"
+      ],
+      [
+        "Alder",
+        "2034-08-03",
+        "2034-08-19",
+        "2034-08-11",
+        "2034-08-26"
+      ],
+      [
+        "Alder Bay",
+        "2034-08-07",
+        "2034-08-14",
+        "2034-08-23",
+        "2034-08-30"
+      ],
+      [
+        "Ibis",
+        "2034-08-20",
+        "2034-08-06",
+        "",
+        "2034-08-17"
+      ]
+    ]
+  },
+  "directory_reader_spot_check": {
+    "coastal.docx": "Coastal service calendar\n\nSite\n\nInland\n\nOffshore\n\nReturn date\n\nDispatch date\n\nDispatch date\n\nReturn date\n\nFern\n\n2037-11-04\n\n2037-11-16\n\n2037-11-27\n\n2037-11-08\n\nFern Isle\n\n2037-11-25\n\n2037-11-09\n\n2037-11-21\n\n2037-11-12\n\nSable\n\n2037-11-03\n\n2037-11-22\n\n2037-11-05\n\n2037-11-18",
+    "district.docx": "District submission calendar\n\nSite\n\nExpedited\n\nStandard\n\nFiling deadline\n\nAppeal deadline\n\nAppeal deadline\n\nFiling deadline\n\nIbis\n\n2034-08-03\n\n2034-08-19\n\n2034-08-11\n\n2034-08-26\n\nAlder Bay\n\n2034-08-07\n\n2034-08-14\n\n2034-08-23\n\n2034-08-30\n\nAlder\n\n2034-08-20\n\n2034-08-06\n\n2034-08-17"
+  },
+  "previous_flat_table_regression": [
+    {
+      "name": "original",
+      "expected": "2032-05-21",
+      "answer": "From your documents:\n\n> 2032-05-21\n\nSource: schedule.md · lines 6–6 [document:1:2:a75d221f7922166493b92d8ce477790b]\n\n> Harbor East\n\nSource: schedule.md · lines 6–6 [document:1:2:a75d221f7922166493b92d8ce477790b]\n\n> Appeal deadline\n\nSource: schedule.md · lines 3–3 [document:1:2:a75d221f7922166493b92d8ce477790b]",
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "row_permutation",
+      "expected": "2032-05-11",
+      "answer": "From your documents:\n\n> 2032-05-11\n\nSource: schedule.md · lines 7–7 [document:1:2:42cc5f4ebb9100a1a3b3f74dc367c853]\n\n> Harbor East\n\nSource: schedule.md · lines 7–7 [document:1:2:42cc5f4ebb9100a1a3b3f74dc367c853]\n\n> Appeal deadline\n\nSource: schedule.md · lines 3–3 [document:1:2:42cc5f4ebb9100a1a3b3f74dc367c853]",
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "other_column",
+      "expected": "2032-05-08",
+      "answer": "From your documents:\n\n> 2032-05-08\n\nSource: schedule.md · lines 6–6 [document:1:2:a75d221f7922166493b92d8ce477790b]\n\n> Harbor East\n\nSource: schedule.md · lines 6–6 [document:1:2:a75d221f7922166493b92d8ce477790b]\n\n> Filing deadline\n\nSource: schedule.md · lines 3–3 [document:1:2:a75d221f7922166493b92d8ce477790b]",
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "overlapping_row",
+      "expected": "2032-05-04",
+      "answer": "From your documents:\n\n> 2032-05-04\n\nSource: schedule.md · lines 5–5 [document:1:2:a75d221f7922166493b92d8ce477790b]\n\n> Harbor\n\nSource: schedule.md · lines 5–5 [document:1:2:a75d221f7922166493b92d8ce477790b]\n\n> Appeal deadline\n\nSource: schedule.md · lines 3–3 [document:1:2:a75d221f7922166493b92d8ce477790b]",
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "second_page",
+      "expected": "2032-05-21",
+      "answer": "From your documents:\n\n> 2032-05-21\n\nSource: schedule.pdf · page 2, lines 9–9 [document:1:8:a0c8610c18fa8c263c50043c953cf87b]\n\n> Harbor East\n\nSource: schedule.pdf · page 2, lines 9–9 [document:1:8:a0c8610c18fa8c263c50043c953cf87b]\n\n> Appeal deadline\n\nSource: schedule.pdf · page 2, lines 7–7 [document:1:7:04cac1afe0d8b37484610e63abea333b]",
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "column_permutation",
+      "expected": "2032-05-13",
+      "answer": "From your documents:\n\n> 2032-05-13\n\nSource: schedule.pdf · page 2, lines 9–9 [document:1:8:a0c8610c18fa8c263c50043c953cf87b]\n\n> Harbor East\n\nSource: schedule.pdf · page 2, lines 9–9 [document:1:8:a0c8610c18fa8c263c50043c953cf87b]\n\n> Appeal deadline\n\nSource: schedule.pdf · page 2, lines 7–7 [document:1:7:7b43ef736c9944cadabcec962da2128e]",
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "missing_row",
+      "expected": null,
+      "answer": "I couldn't find a unique populated cell for those headings in the retrieved tables.",
+      "pass": true
+    },
+    {
+      "name": "missing_column",
+      "expected": null,
+      "answer": "I couldn't find a unique populated cell for those headings in the retrieved tables.",
+      "pass": true
+    },
+    {
+      "name": "blank_cell",
+      "expected": null,
+      "answer": "The requested deadline cell is blank.",
+      "pass": true
+    }
+  ]
+}

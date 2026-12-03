@@ -1,5 +1,6 @@
 // The webview only renders. All decisions live in the Rust runtime, and the types below
 // mirror what its commands send (src-tauri/src).
+import { identityAnswer, researchReplyText, showRecordedResult } from "./identity-answer.ts";
 import { markdown, plain } from "./markdown.ts";
 import { turnStop } from "./turn-stop.ts";
 
@@ -32,7 +33,7 @@ interface ApprovalRequest {
 // What streams in while a turn runs (the host's TurnEvent).
 type TurnEvent =
   | { type: "started"; task: number }
-  | { type: "result"; text: string }
+  | { type: "result"; text: string; response_ms?: number }
   | { type: "token"; text: string }
   | { type: "progress"; text: string }
   | { type: "tool"; name: string; arguments: string; success: boolean; output: string; sources?: string[] }
@@ -62,7 +63,7 @@ interface TaskCard {
 // since the epoch (task.rs's Step).
 type Entry = (
   | { type: "user"; text: string }
-  | { type: "reply"; text: string }
+  | { type: "reply"; text: string; response_ms?: number }
   | { type: "tool"; name: string; arguments: string; success: boolean; output: string; sources?: string[] }
   | { type: "failed"; reason: string }
 ) & { at: number; result?: string };
@@ -127,6 +128,21 @@ function show(kind: string, text: string): HTMLDivElement {
   return el;
 }
 
+function showWorking(bubble: HTMLElement, text = "Working…"): void {
+  const label = bubble.querySelector(".working-label");
+  if (label) { label.textContent = text; return; }
+  const rain = el("span", undefined, "matrix-rain");
+  rain.setAttribute("aria-hidden", "true");
+  for (const bits of ["0\n1\n1\n0", "1\n0\n0\n1", "0\n1\n0\n1"]) {
+    const column = el("i");
+    column.dataset.bits = bits;
+    rain.append(column);
+  }
+  const row = el("div", undefined, "working");
+  row.append(rain, el("span", text, "working-label"));
+  bubble.replaceChildren(row);
+}
+
 function addToLog(node: Node): void {
   log.append(node);
   markDays(log);
@@ -134,12 +150,20 @@ function addToLog(node: Node): void {
 }
 
 // A message's time, at its bottom right: "1:57 PM", as the device writes times.
-function timed<T extends HTMLElement>(node: T, at = Date.now()): T {
+function timed<T extends HTMLElement>(node: T, at = Date.now(), responseMs?: number): T {
   node.dataset.at = String(at);
   const time = el("time", new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }), "at");
   time.dateTime = new Date(at).toISOString();
-  node.append(time);
+  const footer = el("div", undefined, "message-meta");
+  if (responseMs !== undefined) footer.append(responseTime(responseMs));
+  footer.append(time);
+  node.append(footer);
   return node;
+}
+
+function responseTime(ms: number): HTMLElement {
+  const duration = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+  return el("span", `Answered in ${duration}`, "response-time");
 }
 
 const sameDay = (a: number, b: number) => new Date(a).toDateString() === new Date(b).toDateString();
@@ -259,6 +283,12 @@ const toolLines = new ResizeObserver((lines) => {
 
 const memoryChoices = new Set<HTMLButtonElement>();
 function toolNode(t: { name: string; arguments: string; output: string; success: boolean }, taskId: number | null = currentTask): HTMLElement {
+  if (t.name === "search_documents" && t.success && !t.output.startsWith("[")) return el("div", "Checked your document library.", "msg tool");
+  if (t.name === "recall" && t.success) {
+    const details = el("details", undefined, "msg tool");
+    details.append(el("summary", "Checked conversation and memory"), el("pre", t.output));
+    return details;
+  }
   const researchSteps: Record<string, string> = {
     research_sources: "Checked available research sources.",
     read_research_source: "Read a source.",
@@ -273,7 +303,9 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
         if (result.scope?.search_state === "failed") text += " Web search is incomplete.";
       } catch { /* The validated final report shows coverage separately. */ }
     }
-    return el("div", text, `msg tool${t.success ? "" : " failed"}`);
+    const row = el("div", text, `msg tool${t.success ? "" : " failed"}`);
+    if (t.success && text === researchStep) row.dataset.researchStep = "complete";
+    return row;
   }
   if (t.name === "review_memory" && t.success) {
     try {
@@ -346,7 +378,8 @@ function setBusy(busy: boolean): void {
     if (!b.isConnected) memoryChoices.delete(b);
     else b.disabled = busy;
   }
-  button.disabled = busy || storageLocked;
+  button.disabled = busy || storageLocked || attaching;
+  attachButton.disabled = button.disabled;
   button.hidden = busy;
   stopButton.hidden = !busy;
   stopButton.disabled = busy && activeStop?.requested === true;
@@ -354,11 +387,12 @@ function setBusy(busy: boolean): void {
   if (!busy) {
     for (const close of pendingApprovals) close("Request closed. Review the recorded result below.");
   }
-  talk.disabled = busy || storageLocked;
+  talk.disabled = busy || storageLocked || attaching;
   input.disabled = storageLocked;
   languageSelect.disabled = busy || voice !== null;
-  input.placeholder = storageLocked ? "Unlock storage in Settings" : busy ? "PR3 is answering…" : "Message PR3";
-  find("#research-online", HTMLInputElement).disabled = busy || storageLocked;
+  newThread.disabled = busy || storageLocked || attaching;
+  input.placeholder = storageLocked ? "Unlock storage in Settings" : busy ? "PR3 is answering…" : "Ask PR3…";
+  find("#research-online", HTMLInputElement).disabled = busy || storageLocked || attaching || attachments.size > 0;
   find("#research-websites", HTMLInputElement).disabled = busy || storageLocked;
 }
 
@@ -403,38 +437,40 @@ async function retryTask(id: number, status: HTMLElement): Promise<void> {
   } catch (err) { say(status, String(err)); }
 }
 
-async function send(text: string, retryId?: number): Promise<void> {
-  if (answering || storageLocked) return;
+async function send(text: string, retryId?: number, documentIds?: number[], accepted?: () => void): Promise<void> {
+  if (answering || storageLocked || attaching) return;
   // An offer to start a new task is for the message before this one.
   for (const offer of log.querySelectorAll(".msg.offer")) offer.remove();
   // "New topic", "new task" or "new job", typed or said, sets the conversation's task
   // aside instead.
-  if (/^\s*new (topic|task|job)[\s.!]*$/i.test(text)) {
+  if (!documentIds?.length && /^\s*new (thread|topic|task|job)[\s.!]*$/i.test(text)) {
     startNewTopic();
     return;
   }
-  if (retryId === undefined && await answerTaskWords(text)) return;
+  if (retryId === undefined && !documentIds?.length && await answerTaskWords(text)) return;
   if (answering) return;
   // The answer shows in the conversation, so a message sent from Tasks goes back to it.
   if (!tasksSection.hidden) showTasks(false);
   toEnd();
   const said = show("user", text);
   const bubble = show("assistant pending", "");
+  showWorking(bubble);
   let streamed = "";
   // Whether to offer a new task, and whether the answer is in to put the offer under.
   let offer = false;
   let answered = false;
-  let resultText: string | undefined;
+  let result: Extract<TurnEvent, { type: "result" }> | undefined;
   let resultShown = false;
+  const researchSteps: HTMLElement[] = [];
   let replyToSpeak: string | undefined;
   let failed = false;
   const showResult = () => {
     // IPC events may arrive after the command's promise resolves.
-    if (!answered || !resultText || resultShown) return;
+    if (!answered || !result || resultShown) return;
     resultShown = true;
-    if (bubble.isConnected) bubble.append(resultNode(resultText));
-    else if (failed) addToLog(resultNode(resultText));
-    if (replyToSpeak) speak(`${replyToSpeak}\nRecorded result: ${resultText}.`);
+    if (bubble.isConnected) addReplyResult(bubble, result, text);
+    else if (failed) addToLog(resultNode(result.text));
+    if (replyToSpeak) speak(showRecordedResult(text, result.text) ? `${replyToSpeak}\nRecorded result: ${result.text}.` : replyToSpeak);
     follow();
   };
 
@@ -443,26 +479,29 @@ async function send(text: string, retryId?: number): Promise<void> {
   onEvent.onmessage = (event) => {
     if (event.type === "started") {
       cancellation.started(event.task);
+      accepted?.();
     } else if (event.type === "result") {
-      resultText = event.text;
+      result = event;
       showResult();
     } else if (event.type === "task_opened") {
       currentTask = event.id;
-      foldConversation(event.previous, said);
+      clearConversation(said);
       // A "Following up" line stays above the follow-up, as the way back to its parent.
       log.querySelector("button.fold.following")?.classList.remove("following");
     } else if (event.type === "progress" && !answered) {
-      bubble.textContent = event.text;
+      showWorking(bubble, event.text);
     } else if (event.type === "token" && !answered) {
       streamed += event.text;
       bubble.replaceChildren(markdown(streamed));
     } else if (event.type === "tool") {
       // Show what PR3 ran on the user's behalf, above the answer it leads to.
-      if (bubble.isConnected) log.insertBefore(toolNode(event), bubble);
-      else addToLog(toolNode(event));
+      const row = toolNode(event);
+      if (row.dataset.researchStep) researchSteps.push(row);
+      if (bubble.isConnected) log.insertBefore(row, bubble);
+      else addToLog(row);
       if (!answered) {
         streamed = "";
-        bubble.textContent = "";
+        showWorking(bubble);
       }
     } else if (event.type === "approval" && !answered) {
       showApproval(event.request, bubble, event.sources);
@@ -476,18 +515,17 @@ async function send(text: string, retryId?: number): Promise<void> {
   setBusy(true);
   try {
     const utcOffsetMinutes = -new Date().getTimezoneOffset();
+    const localControls = documentIds ? { web: false, websites: "", document_ids: documentIds } : { web: researchOnline.checked, websites: researchOnline.checked ? researchWebsites.value.trim() : "" };
     const actions = retryId === undefined
-      ? await invoke<Action[]>("send_message", { text, utcOffsetMinutes, onEvent, researchControls: { web: researchOnline.checked, websites: researchOnline.checked ? researchWebsites.value.trim() : "" } })
-      : await invoke<Action[]>("retry_task", { id: retryId, utcOffsetMinutes, onEvent, researchControls: { web: researchOnline.checked, websites: researchOnline.checked ? researchWebsites.value.trim() : "" } });
+      ? await invoke<Action[]>("send_message", { text, utcOffsetMinutes, onEvent, researchControls: localControls })
+      : await invoke<Action[]>("retry_task", { id: retryId, utcOffsetMinutes, onEvent, researchControls: localControls });
     bubble.classList.remove("pending");
     for (const action of actions) {
       // The final reply is canonical; it replaces whatever was streamed.
       if (action.type === "reply") {
-        bubble.replaceChildren(markdown(sourceDisplay(action.content)));
-        documentSources(bubble, action.content);
+        replyToSpeak = presentReply(bubble, text, action.content, researchSteps);
         timed(bubble);
         follow();
-        replyToSpeak = plain(sourceDisplay(action.content));
       } else if (action.type === "failed") {
         failed = true;
         bubble.remove();
@@ -499,6 +537,7 @@ async function send(text: string, retryId?: number): Promise<void> {
     bubble.remove();
     show("error", String(err));
   } finally {
+    if (bubble.querySelector(".working")) bubble.remove();
     cancellation.finish();
     setBusy(false);
     answered = true;
@@ -517,14 +556,14 @@ function offerNewTask(said: Element): void {
   const card = el("div", undefined, "msg assistant offer");
   const choices = el("div", undefined, "choices");
   const start = makeButton(
-    "Start new task",
+    "Start new thread",
     async () => {
       start.disabled = keep.disabled = true;
       try {
         const opened = await invoke<Opened>("start_new_task");
         currentTask = opened.id;
         card.remove();
-        foldConversation(opened.previous, said);
+        clearConversation(said);
       } catch (err) {
         card.replaceChildren(el("span", String(err)));
       }
@@ -533,7 +572,7 @@ function offerNewTask(said: Element): void {
   );
   const keep = makeButton("Keep here", () => card.remove(), "secondary small");
   choices.append(start, keep);
-  card.append(el("span", "Looks like a new task - start it on its own?"), choices);
+  card.append(el("span", "Start a separate thread for this question?"), choices);
   addToLog(card);
 }
 
@@ -541,6 +580,7 @@ function offerNewTask(said: Element): void {
 // are answered from it. Whether they are is the host's call; when they name no task
 // they go to the model like any other message.
 async function answerTaskWords(text: string): Promise<boolean> {
+  const start = performance.now();
   let answer: Answer | null;
   try {
     const context = !tasksSection.hidden && !taskDetail.hidden ? Number(taskDetail.dataset.task) : null;
@@ -551,6 +591,7 @@ async function answerTaskWords(text: string): Promise<boolean> {
     return true;
   }
   if (!answer) return false;
+  const responseMs = performance.now() - start;
   if (!tasksSection.hidden) showTasks(false);
   const said = timed(el("div", text, "msg user"));
   const titles = (cards: TaskCard[]) => cards.map((c) => c.title).join("; ");
@@ -559,13 +600,13 @@ async function answerTaskWords(text: string): Promise<boolean> {
       finishedTask(answer.card);
       const line = `Finished “${answer.card.title}”. Closing the task did not send anything.`;
       addToLog(said);
-      addToLog(taskAnswer(line, [answer.card], openTasks));
+      addToLog(taskAnswer(line, [answer.card], openTasks, responseMs));
       speak(line);
       break;
     }
     case "choose_finish": {
       addToLog(said);
-      const reply = taskAnswer("Which task should be finished?", answer.cards, (id) => finishTask(id, reply));
+      const reply = taskAnswer("Which task should be finished?", answer.cards, (id) => finishTask(id, reply), responseMs);
       addToLog(reply);
       speak(`Which task should be finished: ${titles(answer.cards)}?`);
       break;
@@ -574,27 +615,27 @@ async function answerTaskWords(text: string): Promise<boolean> {
       const n = answer.cards.length;
       const line = n ? `${n === 1 ? "One task is" : `${n} tasks are`} still open:` : "Nothing is still open.";
       addToLog(said);
-      addToLog(taskAnswer(line, answer.cards, openTasks));
+      addToLog(taskAnswer(line, answer.cards, openTasks, responseMs));
       speak(n ? `${line} ${titles(answer.cards)}.` : line);
       break;
     }
     case "status": {
       const card = answer.card;
       addToLog(said);
-      addToLog(taskAnswer(`It is in ${PAGE_NAMES[card.page]}:`, [card], openTasks));
+      addToLog(taskAnswer(card.line, [card], openTasks, responseMs));
       speak(`${card.title}: ${card.line}.`);
       break;
     }
     case "choose": {
       addToLog(said);
-      const reply = taskAnswer("Which one?", answer.cards, (id) => continueTask(id, reply));
+      const reply = taskAnswer("Which one?", answer.cards, (id) => continueTask(id, reply), responseMs);
       addToLog(reply);
       speak(`Which one: ${titles(answer.cards)}?`);
       break;
     }
     case "export": {
       const line = `Exporting “${answer.card.title}”.`;
-      const reply = timed(el("div", line, "msg assistant"));
+      const reply = timed(el("div", line, "msg assistant"), Date.now(), responseMs);
       addToLog(said);
       addToLog(reply);
       speak(line);
@@ -603,13 +644,13 @@ async function answerTaskWords(text: string): Promise<boolean> {
     }
     case "continued": {
       const line = `Back to “${answer.task.title}”.`;
-      backTo(answer.task.id, answer, [said, timed(el("div", line, "msg assistant"))]);
+      backTo(answer.task.id, answer, [said, timed(el("div", line, "msg assistant"), Date.now(), responseMs)]);
       speak(line);
       break;
     }
     case "following_up": {
       const line = `Your next message follows up “${answer.parent.title}”.`;
-      followingUp(answer.parent.id, answer, [said, timed(el("div", line, "msg assistant"))]);
+      followingUp(answer.parent.id, answer, [said, timed(el("div", line, "msg assistant"), Date.now(), responseMs)]);
       speak(line);
       break;
     }
@@ -618,7 +659,7 @@ async function answerTaskWords(text: string): Promise<boolean> {
 }
 
 // A reply listing tasks: each card is a button that `pick`s it.
-function taskAnswer(line: string, cards: TaskCard[], pick: (id: number) => void): HTMLDivElement {
+function taskAnswer(line: string, cards: TaskCard[], pick: (id: number) => void, responseMs?: number): HTMLDivElement {
   const reply = el("div", undefined, "msg assistant task-answer");
   reply.append(el("span", line));
   for (const card of cards) {
@@ -626,24 +667,26 @@ function taskAnswer(line: string, cards: TaskCard[], pick: (id: number) => void)
     b.append(el("span", card.title, "title"), el("span", `${card.line} · ${ago(card.updated_at)}`, "line"));
     reply.append(b);
   }
-  return timed(reply);
+  return timed(reply, Date.now(), responseMs);
 }
 
 function speak(text: string): void {
-  if (speakReplies) invoke("speak", { text }).catch((err) => show("error", String(err)));
+  if (!speech.speak || !speakReplies) return;
+  invoke("speak", { text }).catch(err => show("error", String(err)));
 }
 
 // A confirmation card that was waiting when the app closed is shown again: the trusted
 // side takes it as a new request, and the task ends with what came of it.
 async function askAgain(id: number): Promise<void> {
   const bubble = show("assistant pending", "");
-  let resultText: string | undefined;
+  showWorking(bubble);
+  let result: Extract<TurnEvent, { type: "result" }> | undefined;
   let answerShown = false;
   let resultShown = false;
   const showResult = () => {
-    if (answerShown && resultText && !resultShown) {
-      if (bubble.isConnected) bubble.append(resultNode(resultText));
-      else addToLog(resultNode(resultText));
+    if (answerShown && result && !resultShown) {
+      if (bubble.isConnected) addReplyResult(bubble, result);
+      else addToLog(resultNode(result.text));
       resultShown = true;
     }
   };
@@ -657,7 +700,7 @@ async function askAgain(id: number): Promise<void> {
       else addToLog(toolNode(event));
     }
     else if (event.type === "result") {
-      resultText = event.text;
+      result = event;
       showResult();
     }
     follow();
@@ -667,9 +710,9 @@ async function askAgain(id: number): Promise<void> {
     const reply = await invoke<string>("ask_again", { id, onEvent });
     bubble.classList.remove("pending");
     bubble.textContent = reply;
+    timed(bubble);
     answerShown = true;
     showResult();
-    timed(bubble);
     speak(reply);
   } catch (err) {
     bubble.remove();
@@ -683,6 +726,15 @@ async function askAgain(id: number): Promise<void> {
   }
 }
 
+async function sendFromComposer(text: string): Promise<void> {
+  if (!attachments.size) { await send(text); return; }
+  const ids = [...attachments.keys()];
+  await send(text, undefined, ids, () => {
+    for (const id of ids) attachments.delete(id);
+    drawAttachments();
+  });
+}
+
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   // Send during a voice note ends it and sends what was heard.
@@ -693,15 +745,15 @@ form.addEventListener("submit", (event) => {
   const text = input.value.trim();
   if (!text || button.disabled) return;
   input.value = "";
-  send(text);
+  messageSources.open = false;
+  void sendFromComposer(text);
 });
 
 // Voice notes: hold the talk button and speak, then let go; or tap it and speak, and
 // stop talking (or tap again). The words are recognized on the device and sent like
 // typed text. Replies are spoken too when the user turns that on.
 const talk = find("#talk", HTMLButtonElement);
-const speakRow = find("#speak-replies", HTMLLabelElement);
-const speakToggle = find("input", HTMLInputElement, speakRow);
+const speakToggle = find("#voice-switch", HTMLButtonElement);
 const voiceUnavailable = find("#voice-unavailable", HTMLParagraphElement);
 // A press shorter than this is a tap: listening continues until the next tap.
 const HOLD_MS = 300;
@@ -777,21 +829,25 @@ async function setUpSpeech(): Promise<void> {
   }
   setUpLanguages();
   talk.hidden = !speech.listen && !speech.speak;
-  speakRow.hidden = !speech.speak;
-  speakToggle.checked = speakReplies;
   renderVoiceStatus();
 }
 
 // Why voice notes cannot be used here, if they cannot.
 function renderVoiceStatus(): void {
+  speakToggle.disabled = !speech.speak;
+  speakToggle.setAttribute("aria-pressed", String(speech.speak && speakReplies));
+  speakToggle.title = !speech.speak ? "Spoken replies unavailable" : speakReplies ? "Disable voice" : "Enable voice";
   voiceUnavailable.textContent = speech.listen ? "" : speech.why_not || "Voice notes are unavailable here.";
   voiceUnavailable.hidden = speech.listen;
 }
 
-speakToggle.addEventListener("change", () => {
-  speakReplies = speakToggle.checked;
+speakToggle.addEventListener("click", () => {
+  speakReplies = !speakReplies;
+  renderVoiceStatus();
   remember("pr3.speakReplies", speakReplies ? "on" : "off");
-  if (!speakReplies) invoke("stop_speaking").catch(() => {});
+  if (!speakReplies) {
+    invoke("stop_speaking").catch(() => {});
+  }
 });
 
 // The language of voice notes and spoken replies: the system's, unless the user picks
@@ -921,7 +977,7 @@ async function finishVoiceNote(): Promise<void> {
     show("error", String(err));
   }
   endVoiceNote(note, !text);
-  if (text) send(text);
+  if (text) void sendFromComposer(text);
 }
 
 function cancelVoiceNote(): void {
@@ -980,7 +1036,10 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && document.querySelector("dialog[open]")) return;
   if (event.key === "Escape" && voice) cancelVoiceNote();
   else if (event.key === "Escape" && closeMenu) closeMenu();
-  else if (event.key === "Escape" && !settings.hidden) showSettings(false);
+  else if (event.key === "Escape" && !settings.hidden) closeSettings();
+  else if (event.key === "Escape" && messageSources.open) {
+    messageSources.open = false; find("summary", HTMLElement, messageSources).focus();
+  }
 });
 
 // This build and the model answering (lib.rs's PlatformInfo).
@@ -995,7 +1054,7 @@ interface PlatformInfo {
 // Marks the page with its OS, for the insets and defaults that differ.
 function markPlatform(): void {
   invoke<PlatformInfo>("platform_info")
-    .then((p) => document.body.classList.add(p.os))
+    .then((p) => { document.body.classList.add(p.os); syncNativeTheme(); })
     .catch((err) => show("error", String(err)));
 }
 
@@ -1238,12 +1297,12 @@ window.__TAURI__.event.listen("continuity-changed", async () => {
   if (answering) return;
   if (currentTask !== null) {
     const item = continuity?.items.find(i => i.kind === "task" && i.id === currentTask);
-    if (item && (!item.owned || item.deleted)) { currentTask = null; foldConversation(null); }
+    if (item && (!item.owned || item.deleted)) { currentTask = null; clearConversation(); }
   }
   if (previous === continuity?.generation) return;
   if (!tasksSection.hidden) refreshTaskAfterTurn();
   // Refresh only visible panels, preserving an in-progress memory edit.
-  if (!memoryPanel.hidden && !memoryPanel.contains(document.activeElement)) void renderMemory();
+  if (showing("memory") && !memoryPanel.contains(document.activeElement)) void renderMemory();
 });
 
 // Memory: what PR3 remembers about the user. The model can only propose memories;
@@ -1658,17 +1717,15 @@ async function renderWeb(problem?: string): Promise<void> {
 }
 
 const documentsPane = find("#documents", HTMLElement);
-interface LocalDocument { id: number; name: string; bytes: number }
-interface DocumentPassage { source: string; document: number; name: string; first_line: number; last_line: number; text: string }
-const sourceDialog = find("#document-source-dialog", HTMLDialogElement);
-sourceDialog.addEventListener("click", ({ target }) => { if (target === sourceDialog) sourceDialog.close(); });
+interface LocalDocument { id: number; name: string; bytes: number; archived: boolean; has_fingerprint: boolean }
+interface DocumentPassage { page?: number | null; source: string; document: number; name: string; first_line: number; last_line: number; text: string }
 function passageNode(hit: DocumentPassage): HTMLElement {
   const card = el("article", undefined, "document-passage");
-  card.append(el("h3", `${hit.name} · lines ${hit.first_line}–${hit.last_line}`), el("pre", hit.text));
+  card.append(el("h3", `${hit.name} · ${hit.page ? `page ${hit.page}, ` : ""}lines ${hit.first_line}–${hit.last_line}`), el("pre", hit.text));
   return card;
 }
 function researchCitationIds(text: string): string[] {
-  if (!text.startsWith("Research findings")) return [];
+  if (!/^(Research findings|All \d+ documents open with|Documents and their opening lines|These (are byte-for-byte duplicates|files differ)|The complete extracted text|From your documents)/.test(text)) return [];
   return [...new Set(text.match(/(?:document:[1-9][0-9]*:[1-9][0-9]*|research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*):[0-9a-f]{32}/g) ?? [])];
 }
 function sourceDisplay(text: string): string {
@@ -1676,28 +1733,65 @@ function sourceDisplay(text: string): string {
   for (const [i, source] of researchCitationIds(text).entries()) text = text.split(`[${source}]`).join(`[${i + 1}]`);
   return text;
 }
-function documentSources(into: HTMLElement, text: string): void {
-  const references = researchCitationIds(text);
-  const ids = [...new Set(text.match(/document:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{32}/g) ?? [])].slice(0, 12);
-  for (const source of ids) into.append(makeButton(`View source ${references.includes(source) ? references.indexOf(source) + 1 : source.split(":").slice(0, 3).join(":")}`, async () => {
-    const body = find("#document-source-body", HTMLElement);
-    body.replaceChildren(el("p", "Loading source…", "meta"));
-    if (!sourceDialog.open) sourceDialog.showModal();
-    try { body.replaceChildren(passageNode(await invoke<DocumentPassage>("document_source", { source }))); }
-    catch (err) { body.replaceChildren(el("p", String(err), "error-text")); }
-  }, "secondary small"));
-  const researchIds = [...new Set(text.match(/research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*:[0-9a-f]{32}/g) ?? [])].slice(0, 8);
-  for (const [i, source] of researchIds.entries()) into.append(makeButton(`View source ${references.includes(source) ? references.indexOf(source) + 1 : i + 1}`, async () => {
-    const body = find("#document-source-body", HTMLElement);
-    body.replaceChildren(el("p", "Loading saved source…", "meta"));
-    if (!sourceDialog.open) sourceDialog.showModal();
-    try {
-      const evidence = await invoke<{ title: string; location: string; text: string; captured_at: number }>("research_source", { source });
-      body.replaceChildren(el("h3", evidence.title), el("p", evidence.location), el("p", `Saved ${new Date(evidence.captured_at).toLocaleString()}`, "meta"), el("pre", evidence.text));
-    } catch (err) { body.replaceChildren(el("p", String(err), "error-text")); }
-  }, "secondary small"));
+// The visible lead and the spoken reply come from the same verified quotation.
+function presentReply(into: HTMLElement, question: string, raw: string, steps: HTMLElement[]): string {
+  const report = researchReplyText(raw);
+  const short = identityAnswer(question, report);
+  const full = sourceDisplay(report);
+  if (!short) {
+    into.replaceChildren(markdown(full));
+    documentSources(into, raw);
+    return plain(full);
+  }
+  into.replaceChildren();
+  const ids = researchCitationIds(raw);
+  for (const fact of short.facts) into.append(el("p", `${fact.text} [${ids.indexOf(fact.source) + 1}]`));
+  for (const line of short.caveats) into.append(el("p", line));
+  const details = el("details", undefined, "chat-source");
+  details.append(el("summary", "Research details"), ...steps, markdown(full));
+  documentSources(details, raw);
+  into.append(details);
+  return [...short.facts.map(fact => fact.text), ...short.caveats].join("\n");
 }
 
+function sourcePreview(label: string, load: () => Promise<Node[]>): HTMLDetailsElement {
+  const details = el("details", undefined, "chat-source");
+  const summary = el("summary", `View source ${label}`);
+  details.append(summary);
+  details.addEventListener("toggle", async () => {
+    // Reopening checks that the source is still available.
+    details.querySelector(".source-body")?.remove();
+    if (!details.open) return;
+    const body = el("div", "Loading source…", "source-body");
+    details.append(body);
+    try { body.replaceChildren(...await load()); }
+    catch (err) { body.replaceChildren(el("p", String(err), "error-text")); }
+  });
+  return details;
+}
+
+function documentSources(into: HTMLElement, text: string): void {
+  const references = researchCitationIds(text);
+  const label = (source: string, fallback: string) => {
+    const index = references.indexOf(source);
+    return index < 0 ? fallback : String(index + 1);
+  };
+  const ids = [...new Set(text.match(/document:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{32}/g) ?? [])].slice(0, 12);
+  for (const source of ids) {
+    into.append(sourcePreview(label(source, source.split(":").slice(0, 3).join(":")), async () => [
+      passageNode(await invoke<DocumentPassage>("document_source", { source })),
+    ]));
+  }
+  const researchIds = [...new Set(text.match(/research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*:[0-9a-f]{32}/g) ?? [])].slice(0, 8);
+  for (const [i, source] of researchIds.entries()) {
+    into.append(sourcePreview(label(source, String(i + 1)), async () => {
+      const evidence = await invoke<{ title: string; location: string; text: string; captured_at: number }>("research_source", { source });
+      return [el("h3", evidence.title), el("p", evidence.location), el("p", `Saved ${new Date(evidence.captured_at).toLocaleString()}`, "meta"), el("pre", evidence.text)];
+    }));
+  }
+}
+
+const messageSources = find("#message-sources", HTMLDetailsElement);
 const researchOnline = find("#research-online", HTMLInputElement);
 const researchWebsites = find("#research-websites", HTMLInputElement);
 let researchScopeVersion = 0;
@@ -1706,7 +1800,8 @@ async function renderResearchScope(): Promise<void> {
   const version = ++researchScopeVersion;
   const scope = find("#research-scope", HTMLElement);
   find("#chat-sources", HTMLDetailsElement).hidden = !researchOnline.checked;
-  scope.textContent = researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
+  scope.textContent = attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
+  messageSources.classList.toggle("online", researchOnline.checked);
   scope.title = "Ask naturally in this chat. Saved sources stay with the current task.";
   if (!researchOnline.checked) return;
   try {
@@ -1721,7 +1816,6 @@ async function renderResearchScope(): Promise<void> {
   }
 }
 researchOnline.addEventListener("change", () => { void renderResearchScope(); });
-void renderResearchScope();
 async function synchronizeChatScope(reset = false): Promise<void> {
   if (reset) {
     researchOnline.checked = false;
@@ -1740,73 +1834,236 @@ async function synchronizeChatScope(reset = false): Promise<void> {
     }
   } catch { /* Locked storage does not grant web access or reset saved scope. */ }
 }
-async function renderDocuments(problem?: string): Promise<void> {
-  documentsPane.replaceChildren(el("h2", "Documents"), el("p", "Search files you choose. PR3 keeps an encrypted snapshot on this device. Import the file again when it changes. Text and Markdown, up to 512 KiB per file.", "meta"));
-  const status = el("p", problem ?? "", problem ? "error-text" : "meta");
-  const picker = el("input"); picker.type = "file"; picker.accept = ".txt,.md,.markdown,text/plain,text/markdown"; picker.multiple = true;
+interface ScanProgress { running: boolean; indexed: number; skipped: number; errors: number; message: string }
+interface FolderStatus { folders: { id: number; label: string }[]; progress: ScanProgress }
+function scanSummary(p: ScanProgress): string {
+  if (p.running) return "Scanning folders…";
+  const summary = [`${p.indexed} new or updated`];
+  if (p.skipped) summary.push(`${p.skipped} skipped`);
+  if (p.errors) summary.push(`${p.errors} issues. ${p.message}`);
+  return summary.join(" · ");
+}
+window.__TAURI__.event.listen<ScanProgress>("document-scan", ({payload}) => {
+  const summary = documentsPane.querySelector("[data-scan-progress]");
+  if (summary) summary.textContent = scanSummary(payload);
+  if (!payload.running && showing("documents")) void refreshFileResults?.();
+});
+
+// The native importer accepts one chunk stream at a time, across both pickers.
+let importQueue: Promise<unknown> = Promise.resolve();
+function importSelectedFile(file: File): Promise<LocalDocument> {
+  const next = importQueue.then(() => importChunks(file));
+  importQueue = next.catch(() => {});
+  return next;
+}
+async function importChunks(file: File): Promise<LocalDocument> {
+  if (file.size > 64 * 1024 * 1024) throw new Error("Maximum file size is 64 MiB");
+  const key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+  const step = 192 * 1024;
+  try {
+    for (let offset = 0; offset < file.size || offset === 0; offset += step) {
+      const chunk = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file.slice(offset, offset + step));
+      });
+      const doc = await invoke<LocalDocument | null>("import_document_chunk", {name: file.name, key, offset, total: file.size, chunk});
+      if (doc) return doc;
+    }
+    throw new Error("Import did not finish.");
+  } catch (err) {
+    await invoke("cancel_document_import", {key}).catch(() => {});
+    throw err;
+  }
+}
+const selectedDocuments = new Map<number, string>();
+const attachments = new Map<number, string>();
+const attachButton = find("#attach-file", HTMLButtonElement);
+const attachPicker = find("#attachment-picker", HTMLInputElement);
+const attachStatus = find("#attach-status", HTMLElement);
+let attaching = false;
+
+function drawChips(into: HTMLElement, files: Map<number, string>, changed: () => void): void {
+  into.replaceChildren();
+  for (const [id, name] of files) {
+    const chip = makeButton(name + " ×", () => { files.delete(id); changed(); }, "file-chip");
+    chip.setAttribute("aria-label", `Deselect ${name}`);
+    into.append(chip);
+  }
+}
+function drawAttachments(): void {
+  drawChips(find("#attachments", HTMLElement), attachments, drawAttachments);
+  setBusy(answering);
+  void renderResearchScope();
+}
+
+attachButton.addEventListener("click", () => attachPicker.click());
+attachPicker.addEventListener("change", async () => {
+  const files = Array.from(attachPicker.files ?? []);
+  attachPicker.value = "";
+  if (!files.length || attaching || answering) return;
+  if (files.length + attachments.size > 12) { attachStatus.textContent = "Attach up to 12 files."; return; }
+  attaching = true;
+  setBusy(answering);
+  const errors: string[] = [];
+  for (const file of files) {
+    attachStatus.textContent = `Adding ${file.name}…`;
+    try {
+      const doc = await importSelectedFile(file);
+      attachments.set(doc.id, doc.name);
+      researchOnline.checked = false;
+      void renderResearchScope();
+    } catch (err) { errors.push(`${file.name}: ${String(err)}`); }
+  }
+  attaching = false;
+  attachStatus.textContent = errors.join(" · ");
+  drawAttachments();
+});
+
+let refreshFileResults: (() => Promise<void>) | undefined;
+async function renderDocuments(): Promise<void> {
+  documentsPane.replaceChildren(el("h2", "Files"));
+  const status = el("p", "", "meta"); status.setAttribute("role", "status");
+  const picker = el("input"); picker.type = "file"; picker.multiple = true;
   picker.setAttribute("aria-label", "Add documents");
   picker.addEventListener("change", async () => {
     const files = Array.from(picker.files ?? []); picker.disabled = true;
-    let imported = 0;
-    try {
-      for (const file of files) {
-        if (file.size > 512 * 1024) throw new Error(`${file.name}: maximum file size is 512 KiB`);
-        const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
-        await invoke("import_document", { name: file.name, text }); imported++;
-      }
-      await renderDocuments();
-    } catch (err) { status.textContent = `${imported} imported. ${String(err)}`; status.className = "error-text"; picker.disabled = false; }
+    const messages: string[] = [];
+    for (const file of files) {
+      try { await importSelectedFile(file); messages.push(`Added ${file.name}.`); }
+      catch (err) { messages.push(`${file.name}: ${String(err)}`); }
+    }
+    status.textContent = messages.join(" ");
+    picker.disabled = false; picker.value = "";
+    if (picker.isConnected && submitted) await refresh();
   });
   const search = el("form", undefined, "document-search");
-  const query = el("input"); query.type = "search"; query.placeholder = "Search your documents"; query.setAttribute("aria-label", "Search documents"); query.maxLength = 512;
+  const query = el("input"); query.type = "search"; query.placeholder = "Search filenames or contents"; query.setAttribute("aria-label", "Search documents"); query.maxLength = 512;
   const submit = el("button", "Search"); submit.type = "submit";
   const answer = makeButton("Ask PR3", async () => {
-    if (!query.value.trim() || answering) return;
+    if (!query.value.trim() || answering || attaching) return;
     showSettings(false);
-    await send(`Search my documents: ${query.value.trim()}`);
+    await send(`Search my documents: ${query.value.trim()}`, undefined, [...selectedDocuments.keys()]);
   }, "secondary");
-  const results = el("div"); results.setAttribute("aria-live", "polite");
-  search.append(query, submit, answer);
-  search.addEventListener("submit", async (event) => {
-    event.preventDefault(); submit.disabled = true;
+  const results = el("div"); results.id = "file-results"; results.setAttribute("aria-live", "polite");
+  const selection = el("div", undefined, "file-chips");
+  function drawSelection(): void {
+    drawChips(selection, selectedDocuments, drawSelection);
+    for (const pick of results.querySelectorAll<HTMLInputElement>("input[data-id]")) pick.checked = selectedDocuments.has(Number(pick.dataset.id));
+  }
+  let version = 0;
+  let submitted = "";
+  async function refresh(): Promise<void> {
+    const request = ++version;
+    if (!submitted) { results.replaceChildren(); return; }
     try {
-      const hits = await invoke<DocumentPassage[]>("search_documents", { query: query.value });
-      results.replaceChildren(...(hits.length ? hits.map(passageNode) : [el("p", "No matching passages. Try different keywords.", "meta")]));
-    } catch (err) { results.replaceChildren(el("p", String(err), "error-text")); }
-    finally { submit.disabled = false; }
-  });
-  documentsPane.append(picker, status, search, results);
+      const matches = await invoke<{files: LocalDocument[]; passages: DocumentPassage[]}>("find_files", {query: submitted});
+      if (request !== version || !results.isConnected) return;
+      results.replaceChildren();
+      for (const doc of matches.files) {
+        const group = el("section");
+        const row = el("div", undefined, "document-row");
+        const pick = el("input"); pick.type = "checkbox"; pick.disabled = doc.archived; pick.dataset.id = String(doc.id);
+        pick.setAttribute("aria-label", `Select ${doc.name}`);
+        pick.onchange = () => {
+          if (pick.checked && selectedDocuments.size >= 12) {
+            pick.checked = false; status.textContent = "Select up to 12 files."; return;
+          }
+          if (pick.checked) selectedDocuments.set(doc.id, doc.name); else selectedDocuments.delete(doc.id);
+          drawSelection();
+        };
+        const remove = makeButton("Remove", async () => {
+          if (answering || !(await confirmItemRemoval("Remove document?", `Remove ${doc.name} and PR3 conversations that used it, including follow-ups? Your original file stays on disk.`, "Remove"))) return;
+          remove.disabled = true;
+          try {
+            await invoke("remove_document", {id: doc.id});
+            selectedDocuments.delete(doc.id); attachments.delete(doc.id);
+            drawAttachments(); drawSelection();
+            log.replaceChildren(); currentTask = null; await restoreConversation();
+            refreshTaskAfterTurn();
+            await refresh();
+          } catch (err) { status.textContent = String(err); remove.disabled = false; }
+        }, "danger small");
+        remove.disabled = answering;
+        row.append(pick, el("span", `${doc.name} · ${Math.ceil(doc.bytes/1024)} KiB${doc.archived ? " · archived" : ""}${doc.has_fingerprint ? "" : " · older import, no fingerprint"}`), remove);
+        group.append(row, ...matches.passages.filter(hit => hit.document === doc.id).map(passageNode));
+        results.append(group);
+      }
+      if (!matches.files.length) results.append(el("p", "No matching files.", "meta"));
+      drawSelection();
+    } catch (err) { if (request === version) results.replaceChildren(el("p", String(err), "error-text")); }
+  }
+  refreshFileResults = refresh;
+  query.addEventListener("input", () => { submitted = ""; version++; results.replaceChildren(); });
+  search.addEventListener("submit", event => { event.preventDefault(); submitted = query.value.trim(); void refresh(); });
+  search.append(query, submit, answer);
+  drawSelection();
+  const folders = el("section");
+  folders.append(el("h3", "Background folder access"), el("p", "Choose a folder to index it now, when PR3 opens, and every 15 minutes while it runs. Stopping access keeps the snapshots already indexed.", "meta"));
+  const choose = makeButton("Allow a folder…", async () => {
+    choose.disabled = true;
+    try { await invoke("choose_document_folder"); await renderDocuments(); }
+    catch (err) { status.textContent = String(err); }
+    finally { choose.disabled = false; }
+  }, "secondary small");
+  folders.append(choose);
+  documentsPane.append(search, selection, results, picker, status, folders);
   try {
-    const docs = await invoke<LocalDocument[]>("list_documents");
-    documentsPane.append(el("p", `${docs.length} document${docs.length === 1 ? "" : "s"}`, "meta"));
-    for (const doc of docs) {
-      const row = el("div", undefined, "document-row");
-      const remove = makeButton("Remove", async () => {
-        if (!(await confirmItemRemoval("Remove document?", `Remove ${doc.name} and PR3 conversations that used it, including follow-ups? Your original file stays unchanged. Exported copies are not removed.`, "Remove"))) return;
-        remove.disabled = true;
-        try {
-          await invoke("remove_document", { id: doc.id });
-          // A dependent chat may have disappeared; do not leave its quotations visible.
-          log.replaceChildren(); currentTask = null;
-          await restoreConversation();
-          await renderDocuments(); await renderTasks();
-        } catch (err) { status.textContent = String(err); status.className = "error-text"; remove.disabled = false; }
-      }, "danger small");
-      remove.disabled = answering;
-      row.append(el("span", `${doc.name} · ${Math.ceil(doc.bytes / 1024)} KiB`), remove); documentsPane.append(row);
+    const info = await invoke<FolderStatus>("document_folder_status");
+    if (info.folders.length) {
+      const scan = makeButton("Scan now", async () => {
+        try { await invoke("scan_document_folders"); } catch (err) { status.textContent = String(err); }
+      }, "secondary small");
+      folders.append(scan);
+      for (const folder of info.folders) {
+        const row = el("div", undefined, "document-row");
+        const stop = makeButton("Stop access", async () => {
+          stop.disabled = true;
+          try { await invoke("forget_document_folder", {id:folder.id}); await renderDocuments(); }
+          catch(err) { status.textContent = String(err); stop.disabled = false; }
+        }, "secondary small");
+        row.append(el("span", folder.label),stop); folders.append(row);
+      }
+      const progress=el("p",scanSummary(info.progress),"meta");
+      progress.dataset.scanProgress=""; progress.setAttribute("role","status"); folders.append(progress);
     }
-  } catch (err) { status.textContent = String(err); status.className = "error-text"; }
+  } catch(err) { status.textContent=String(err); }
 }
 
-// Settings: models, voice, memory, pairing, documents and the web, opened from
-// the button beside the composer.
 const settings = find("#settings", HTMLElement);
 const settingsButton = find("#settings-button", HTMLButtonElement);
-const tabs = [...settings.querySelectorAll<HTMLButtonElement>("[role=tab]")];
-const TABS = ["models", "voice", "memory", "devices", "documents", "web", "storage"] as const;
+const settingsHome = find("#settings-home", HTMLElement);
+const settingsBack = find("#settings-back", HTMLButtonElement);
+const tabs = [...settingsHome.querySelectorAll<HTMLButtonElement>("[data-tab]")];
+const themes = [...settings.querySelectorAll<HTMLInputElement>("[name=theme]")];
+const appearance = matchMedia("(prefers-color-scheme: dark)");
+function applyTheme(): void {
+  const choice = themes.find(option => option.checked)?.value;
+  const dark = choice === "dark" || (choice === "system" && appearance.matches);
+  document.documentElement.dataset.palette = dark ? "dark" : "white";
+  window.PR3SystemBars?.postMessage(dark ? "dark" : "white");
+}
+function syncNativeTheme(): void {
+  if (!["macos", "windows", "linux"].some(os => document.body.classList.contains(os))) return;
+  const theme = themes.find(option => option.checked)?.value;
+  void window.__TAURI__.app.setTheme(theme === "dark" ? "dark" : theme === "white" ? "light" : null)
+    .catch(() => { /* The webview palette also works on desktops without theme support. */ });
+}
+const savedTheme = themes.find(option => option.value === recall("pr3.theme"));
+if (savedTheme) savedTheme.checked = true;
+applyTheme();
+appearance.addEventListener("change", applyTheme);
+for (const option of themes) option.addEventListener("change", () => {
+  remember("pr3.theme", option.value);
+  applyTheme();
+  syncNativeTheme();
+});
+const TABS = ["theme", "models", "voice", "memory", "devices", "documents", "web", "storage"] as const;
 type Tab = (typeof TABS)[number];
 const isTab = (name: string | null | undefined): name is Tab => TABS.some((t) => t === name);
 const panes: Record<Tab, HTMLElement> = {
+  theme: find("#theme", HTMLElement),
   models: modelsPane,
   voice: find("#voice", HTMLElement),
   memory: memoryPanel,
@@ -1815,20 +2072,18 @@ const panes: Record<Tab, HTMLElement> = {
   documents: documentsPane,
   storage: find("#storage", HTMLElement),
 };
-let tab: Tab = ((): Tab => {
-  const last = recall("pr3.settingsTab");
-  return isTab(last) ? last : "models";
-})();
+let tab: Tab | null = null;
 
 function showing(name: Tab): boolean {
   return !settings.hidden && tab === name;
 }
 
-function openTab(name: Tab): void {
+function openTab(name: Tab | null): void {
   tab = name;
-  remember("pr3.settingsTab", name);
-  for (const button of tabs) button.setAttribute("aria-selected", String(button.dataset.tab === name));
-  tabs.find((button) => button.dataset.tab === name)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  settingsHome.hidden = name !== null;
+  settingsBack.hidden = name === null;
+  find("#settings-heading", HTMLElement).hidden = name !== null;
+  settings.classList.toggle("detail", name !== null);
   for (const t of TABS) panes[t].hidden = t !== name;
   clearInterval(pairingTimer);
   if (name === "models") renderModels();
@@ -1848,7 +2103,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) { recoveryText.value = ""; recoveryDialog.close(); }
 });
 find("#storage-open", HTMLButtonElement).addEventListener("click", () => {
-  tab = "storage"; showSettings(true);
+  showSettings(true); openTab("storage"); settingsBack.focus();
 });
 
 async function refreshStorage(): Promise<StorageInfo> {
@@ -1905,64 +2160,53 @@ async function renderStorage(): Promise<void> {
   }
 }
 
-// Settings slides in from the left over the whole screen and back out when closed.
 function showSettings(open: boolean): void {
-  if (open) showTasks(false);
+  settings.hidden = !open;
   settingsButton.setAttribute("aria-expanded", String(open));
   if (open) {
-    settings.classList.remove("closing");
-    settings.hidden = false;
-    openTab(tab);
-    return;
+    messageSources.open = false;
+    openTab(null);
+    tabs[0]?.focus();
+  } else {
+    clearInterval(pairingTimer);
   }
-  clearInterval(pairingTimer);
-  if (settings.hidden) return;
-  if (matchMedia("(prefers-reduced-motion: reduce)").matches) settings.hidden = true;
-  else settings.classList.add("closing");
 }
-
-settings.addEventListener("animationend", () => {
-  if (!settings.classList.contains("closing")) return;
-  settings.classList.remove("closing");
-  settings.hidden = true;
+function closeSettings(): void {
+  showSettings(false);
+  settingsButton.focus();
+}
+settingsButton.addEventListener("click", () => settings.hidden ? showSettings(true) : closeSettings());
+find("#settings-close", HTMLButtonElement).addEventListener("click", closeSettings);
+settingsBack.addEventListener("click", () => {
+  const previous = tab;
+  openTab(null);
+  tabs.find(button => button.dataset.tab === previous)?.focus();
 });
-settingsButton.addEventListener("click", () => showSettings(settings.hidden !== false));
-find("#settings-close", HTMLButtonElement).addEventListener("click", () => showSettings(false));
-for (const button of tabs) {
-  button.addEventListener("click", () => {
-    if (isTab(button.dataset.tab)) openTab(button.dataset.tab);
-  });
-}
+for (const button of tabs) button.addEventListener("click", () => {
+  if (isTab(button.dataset.tab)) {
+    openTab(button.dataset.tab);
+    settingsBack.focus();
+  }
+});
+document.addEventListener("pointerdown", ({ target }) => {
+  if (!(target instanceof Element) || target.closest("dialog")) return;
+  if (!settings.hidden && !settings.contains(target) && !settingsButton.contains(target)) showSettings(false);
+  if (messageSources.open && !messageSources.contains(target)) messageSources.open = false;
+});
 
-// Tasks (docs Sec. 4.8): To Do, Doing and Done, three pages swiped left and right, in
-// place of the conversation. A task opens to its chat; Back returns to the list, and the
-// Tasks button to the conversation. The Rust side decides which task a message belongs
-// to and which page a task shows on; this only renders it, in casual words.
 const tasksSection = find("#tasks", HTMLElement);
 const tasksButton = find("#tasks-button", HTMLButtonElement);
 const taskList = find("#task-list", HTMLElement);
 const taskDetail = find("#task-detail", HTMLElement);
-const pagesBox = find(".pages", HTMLElement, tasksSection);
-const PAGES: readonly PageName[] = ["todo", "doing", "done"];
-const PAGE_NAMES: Record<PageName, string> = { todo: "To Do", doing: "Doing", done: "Done" };
-const EMPTY: Record<PageName, string> = {
-  todo: "Nothing is waiting on you.",
-  doing: "Nothing going on. Say something to start.",
-  done: "Nothing finished yet.",
-};
-const isPage = (name: string | undefined): name is PageName => PAGES.some((p) => p === name);
-const pageBoxes = Object.fromEntries(
-  PAGES.map((p) => [p, find(`.page[data-page=${p}]`, HTMLElement, pagesBox)]),
-) as Record<PageName, HTMLElement>;
-const pageButtons = [...tasksSection.querySelectorAll<HTMLButtonElement>(".page-names button")];
-// Lines for tasks set aside stay at the top of the conversation, the latest few.
-const MAX_FOLDS = 3;
+const historyList = find("#history-list", HTMLElement);
+const newThread = find("#new-thread", HTMLButtonElement);
+let historyVersion = 0;
+let detailVersion = 0;
 // Back, in a task, is an arrow (Material's arrow_back); More is three dots (more_vert).
 const BACK_ARROW = "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z";
 const MORE_DOTS =
   "M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z";
 const deleteDialog = find("#delete-dialog", HTMLDialogElement);
-let page: PageName = "doing";
 // The task the conversation on screen belongs to.
 let currentTask: number | null = null;
 
@@ -1990,11 +2234,15 @@ function iconButton(label: string, path: string, onClick: () => void): HTMLButto
 }
 
 function showTasks(open: boolean): void {
+  detailVersion++;
+  messageSources.open = false;
   if (open) showSettings(false);
   tasksSection.hidden = !open;
   log.hidden = open;
+  form.hidden = open;
   tasksButton.setAttribute("aria-expanded", String(open));
   if (open) {
+    if (voice) cancelVoiceNote();
     showList();
   } else {
     toEnd();
@@ -2002,72 +2250,67 @@ function showTasks(open: boolean): void {
 }
 
 function showList(): void {
+  detailVersion++;
   taskDetail.hidden = true;
   taskList.hidden = false;
   renderTasks();
-  scrollToPage(page, false);
   markEnd();
 }
 
 tasksButton.addEventListener("click", () => showTasks(tasksButton.getAttribute("aria-expanded") !== "true"));
 
-function scrollToPage(name: PageName, smooth = true): void {
-  page = name;
-  pagesBox.scrollTo({ left: PAGES.indexOf(name) * pagesBox.clientWidth, behavior: smooth ? "smooth" : "auto" });
-  markPage();
-}
-
-function markPage(): void {
-  for (const b of pageButtons) b.setAttribute("aria-selected", String(b.dataset.page === page));
-}
-
-pagesBox.addEventListener("scroll", () => {
-  const i = Math.round(pagesBox.scrollLeft / Math.max(1, pagesBox.clientWidth));
-  const name = PAGES[Math.min(PAGES.length - 1, Math.max(0, i))];
-  if (name && name !== page) {
-    page = name;
-    markPage();
-  }
-});
-
-for (const b of pageButtons) {
-  b.addEventListener("click", () => {
-    if (isPage(b.dataset.page)) scrollToPage(b.dataset.page);
-  });
-}
+newThread.addEventListener("click", () => { void startNewTopic(); });
 
 async function renderTasks(): Promise<void> {
-  let cards: TaskCard[];
+  const version = ++historyVersion;
   try {
-    cards = await invoke<TaskCard[]>("list_tasks");
+    const cards = await invoke<TaskCard[]>("list_tasks");
+    if (version !== historyVersion) return;
+    cards.sort((a, b) => b.updated_at - a.updated_at || b.id - a.id);
+    const rows = document.createDocumentFragment();
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    let previous = "";
+    for (const card of cards) {
+      const group = sameDay(card.updated_at, yesterday.getTime()) ? "Yesterday" : dayName(card.updated_at);
+      if (group !== previous) rows.append(el("h3", group));
+      previous = group;
+      const row = makeButton(card.title, () => {
+        if (answering && currentTask === card.id) showTasks(false);
+        else void openTask(card.id);
+      }, "history-row");
+      row.dataset.task = String(card.id);
+      rows.append(row);
+    }
+    if (!cards.length) rows.append(el("p", "Your conversations will appear here.", "empty"));
+    historyList.replaceChildren(rows);
   } catch (err) {
-    pageBoxes.doing.replaceChildren(el("p", String(err), "empty"));
-    return;
-  }
-  for (const p of PAGES) {
-    const mine = cards.filter((c) => c.page === p);
-    const name = pageButtons.find((b) => b.dataset.page === p);
-    if (name) name.textContent = mine.length ? `${PAGE_NAMES[p]} ${mine.length}` : PAGE_NAMES[p];
-    pageBoxes[p].replaceChildren(...(mine.length ? mine.map(taskCard) : [el("p", EMPTY[p], "empty")]));
+    if (version === historyVersion) historyList.replaceChildren(el("p", String(err), "empty"));
   }
 }
 
-function taskCard(card: TaskCard): HTMLButtonElement {
-  const b = makeButton("", () => openTask(card.id), "task-card");
-  b.append(el("span", card.title, "title"), el("span", `${card.line} · ${ago(card.updated_at)}`, "line"));
-  return b;
+function historyNodes(entries: Entry[], taskId: number | null = currentTask): HTMLElement[] {
+  let question = "";
+  let steps: HTMLElement[] = [];
+  const rows = entries.map(entry => {
+    if (entry.type === "user") { question = entry.text; steps = []; }
+    const row = entryNode(entry, taskId, question, steps);
+    if (row.dataset.researchStep) steps.push(row);
+    if (entry.type === "reply" || entry.type === "failed") steps = [];
+    return row;
+  });
+  return rows.filter(row => !row.parentElement);
 }
 
-function entryNode(entry: Entry, taskId: number | null = currentTask): HTMLElement {
+function entryNode(entry: Entry, taskId: number | null, question: string, steps: HTMLElement[]): HTMLElement {
   switch (entry.type) {
     case "user":
       return timed(el("div", entry.text, "msg user"), entry.at);
     case "reply": {
       const reply = el("div", undefined, "msg assistant");
-      reply.append(markdown(sourceDisplay(entry.text)));
-      documentSources(reply, entry.text);
-      if (entry.result) reply.append(resultNode(entry.result));
-      return timed(reply, entry.at);
+      presentReply(reply, question, entry.text, steps);
+      if (entry.result && showRecordedResult(question, entry.result)) reply.append(resultNode(entry.result));
+      return timed(reply, entry.at, entry.response_ms);
     }
     case "tool":
       return toolNode(entry, taskId);
@@ -2077,6 +2320,12 @@ function entryNode(entry: Entry, taskId: number | null = currentTask): HTMLEleme
       return failed;
     }
   }
+}
+
+function addReplyResult(bubble: HTMLElement, result: Extract<TurnEvent, { type: "result" }>, question = ""): void {
+  const footer = bubble.querySelector(":scope > .message-meta");
+  if (showRecordedResult(question, result.text)) bubble.insertBefore(resultNode(result.text), footer);
+  if (result.response_ms !== undefined) footer?.prepend(responseTime(result.response_ms));
 }
 
 function resultNode(text: string): HTMLElement {
@@ -2092,15 +2341,16 @@ function openTasks(id: number): void {
 }
 
 async function openTask(id: number): Promise<void> {
+  const version = ++detailVersion;
   let task: TaskView;
   try {
     task = await invoke<TaskView>("open_task", { id });
   } catch {
-    // Deleted meanwhile: show the list as it is now.
-    showList();
+    if (version === detailVersion) showList();
     return;
   }
   await refreshContinuity();
+  if (version !== detailVersion) return;
   taskList.hidden = true;
   taskDetail.hidden = false;
   taskDetail.dataset.task = String(id);
@@ -2113,18 +2363,19 @@ async function openTask(id: number): Promise<void> {
     return b;
   };
   const choices: HTMLButtonElement[] = [];
+  let resume: HTMLButtonElement | undefined;
   // The conversation on screen is this task's, approval cards and all, and the next
   // message goes on with it.
   if (!task.owned) {
     status.textContent = "This task is owned by your paired device. Move it back from there to continue here.";
   } else if (task.id === currentTask && (task.running || task.page === "doing")) {
-    choices.push(makeButton("Back to the conversation", () => showTasks(false)));
+    resume = makeButton("Return to conversation", () => showTasks(false));
   } else if (task.page === "done") {
-    choices.push(waitForAnswer(makeButton("Follow up", () => followUp(task.id, status))));
+    resume = waitForAnswer(makeButton("Follow up", () => followUp(task.id, status)));
   } else {
-    choices.push(waitForAnswer(makeButton("Continue", () => continueTask(task.id, status))));
+    resume = waitForAnswer(makeButton("Continue thread", () => continueTask(task.id, status)));
   }
-  if (task.owned && !task.finished) choices.push(waitForAnswer(makeButton("Finish task", () => finishTask(task.id, status))));
+  if (task.owned && !task.finished) choices.push(waitForAnswer(makeButton("Finish thread", () => finishTask(task.id, status))));
   if (task.running) choices.push(makeButton("Stop", () => stopTask(task.id)));
   if (task.owned && task.retryable) choices.push(waitForAnswer(makeButton("Retry last request", () => retryTask(task.id, status))));
   if (!task.running) choices.push(...continuityChoices("task", id, () => { void openTask(id); }));
@@ -2148,10 +2399,11 @@ async function openTask(id: number): Promise<void> {
   const parent = task.parent;
   if (parent) body.append(makeButton(`Follows up: ${parent.title}`, () => openTask(parent.id), "secondary small"));
   const chat = el("div", undefined, "chat");
-  chat.append(...task.chat.map(entry => entryNode(entry, task.id)));
+  chat.append(...historyNodes(task.chat, task.id));
   markDays(chat);
   body.append(chat, status);
   taskDetail.replaceChildren(top, body);
+  if (resume) { resume.className = "resume-thread"; taskDetail.append(resume); }
   // At its end as it opens, the chat stays there while it settles - as text reflows once
   // a font arrives - until the user scrolls it.
   let atChatEnd = true;
@@ -2180,7 +2432,7 @@ function refreshTaskAfterTurn(): void {
 // failed - under the task's chat.
 function say(status: HTMLElement, text: string): void {
   // A reply in the conversation keeps its time.
-  const time = status.querySelector(":scope > time");
+  const time = status.querySelector(":scope > .message-meta");
   status.textContent = text;
   if (time) status.append(time);
   const body = status.parentElement;
@@ -2249,11 +2501,10 @@ async function finishTask(id: number, status: HTMLElement): Promise<void> {
 function finishedTask(card: TaskCard): void {
   if (currentTask === card.id) {
     currentTask = null;
-    foldConversation(card);
+    clearConversation();
   }
   const fold = log.querySelector<HTMLElement>(`button.fold[data-task="${card.id}"]`);
-  if (fold) fold.textContent = `${card.title} - in Done`;
-  page = "done";
+  if (fold) fold.textContent = card.title;
   renderTasks();
 }
 
@@ -2272,7 +2523,7 @@ async function deleteTask(id: number, status: HTMLElement): Promise<void> {
   log.querySelector(`button.fold[data-task="${id}"]`)?.remove();
   if (currentTask === id) {
     currentTask = null;
-    foldConversation(null);
+    clearConversation();
   }
   showList();
 }
@@ -2311,8 +2562,8 @@ async function continueTask(id: number, status: HTMLElement): Promise<void> {
 function backTo(id: number, next: Continued, after: Node[] = []): void {
   log.querySelector(`button.fold[data-task="${id}"]`)?.remove();
   log.querySelector("button.fold.following")?.remove();
-  foldConversation(next.previous);
-  for (const entry of next.task.chat) addToLog(entryNode(entry));
+  clearConversation();
+  for (const node of historyNodes(next.task.chat)) addToLog(node);
   for (const node of after) addToLog(node);
   currentTask = id;
   void synchronizeChatScope(true);
@@ -2334,41 +2585,42 @@ async function followUp(id: number, status: HTMLElement): Promise<void> {
 // The next message follows up a finished task: what was on screen folds away under a
 // "Following up" line that opens it, then `after` shows.
 function followingUp(id: number, next: FollowingUp, after: Node[] = []): void {
-  foldConversation(next.previous);
+  log.replaceChildren();
   currentTask = null;
   void synchronizeChatScope(true);
-  log.querySelector("button.fold.following")?.remove();
   const line = addFold(id, `Following up: ${next.parent.title}`);
   line.classList.add("following");
-  line.dataset.follows = "yes";
   for (const node of after) addToLog(node);
   showTasks(false);
   input.focus();
 }
 
 async function startNewTopic(): Promise<void> {
+  if (newThread.disabled) return;
+  newThread.disabled = true;
   try {
-    const previous = await invoke<TaskCard | null>("new_topic");
+    await invoke("new_topic");
     currentTask = null;
     void synchronizeChatScope(true);
-    // New topic also drops a follow-up that was about to start.
-    log.querySelector("button.fold.following")?.remove();
-    foldConversation(previous);
+    log.replaceChildren();
+    attachments.clear(); drawAttachments(); attachStatus.textContent = "";
+    input.value = "";
+    showTasks(false);
+    input.focus();
   } catch (err) {
-    show("error", String(err));
+    if (tasksSection.hidden) show("error", String(err));
+    else historyList.prepend(el("p", String(err), "error-text"));
+  } finally {
+    newThread.disabled = answering || storageLocked;
   }
 }
 
-// Takes the conversation off the home page up to `from` (the message that opened the
-// next task), and folds the task it belonged to into one line that opens it.
-function foldConversation(previous: TaskCard | null, from?: Element): void {
+// History holds previous threads. A follow-up keeps a link to its parent.
+function clearConversation(from?: Element): void {
   for (const node of [...log.children]) {
     if (node === from) break;
-    if (!node.classList.contains("fold")) node.remove();
+    if (!from || !node.classList.contains("following")) node.remove();
   }
-  // A follow-up's "Following up" line goes with its conversation; the task keeps the link.
-  for (const line of log.querySelectorAll("button.fold[data-follows]:not(.following)")) line.remove();
-  if (previous) addFold(previous.id, `${previous.title} - in ${PAGE_NAMES[previous.page]}`);
   markDays(log);
 }
 
@@ -2376,11 +2628,7 @@ function addFold(id: number, text: string): HTMLButtonElement {
   log.querySelector(`button.fold[data-task="${id}"]`)?.remove();
   const line = makeButton(text, () => openTasks(id), "fold");
   line.dataset.task = String(id);
-  const folds = [...log.querySelectorAll("button.fold")];
-  const last = folds[folds.length - 1];
-  log.insertBefore(line, last ? last.nextSibling : log.firstChild);
-  folds.push(line);
-  for (const old of folds.slice(0, -MAX_FOLDS)) old.remove();
+  log.prepend(line);
   return line;
 }
 
@@ -2391,7 +2639,7 @@ async function restoreConversation(): Promise<void> {
   if (!task) return;
   currentTask = task.id;
   void synchronizeChatScope(true);
-  for (const entry of task.chat) addToLog(entryNode(entry));
+  for (const node of historyNodes(task.chat)) addToLog(node);
   if (task.waiting) askAgain(task.id);
 }
 
@@ -2400,5 +2648,6 @@ window.__TAURI__.event.listen("model-changed", () => {
   if (showing("models")) renderModels();
 });
 markPlatform();
+void renderResearchScope();
 setUpSpeech();
 void refreshStorage().then(() => { if (!storageLocked) void restoreConversation(); });

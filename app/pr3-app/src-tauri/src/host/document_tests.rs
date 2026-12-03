@@ -185,3 +185,121 @@ fn document_removal_is_refused_during_a_running_turn() {
     assert!(tauri::async_runtime::block_on(host.remove_document(&db, 1)).is_err());
     assert_eq!(db.lock().unwrap().documents().unwrap().len(), 1);
 }
+
+#[test]
+fn document_inspection_respects_selection_and_only_continues_the_last_document_turn() {
+    let db = Arc::new(Mutex::new(
+        pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+    ));
+    {
+        let mut library = db.lock().unwrap();
+        for (name, bytes) in [
+            ("form.pdf", &b"abc"[..]),
+            ("copy.pdf", &b"abc"[..]),
+            ("other.pdf", &b"xyz"[..]),
+        ] {
+            library
+                .index_file_snapshot(name, "Dispute form", bytes, None)
+                .unwrap();
+        }
+    }
+    let host = setup(db, false);
+    let chat = |q: &str, ids: Vec<i64>| {
+        let control = chat::ChatControls {
+            document_ids: ids,
+            ..Default::default()
+        };
+        tauri::async_runtime::block_on(host.send_chat(q.into(), control, 0, |_| {}))
+            .unwrap()
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Reply { content, .. } => Some(content),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let answer = chat("Search my documents: What are these?", vec![1, 2]);
+    assert!(answer.contains("Dispute form"));
+    assert!(!answer.contains("other.pdf"));
+    assert!(chat("Are these two files identical?", vec![]).contains("byte-for-byte duplicates"));
+    assert!(chat("List my documents", vec![]).contains("other.pdf"));
+    assert!(chat("Are these identical?", vec![]).contains("Select two files"));
+    host.new_topic().unwrap();
+    assert!(!chat("What are these errors?", vec![]).contains("Dispute form"));
+}
+
+#[test]
+fn selected_form_followups_keep_uncited_files_and_exclude_other_forms_after_restart() {
+    let db = Arc::new(Mutex::new(
+        pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+    ));
+    for (name, text) in [
+        (
+            "equipment.txt",
+            "Equipment claim form\n\nSubmission deadline: 31 March 2031.\n\nProcessing fee: €45.",
+        ),
+        (
+            "travel.txt",
+            "Travel claim form\n\nSubmission deadline: 18 March 2031.",
+        ),
+        ("appendix.txt", "Travel appendix\n\nContact code: B7"),
+    ] {
+        db.lock().unwrap().import_document(name, text).unwrap();
+    }
+    let make_host = || {
+        Host::new(
+            Arc::new(MockBackend::default()),
+            pr3_tool::documents::tools(db.clone()),
+        )
+        .unwrap()
+        .with_tasks(db.clone(), 30)
+        .unwrap()
+    };
+    let ask = |host: &Host, question: &str, ids: &[i64]| {
+        let actions = tauri::async_runtime::block_on(host.send_chat(
+            question.into(),
+            chat::ChatControls {
+                document_ids: ids.to_vec(),
+                ..Default::default()
+            },
+            0,
+            |_| {},
+        ))
+        .unwrap();
+        actions
+            .into_iter()
+            .find_map(|a| match a {
+                Action::Reply { content, .. } => Some(content),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let host = make_host();
+    let inventory = ask(&host, "Search my documents: What are these?", &[2, 3]);
+    assert!(inventory.contains("travel.txt") && inventory.contains("appendix.txt"));
+    let deadline = ask(
+        &host,
+        "What is the submission deadline on those forms?",
+        &[],
+    );
+    assert!(deadline.contains("18 March 2031.") && deadline.contains("[document:2:"));
+    assert!(!deadline.contains("31 March") && !deadline.contains("equipment.txt"));
+    drop(host);
+    let restored = make_host();
+    assert_eq!(
+        ask(&restored, "What is the processing fee on those forms?", &[]),
+        "I couldn't find a verified answer in the selected files."
+    );
+    let code = ask(&restored, "What's the contact code in the documents?", &[]);
+    assert!(code.contains("Contact code: B7") && code.contains("[document:3:"));
+    assert!(ask(&restored, "List my documents", &[]).contains("equipment.txt"));
+    restored.new_topic().unwrap();
+    assert!(
+        ask(
+            &restored,
+            "What is the submission deadline on that form?",
+            &[]
+        )
+        .contains("(mock model)")
+    );
+}

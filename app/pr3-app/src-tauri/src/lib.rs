@@ -365,6 +365,7 @@ pub fn compose_host(
 #[doc(hidden)]
 pub mod bench {
     pub use crate::actions::Actions;
+    pub use crate::documents::extract::extract as extract_document;
     pub use crate::host::{Backend, Generation, Host, HostError, SUMMARY, TurnEvent};
     pub use crate::llama::LlamaBackend;
     /// The runtime the host's async calls run on.
@@ -445,11 +446,12 @@ fn prepare_data_dir(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().manage(documents::Uploads::default());
     #[cfg(feature = "e2e")]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
     #[cfg(target_os = "android")]
     let builder = builder
+        .plugin(documents::folders::android::plugin())
         .plugin(android_vault::plugin())
         .plugin(android_speech::plugin())
         .plugin(network::plugin())
@@ -488,6 +490,7 @@ pub fn run() {
             app.manage(models::Models::new(data_dir.as_deref(), config));
             app.state::<models::Models>().start(app.handle());
             app.manage(speech::Speech::open(app.handle()));
+            documents::folders::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -499,7 +502,14 @@ pub fn run() {
             continuity::share_item,
             continuity::recover_item,
             documents::list_documents,
+            documents::find_files,
             documents::import_document,
+            documents::import_document_chunk,
+            documents::cancel_document_import,
+            documents::folders::document_folder_status,
+            documents::folders::choose_document_folder,
+            documents::folders::scan_document_folders,
+            documents::folders::forget_document_folder,
             documents::search_documents,
             documents::document_source,
             documents::remove_document,

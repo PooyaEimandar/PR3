@@ -2,7 +2,7 @@
 //! quotations, never an unchecked model claim decorated with a citation.
 use crate::{Tool, ToolContext, ToolOutput};
 use pr3_core::ToolSpec;
-use pr3_memory_sqlite::SqliteMemory;
+use pr3_memory_sqlite::{SqliteMemory, documents::MAX_SELECTED_DOCUMENTS};
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
 pub type Library = Arc<Mutex<SqliteMemory>>;
@@ -11,20 +11,120 @@ pub const ANSWER: &str = "answer_documents";
 pub const NO_ANSWER: &str = "I couldn't find a verified answer in your imported documents. Try different search terms or add a relevant document.";
 pub fn tools(library: Library) -> Vec<Box<dyn Tool>> {
     vec![
-        Box::new(Documents {
-            library: library.clone(),
-            answer: false,
-        }),
-        Box::new(Documents {
-            library,
-            answer: true,
-        }),
+        selected(library.clone(), false, vec![], None),
+        selected(library, true, vec![], None),
     ]
 }
+
+/// Selection and inspection come from the host, outside model-supplied arguments.
+pub fn selected(
+    library: Library,
+    answer: bool,
+    ids: Vec<i64>,
+    inspection: Option<&'static str>,
+) -> Box<dyn Tool> {
+    Box::new(Documents {
+        library,
+        answer,
+        ids,
+        inspection,
+    })
+}
+
 struct Documents {
     library: Library,
     answer: bool,
+    ids: Vec<i64>,
+    inspection: Option<&'static str>,
 }
+// The host supplies the selection and inspection mode after validating the user's request.
+fn inspect(
+    db: &SqliteMemory,
+    ids: &[i64],
+    mode: &str,
+    sources: &mut Vec<String>,
+) -> Result<String, String> {
+    let docs = db.document_openings(ids).map_err(|e| e.to_string())?;
+    if docs.is_empty() {
+        return Ok(
+            "Your document library is empty. Import a file in Documents to look it up.".into(),
+        );
+    }
+    let lead = if mode == "compare" {
+        let [a, b] = docs.as_slice() else {
+            return Ok(
+                "Select two files in Documents, then ask whether they are identical.".into(),
+            );
+        };
+        match (a.file_sha256, b.file_sha256) {
+            (Some(left), Some(right)) if left == right => {
+                "These are byte-for-byte duplicates. The SHA-256 fingerprints of the original files match."
+            }
+            (Some(_), Some(_)) => {
+                "These files differ. The SHA-256 fingerprints of the original files differ."
+            }
+            _ => {
+                if db
+                    .same_extracted_text(a.passage.document, b.passage.document)
+                    .map_err(|e| e.to_string())?
+                {
+                    "The complete extracted text matches. An older import lacks an original-file fingerprint. Reimport the originals and select the new snapshots to verify whether the files are identical."
+                } else {
+                    "The complete extracted text differs. An older import lacks an original-file fingerprint, so byte identity is unverified."
+                }
+            }
+        }
+    } else if docs.len() > MAX_SELECTED_DOCUMENTS {
+        return Ok(format!(
+            "Select up to {MAX_SELECTED_DOCUMENTS} files in Documents to identify them."
+        ));
+    } else {
+        "Documents and their opening lines"
+    };
+    fn opening(text: &str) -> &str {
+        text.lines()
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+    }
+    // Only the library can append a clickable source reference.
+    fn plain(text: &str) -> String {
+        text.replace("document:", "document∶")
+            .replace("research:", "research∶")
+            .replace(['[', ']', '*', '`', '<', '>'], " ")
+    }
+    let first = opening(&docs[0].passage.text);
+    let common = mode == "identify"
+        && docs.len() > 1
+        && first.chars().count() <= 140
+        && docs.iter().all(|d| opening(&d.passage.text) == first);
+    let mut answer = if common {
+        format!("All {} documents open with “{}”.", docs.len(), plain(first))
+    } else {
+        lead.to_owned()
+    };
+    for doc in docs {
+        let p = doc.passage;
+        let name = plain(&p.name);
+        if common {
+            answer.push_str(&format!("\n\n- {name} [{}]", p.source));
+        } else {
+            let line = opening(&p.text);
+            let mut excerpt: String = line.chars().take(140).collect();
+            if excerpt.len() < line.len() {
+                excerpt.push('…');
+            }
+            answer.push_str(&format!(
+                "\n\n- {name} — “{}” [{}]",
+                plain(&excerpt),
+                p.source
+            ));
+        }
+        sources.push(p.source);
+    }
+    Ok(answer)
+}
+
 impl Tool for Documents {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
@@ -44,12 +144,18 @@ impl Tool for Documents {
                 .library
                 .lock()
                 .map_err(|_| "Document library is unavailable")?;
+            let ids = self.ids.as_slice();
             if !self.answer {
+                if let Some(mode) = self.inspection {
+                    return inspect(&db, ids, mode, &mut sources);
+                }
                 let query = args
                     .get("query")
                     .and_then(Value::as_str)
                     .ok_or("query is required")?;
-                let mut hits = db.search_documents(query).map_err(|e| e.to_string())?;
+                let mut hits = db
+                    .search_documents_in(query, ids)
+                    .map_err(|e| e.to_string())?;
                 // Leave room for the runtime's provenance envelope. Never cut JSON.
                 while serde_json::to_vec(&hits).map_err(|e| e.to_string())?.len() > 6500 {
                     hits.pop();
@@ -63,6 +169,9 @@ impl Tool for Documents {
                 .ok_or("citations are required")?;
             if !(1..=3).contains(&citations.len()) {
                 return Err("Choose 1–3 source quotations".into());
+            }
+            if !ids.is_empty() {
+                db.document_openings(ids).map_err(|e| e.to_string())?;
             }
             let mut answer = Vec::new();
             for citation in citations {
@@ -78,6 +187,11 @@ impl Tool for Documents {
                     .document_passage(id)
                     .map_err(|e| e.to_string())?
                     .ok_or("Source is missing or was removed. Search again.")?;
+                if !ids.is_empty() && !ids.contains(&passage.document) {
+                    return Err(
+                        "The quotation must come from a currently selected document.".into(),
+                    );
+                }
                 if quote.trim().is_empty() || quote.len() > 800 || !passage.text.contains(quote) {
                     return Err("The quotation does not match this source. Copy the exact relevant passage.".into());
                 }
@@ -86,16 +200,30 @@ impl Tool for Documents {
                     .split_once(quote)
                     .map(|(prefix, _)| prefix)
                     .unwrap_or("");
-                let first = passage.first_line + prefix.bytes().filter(|c| *c == b'\n').count();
+                let first = if let Some(line) = citation.get("line") {
+                    let line = line.as_u64().and_then(|n| usize::try_from(n).ok());
+                    line.filter(|n| {
+                        n.checked_sub(passage.first_line)
+                            .and_then(|offset| passage.text.lines().nth(offset))
+                            .is_some_and(|text| text.contains(quote))
+                    })
+                    .ok_or("The quotation does not match the cited line.")?
+                } else {
+                    passage.first_line + prefix.bytes().filter(|c| *c == b'\n').count()
+                };
                 let last = first + quote.bytes().filter(|c| *c == b'\n').count();
                 answer.push(format!(
-                    "{}\n\nSource: {} · lines {}–{} [{}]",
+                    "{}\n\nSource: {} · {}lines {}–{} [{}]",
                     quote
                         .lines()
                         .map(|line| format!("> {line}"))
                         .collect::<Vec<_>>()
                         .join("\n"),
                     passage.name,
+                    passage
+                        .page
+                        .map(|p| format!("page {p}, "))
+                        .unwrap_or_default(),
                     first,
                     last,
                     passage.source
@@ -123,6 +251,86 @@ mod tests {
         }
     }
     #[test]
+    fn scoped_search_and_quotations_cannot_use_an_unselected_file() {
+        let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+        let decoy = {
+            let mut store = db.lock().unwrap();
+            store
+                .import_document("form.txt", "Attach your receipt.")
+                .unwrap();
+            store
+                .import_document("other.txt", "Attach your passport.")
+                .unwrap();
+            store.search_documents("passport").unwrap().remove(0).source
+        };
+        let args = json!({"query":"attach", "_document_ids":[2], "_inspect":"identify"});
+        let hit = selected(db.clone(), false, vec![1], None)
+            .run_with_sources(args.as_object().unwrap(), &ctx());
+        assert!(hit.result.unwrap().contains("receipt"));
+        assert_eq!(hit.sources.len(), 1);
+        let answer = selected(db, true, vec![1], None).run_with_sources(
+            json!({"citations":[{"source":decoy,"quote":"Attach your passport."}]})
+                .as_object()
+                .unwrap(),
+            &ctx(),
+        );
+        assert!(answer.result.is_err());
+        assert!(answer.sources.is_empty());
+    }
+    #[test]
+    fn repeated_cell_text_is_verified_on_the_requested_line() {
+        let library = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+        let source = {
+            let mut db = library.lock().unwrap();
+            db.import_document("calendar.md", "Dates\nNorth: Friday\nEast: Friday")
+                .unwrap();
+            db.search_documents("Friday").unwrap().remove(0).source
+        };
+        let tool = selected(library, true, vec![1], None);
+        for line in [1, 3, 4] {
+            let args = json!({"citations":[{"source":source,"quote":"Friday","line":line}]});
+            let answer = tool.run(args.as_object().unwrap(), &ctx());
+            if line == 3 {
+                assert!(answer.unwrap().contains("lines 3–3"));
+            } else {
+                assert!(answer.is_err());
+            }
+        }
+    }
+    #[test]
+    fn unknown_file_digests_and_large_libraries_never_imply_byte_identity() {
+        let mut db = SqliteMemory::open_in_memory().unwrap();
+        let mut sources = Vec::new();
+        assert!(
+            inspect(&db, &[], "identify", &mut sources)
+                .unwrap()
+                .contains("empty")
+        );
+        db.import_document("old.pdf", "Form heading").unwrap();
+        db.import_document("copy.pdf", "Form heading").unwrap();
+        let report = inspect(&db, &[], "compare", &mut sources).unwrap();
+        assert!(report.contains("extracted text matches"));
+        assert_eq!(sources.len(), 2);
+        for n in 0..MAX_SELECTED_DOCUMENTS {
+            db.import_document(&format!("{n}.txt"), "different heading")
+                .unwrap();
+        }
+        for mode in ["identify", "compare"] {
+            sources.clear();
+            assert!(
+                inspect(&db, &[], mode, &mut sources)
+                    .unwrap()
+                    .contains("Select")
+            );
+            assert!(sources.is_empty());
+        }
+        assert!(
+            inspect(&db, &[1, 3], "compare", &mut sources)
+                .unwrap()
+                .contains("extracted text differs")
+        );
+    }
+    #[test]
     fn forged_quotes_wrong_sources_and_removed_passages_are_rejected() {
         let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
         db.lock()
@@ -138,6 +346,8 @@ mod tests {
         let tool = Documents {
             library: db.clone(),
             answer: true,
+            ids: vec![],
+            inspection: None,
         };
         for (source, quote, ok) in [
             (source.as_str(), "The code is JN-371.", true),

@@ -1,0 +1,206 @@
+{
+  "side": "pr3",
+  "model": "Qwen3.8-27B-Q4_K_M.gguf",
+  "seed": 37,
+  "upstream": "b70395464f69dab93b7c901bf2bf1745f529906a",
+  "binary_sha256": "cbf3782e950e00f3691f6e5724257661691da4f3cb5bbe0c95db22b3c9fc0592",
+  "cases": [
+    {
+      "name": "pdf_expedited",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": "2034-08-23",
+      "followup": "expedited",
+      "first_turn": {
+        "answer": "Which column group should I use?\n\n- Expedited\n- Standard",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          }
+        ],
+        "seconds": 0.001968834
+      },
+      "answer": "From your documents:\n\n> 2034-08-23\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder Bay\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Expedited / Appeal deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+      "steps": [
+        {
+          "name": "search_documents",
+          "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+          "success": true,
+          "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+          "sources": [
+            "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+          ]
+        },
+        {
+          "name": "answer_documents",
+          "arguments": "{\"citations\":[{\"line\":9,\"quote\":\"2034-08-23\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":9,\"quote\":\"Alder Bay\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":6,\"quote\":\"Expedited / Appeal deadline\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"}]}",
+          "success": true,
+          "output": "From your documents:\n\n> 2034-08-23\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder Bay\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Expedited / Appeal deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+          "sources": [
+            "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+            "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+            "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+          ]
+        }
+      ],
+      "seconds": 0.001738041,
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "pdf_standard",
+      "fixture": "district.pdf",
+      "sha256": "85488a90c495ef97fb9f98b81c41c45ba9e3a7cb84da8e2655b5fa4701f7a065",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": "2034-08-14",
+      "followup": "standard",
+      "first_turn": {
+        "answer": "Which column group should I use?\n\n- Expedited\n- Standard",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+            ]
+          }
+        ],
+        "seconds": 0.0019705
+      },
+      "answer": "From your documents:\n\n> 2034-08-14\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder Bay\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Standard / Appeal deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+      "steps": [
+        {
+          "name": "search_documents",
+          "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+          "success": true,
+          "output": "[{\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\",\"document\":1,\"name\":\"schedule.pdf\",\"page\":1,\"first_line\":6,\"last_line\":10,\"text\":\"|Site|Standard / Filing deadline|Standard / Appeal deadline|Expedited / Appeal deadline|Expedited / Filing deadline|\\n|---|---|---|---|---|\\n|Alder|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Ibis|2034-08-20|2034-08-06||2034-08-17|\"}]",
+          "sources": [
+            "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+          ]
+        },
+        {
+          "name": "answer_documents",
+          "arguments": "{\"citations\":[{\"line\":9,\"quote\":\"2034-08-14\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":9,\"quote\":\"Alder Bay\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"},{\"line\":6,\"quote\":\"Standard / Appeal deadline\",\"source\":\"document:1:2:6e162697998f21d17a3dfb1b8a3fdf51\"}]}",
+          "success": true,
+          "output": "From your documents:\n\n> 2034-08-14\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Alder Bay\n\nSource: schedule.pdf · page 1, lines 9–9 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]\n\n> Standard / Appeal deadline\n\nSource: schedule.pdf · page 1, lines 6–6 [document:1:2:6e162697998f21d17a3dfb1b8a3fdf51]",
+          "sources": [
+            "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+            "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51",
+            "document:1:2:6e162697998f21d17a3dfb1b8a3fdf51"
+          ]
+        }
+      ],
+      "seconds": 0.001875958,
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "docx_expedited",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": "2034-08-14",
+      "followup": "expedited",
+      "first_turn": {
+        "answer": "Which column group should I use?\n\n- Expedited\n- Standard",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          }
+        ],
+        "seconds": 0.001991959
+      },
+      "answer": "From your documents:\n\n> 2034-08-14\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder Bay\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Expedited / Appeal deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+      "steps": [
+        {
+          "name": "search_documents",
+          "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+          "success": true,
+          "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+          "sources": [
+            "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+          ]
+        },
+        {
+          "name": "answer_documents",
+          "arguments": "{\"citations\":[{\"line\":6,\"quote\":\"2034-08-14\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":6,\"quote\":\"Alder Bay\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":3,\"quote\":\"Expedited / Appeal deadline\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"}]}",
+          "success": true,
+          "output": "From your documents:\n\n> 2034-08-14\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder Bay\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Expedited / Appeal deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+          "sources": [
+            "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+            "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+            "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+          ]
+        }
+      ],
+      "seconds": 0.00190075,
+      "pass": true,
+      "verified_location": true
+    },
+    {
+      "name": "docx_standard",
+      "fixture": "district.docx",
+      "sha256": "66791c4e6dedc7798aa07c1a81022e346ac01b23a79763ae9abcdcd6811b5c4c",
+      "question": "Search my documents: When is Alder Bay's appeal due?",
+      "expected": "2034-08-23",
+      "followup": "standard",
+      "first_turn": {
+        "answer": "Which column group should I use?\n\n- Expedited\n- Standard",
+        "steps": [
+          {
+            "name": "search_documents",
+            "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+            "success": true,
+            "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+            "sources": [
+              "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+            ]
+          }
+        ],
+        "seconds": 0.002062041
+      },
+      "answer": "From your documents:\n\n> 2034-08-23\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder Bay\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Standard / Appeal deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+      "steps": [
+        {
+          "name": "search_documents",
+          "arguments": "{\"query\":\"alder bay appeal deadline date\"}",
+          "success": true,
+          "output": "[{\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\",\"document\":1,\"name\":\"schedule.docx\",\"page\":null,\"first_line\":3,\"last_line\":7,\"text\":\"|Site|Expedited / Filing deadline|Expedited / Appeal deadline|Standard / Appeal deadline|Standard / Filing deadline|\\n|---|---|---|---|---|\\n|Ibis|2034-08-03|2034-08-19|2034-08-11|2034-08-26|\\n|Alder Bay|2034-08-07|2034-08-14|2034-08-23|2034-08-30|\\n|Alder|2034-08-20|2034-08-06||2034-08-17|\"}]",
+          "sources": [
+            "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+          ]
+        },
+        {
+          "name": "answer_documents",
+          "arguments": "{\"citations\":[{\"line\":6,\"quote\":\"2034-08-23\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":6,\"quote\":\"Alder Bay\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"},{\"line\":3,\"quote\":\"Standard / Appeal deadline\",\"source\":\"document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de\"}]}",
+          "success": true,
+          "output": "From your documents:\n\n> 2034-08-23\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Alder Bay\n\nSource: schedule.docx · lines 6–6 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]\n\n> Standard / Appeal deadline\n\nSource: schedule.docx · lines 3–3 [document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de]",
+          "sources": [
+            "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+            "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de",
+            "document:1:2:ce7cca2b3fc7ff7cffadc2d9e9a296de"
+          ]
+        }
+      ],
+      "seconds": 0.001933875,
+      "pass": true,
+      "verified_location": true
+    }
+  ],
+  "model_sha256": "c600de0300ae8a0eb3a6c0b8b5561b8b96f16bd2c863c2a66c42de29d391a747"
+}

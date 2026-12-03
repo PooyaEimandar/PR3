@@ -94,9 +94,9 @@ impl Host {
         &self,
         request: &mut InferenceRequest,
         query: &str,
-    ) -> Result<(), HostError> {
+    ) -> Result<Option<ProposedToolCall>, HostError> {
         let Some(last_user) = request.messages.iter().rposition(|m| m.role == Role::User) else {
-            return Ok(());
+            return Ok(None);
         };
         // Earlier reports/tool transcripts are not evidence for a new answer. Keep
         // the latest user message (including task corrections) and this turn's status.
@@ -168,7 +168,7 @@ impl Host {
             request.messages.insert(0, context);
         }
         let Some(store) = &self.research_store else {
-            return Ok(());
+            return Ok(None);
         };
         let earlier = self
             .tasks
@@ -220,6 +220,21 @@ impl Host {
             &earlier,
             query,
         );
+        let lookup = web
+            .then(|| chat::lookup_name(query))
+            .flatten()
+            .filter(|_| scope.problem().is_none());
+        if !final_round
+            && let Some(name) = &lookup
+            && run
+                .as_ref()
+                .is_some_and(|run| run.search_state == "pending")
+        {
+            // The local query is the name. The provider still receives only the
+            // user-authored topic under the current composer's website scope.
+            request.tools.retain(|tool| tool.name == SEARCH);
+            return Ok(required_retrieval(request, SEARCH, json!({"query": name})));
+        }
         let question = pr3_tool::research::active_research_request(
             run.as_ref().map(|r| r.topic.as_str()).unwrap_or(query),
             &earlier,
@@ -251,41 +266,61 @@ impl Host {
         // Derive this only from the CURRENT user message, never a source or an
         // earlier topic on an offline/corrected continuation.
         let mut missing = requested_candidates(query, &candidates, &sources, request);
+        let named_candidates = candidates
+            .iter()
+            .filter(|candidate| {
+                subject.as_ref().is_some_and(|name| {
+                    pr3_tool::research::mentions_named_subject(name, &candidate.title)
+                        || pr3_tool::research::mentions_named_subject(name, &candidate.snippet)
+                })
+            })
+            .collect::<Vec<_>>();
+        let has_named_page = lookup.as_ref().is_some_and(|name| {
+            sources.iter().any(|source| {
+                source.document.is_none()
+                    && pr3_memory::retrieval::sentences(&source.text)
+                        .iter()
+                        .any(|(_, sentence)| {
+                            pr3_tool::research::mentions_named_subject(name, sentence)
+                                && pr3_tool::research::biographical_quote_suitable(name, sentence)
+                                && pr3_tool::research::whole_quote_suitable(
+                                    sentence, "", &earlier, query,
+                                )
+                        })
+            })
+        });
         let discovery = missing.is_empty()
-            && sources.is_empty()
+            && (sources.is_empty() || (lookup.is_some() && !has_named_page))
             && web
             && !final_round
             && scope.problem().is_none();
+        let named_unread = unread_candidates(named_candidates.iter().copied(), &sources, request);
         if discovery {
-            let preferred = subject
-                .as_ref()
-                .map(|name| {
-                    candidates
-                        .iter()
-                        .filter(|c| {
-                            pr3_tool::research::mentions_named_subject(name, &c.title)
-                                || pr3_tool::research::mentions_named_subject(name, &c.snippet)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            missing = if preferred.is_empty() {
+            missing = if named_candidates.is_empty() {
                 unread_candidates(candidates.iter(), &sources, request)
             } else {
-                unread_candidates(preferred.into_iter(), &sources, request)
+                named_unread.clone()
             };
         }
         if subject.is_some() {
             request.messages.push(Message::new(Role::System,
                 "This question asks about a specific full name. Prefer the offered candidate whose title/snippet identifies that FULL name. A shared given name is not enough; do not combine different people's biographies. Cite only pages whose saved title or body identifies the full name. Return substantive biographical quotations with citations and NO text; the runtime presents the checked quotations directly. A name or heading alone will be rejected. Do not add roles or affiliations. If identity is unclear, state that uncertainty in gaps.".into(), now()));
         }
+        if chat::lookup_name(question).is_some() {
+            request.messages.push(Message::new(Role::System,
+                "For this standalone identity lookup, prefer one short, self-contained, exact sentence naming the person and their identifying role or relationship. Stop once it answers who they are. Omit incidental activities, contact details and profile metadata. If the sources leave multiple plausible people, preserve that uncertainty in gaps rather than selecting or merging a person.".into(), now()));
+        }
         // Once evidence exists, optional discovery must not consume the only
         // chance to repair a rejected report. Explicit unread requested links
         // still take priority; no-source turns can still obtain evidence.
         // This only narrows offered tools, never changes the core's counters.
-        let report_round =
-            final_round || (two_rounds_left && !sources.is_empty() && missing.is_empty());
-        if report_round && !final_round {
+        let lookup_read = has_named_page && !named_candidates.is_empty() && named_unread.is_empty();
+        let report_round = final_round
+            || lookup_read
+            || (two_rounds_left && !sources.is_empty() && missing.is_empty());
+        if lookup_read && !final_round {
+            request.tools.retain(|tool| tool.name == ANSWER);
+        } else if report_round && !final_round {
             request.tools.retain(|tool| tool.name == ANSWER);
             request.messages.push(Message::new(Role::System,
                 "Two research tool rounds remain and saved evidence is available. Call answer_research now so the final round remains available to repair a rejected report. Do not spend it on optional searches or cached reads. Report only supported findings and put genuinely unanswered requested facts in gaps; saved sources do not prove complete coverage.".into(), now()));
@@ -299,6 +334,13 @@ impl Host {
                     parameters["properties"]["source"]["enum"] = json!(missing);
                     parameters[pr3_llamacpp::REQUIRED_READ_SCHEMA_KEY] = json!(true);
                     tool.parameters = parameters.to_string();
+                }
+                if discovery
+                    && lookup.is_some()
+                    && !named_candidates.is_empty()
+                    && let [source] = missing.as_slice()
+                {
+                    return Ok(required_retrieval(request, READ, json!({"source": source})));
                 }
                 request.messages.push(Message::new(Role::System,
                     if discovery {
@@ -361,7 +403,7 @@ impl Host {
         if let Some(problem) = scope.problem() {
             request.tools.retain(|tool| tool.name == ANSWER);
             request.messages.push(Message::new(Role::System, format!("Website scope needs user clarification: {problem} No source may be used until this is resolved. Call answer_research now with findings: [] and gaps: \"\". PR3 states the clarification itself; do not suggest example websites or organizations. No search is needed."), now()));
-            return Ok(());
+            return Ok(None);
         }
         let calls = request
             .messages
@@ -482,7 +524,7 @@ impl Host {
                 } else {
                     "No saved evidence is available for this task. Call research_sources with nonempty, distinctive LOCAL keywords from the user's request; an empty inventory query cannot discover documents. Then read relevant candidates before reporting. Never invent sources or quotations. The existing execution budget still applies."
                 }.into(), now()));
-            return Ok(());
+            return Ok(None);
         }
         let source_count = sources.len();
         // Do not offer a biography citation that the runtime already knows does
@@ -497,10 +539,14 @@ impl Host {
             })
             .cloned()
             .collect::<Vec<_>>();
+        // Let the model cite the requested biographical facts individually even
+        // when the complete profile and its unrelated footer fit in one excerpt.
+        let lower = question.to_lowercase();
+        let profile = lower.contains("profile of ") || lower.contains("biography of ");
         let packet = json!({"source_count":source_count,"sources":sources_for_view.into_iter().filter_map(|s| {
             let origin = s.document.map(|id| format!("document:{id}")).unwrap_or_else(|| s.location.split(" · part ").next().unwrap_or(&s.source).to_string());
             let origin = pr3_core::trusted::Hash::of(&[origin.as_bytes()]).to_hex()[..16].to_string();
-            let split_quotes = !pr3_tool::research::whole_quote_suitable(&s.text, "", &earlier, question);
+            let split_quotes = profile || !pr3_tool::research::whole_quote_suitable(&s.text, "", &earlier, question);
             let mut source = json!({"source":source_reference(request.session.0,&s.source),"origin":origin,"title":s.title,"location":s.location,"text":s.text,"captured_at":s.captured_at,"selected":selected.contains_key(&s.source),"split_quotes":split_quotes});
             if let Some(read) = selected.get(&s.source).filter(|r| r["offset"].is_u64()) {
                 for key in ["text", "offset", "text_bytes", "excerpted"] { source[key] = read[key].clone(); }
@@ -526,8 +572,24 @@ impl Host {
                 break;
             }
         }
-        Ok(())
+        Ok(None)
     }
+}
+
+// Only propose a read-only tool that the host explicitly offered. The core
+// still executes it through the ordinary scope, budget and cancellation checks.
+fn required_retrieval(
+    request: &InferenceRequest,
+    name: &str,
+    arguments: Value,
+) -> Option<ProposedToolCall> {
+    let [tool] = request.tools.as_slice() else {
+        return None;
+    };
+    (tool.name == name && !tool.requires_confirmation).then(|| ProposedToolCall {
+        name: name.into(),
+        arguments: arguments.to_string(),
+    })
 }
 
 /// Apply the existing report-quality guard to inference excerpts too. An

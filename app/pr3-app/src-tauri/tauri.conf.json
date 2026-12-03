@@ -13,14 +13,14 @@
       {
         "label": "main",
         "title": "PR3",
-        "width": 420,
+        "width": 760,
         "height": 780,
         "minWidth": 360,
         "minHeight": 560
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:"
+      "csp": "default-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; style-src 'self'; img-src 'self' data:"
     }
   },
   "bundle": {
