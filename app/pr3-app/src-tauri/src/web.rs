@@ -108,6 +108,7 @@ pub(crate) use search::Search;
 impl Fetcher {
     fn new(on: Arc<AtomicBool>) -> Self {
         let config = ureq::Agent::config_builder()
+            .tls_config(crate::https::tls_config())
             .https_only(true)
             .http_status_as_error(false)
             // A proxy would resolve the site itself, past the resolver's check.
@@ -353,6 +354,29 @@ mod tests {
 
     fn fetcher() -> Fetcher {
         Fetcher::new(Arc::new(AtomicBool::new(true)))
+    }
+
+    #[test]
+    fn all_https_clients_prefer_hybrid_exchange_and_verify_certificates() {
+        let pages = fetcher();
+        let models = crate::models::agent();
+        let search = search::config();
+        for config in [pages.agent.config(), models.config(), &search] {
+            let tls = config.tls_config();
+            let provider = tls.unversioned_rustls_crypto_provider().as_ref().unwrap();
+            assert_eq!(
+                provider.kx_groups[0].name(),
+                rustls::NamedGroup::X25519MLKEM768
+            );
+            assert!(
+                provider
+                    .kx_groups
+                    .iter()
+                    .any(|group| group.name() == rustls::NamedGroup::X25519)
+            );
+            assert!(config.https_only() && !tls.disable_verification());
+            assert!(matches!(tls.root_certs(), ureq::tls::RootCerts::WebPki));
+        }
     }
 
     #[test]

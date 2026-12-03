@@ -29,6 +29,7 @@ mod research;
 #[cfg(all(feature = "e2e", not(debug_assertions)))]
 compile_error!("The e2e driver and fixtures must never be compiled into a release build");
 mod host;
+mod https;
 mod hybrid;
 mod llama;
 mod memory;

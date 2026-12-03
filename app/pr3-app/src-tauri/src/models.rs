@@ -100,6 +100,7 @@ pub fn agent() -> ureq::Agent {
 
 fn agent_for(https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(crate::https::tls_config())
         .https_only(https_only)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))

@@ -10,8 +10,9 @@ pub(crate) struct Search {
     library: Library,
     fetch: Arc<dyn Fetch>,
 }
-fn config() -> ureq::config::Config {
+pub(super) fn config() -> ureq::config::Config {
     ureq::Agent::config_builder()
+        .tls_config(crate::https::tls_config())
         .https_only(true)
         .http_status_as_error(false)
         .proxy(None)
