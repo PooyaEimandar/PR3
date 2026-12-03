@@ -62,6 +62,20 @@ This is advisory planning guidance, not permission to run a call: every proposal
 
 Rust is selected for safe ownership and concurrency guarantees in the core, **not as a substitute for a security review**. `unsafe` code in llama.cpp bindings, GPU runtimes, native plugins, FFI and platform APIs remains a critical attack surface, and the C client is C.
 
+#### HTTPS key exchange
+
+Web page reads, Tavily and Brave searches, and model downloads use rustls with the AWS-LC provider. The client offers X25519MLKEM768 first and accepts classical groups for compatibility. It verifies server certificates against Mozilla roots. Each client retains its own destination, redirect and timeout policy. Phone-to-computer pairing uses a separate Noise transport.
+
+On December 3, 2026, native diagnostics on a Mac and a Samsung SM-S938B compared the previous ring provider with the updated PR3 provider (`e16bef4`). Times below are median full TLS handshakes in milliseconds, measured after TCP connection and before HTTP. Each device alternated providers against one resolved IPv4 address per host with session resumption disabled. The baseline negotiated X25519 throughout.
+
+| Service host | Updated group on both devices | Mac, before → after | Samsung, before → after |
+| --- | --- | ---: | ---: |
+| api.tavily.com | X25519MLKEM768 | 45.2 → 54.9 | 41.5 → 59.1 |
+| api.search.brave.com | X25519 | 520.3 → 517.1 | 538.0 → 541.2 |
+| huggingface.co | X25519MLKEM768 | 41.4 → 46.0 | 46.5 → 38.7 |
+
+Seven pairs completed per device and host except for Brave on Mac, where one timeout left six pairs. These measurements include network variability and cover the endpoints reached that day. Separate credential-free HTTPS requests used the production TLS configuration on both devices. Both rejected a loopback server's self-signed certificate with `UnknownIssuer`. The signed arm64 APK grew from 25,540,772 to 27,101,348 bytes (+6.11%).
+
 ### 7.3 Trust tiers - `dev`, `protected`, `secure`
 
 The propose/dispose split ([Sec. 3](overview.md#3-guiding-engineering-principles)) is a design boundary first and a deployment boundary later. Three tiers share one core and one protocol; a tier changes *where the trusted side runs*, never what it does.
