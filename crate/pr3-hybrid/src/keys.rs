@@ -6,7 +6,8 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -24,25 +25,26 @@ impl DeviceKey {
     /// Opens the key at `path`, creating it the first time. The file is readable only by
     /// the app, in its private, backup-excluded data folder.
     pub fn open(path: &Path) -> io::Result<Self> {
+        // The app opens its key from more than one place; two first opens at once, here
+        // or in another process, must not each create a different key.
+        static CREATING: Mutex<()> = Mutex::new(());
+        let _creating = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _locked = lock_beside(path);
         match fs::read_to_string(path) {
-            Ok(text) => Self::from_private(&from_hex(text.trim()).unwrap_or_default())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "damaged device key")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let key = Self::generate()?;
-                if let Some(dir) = path.parent() {
-                    fs::create_dir_all(dir)?;
-                }
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-                let mut file = options.open(path)?;
-                file.write_all(to_hex(&key.private).as_bytes())?;
-                file.sync_all()?;
-                Ok(key)
+            Ok(text) if !unfinished(&text) => {
+                Self::from_private(&from_hex(text.trim()).unwrap_or_default())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "damaged device key"))
             }
+            Ok(_) => Self::create(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::create(path),
             Err(e) => Err(e),
         }
+    }
+
+    fn create(path: &Path) -> io::Result<Self> {
+        let key = Self::generate()?;
+        replace_file(path, to_hex(&key.private).as_bytes())?;
+        Ok(key)
     }
 
     pub fn generate() -> io::Result<Self> {
@@ -67,6 +69,34 @@ impl DeviceKey {
     pub fn public_hex(&self) -> String {
         to_hex(&self.public)
     }
+}
+
+/// Locks a file beside `path` against other processes until the returned file is
+/// dropped, so two first opens at once in different processes do not each create a key,
+/// the second replacing the one the first goes on using. Where the lock cannot be had,
+/// as on a file system without one, only this process is kept in step: a key that
+/// exists must still open.
+pub(crate) fn lock_beside(path: &Path) -> Option<fs::File> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).ok()?;
+    }
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(PathBuf::from(name)).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// Earlier builds created the key file before writing the key, so a crash in between left
+/// it empty or holding the start of the key. Such a key was never handed to anyone, so
+/// nothing paired with it, and a new key takes its place.
+fn unfinished(text: &str) -> bool {
+    let text = text.trim();
+    text.len() < 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The X25519 public key for a private key, computed by snow's own implementation.
@@ -105,6 +135,13 @@ impl Peer {
         }
     }
 
+    /// Stores the peer at `path`, replacing what was there in one step.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        let _locked = lock_beside(path);
+        replace_file(path, text.as_bytes())
+    }
+
     /// A short, stable id for the UI: the start of the public key.
     pub fn id(&self) -> String {
         self.public_key.chars().take(16).collect()
@@ -126,7 +163,8 @@ pub(crate) fn clean_name(name: &str) -> String {
     }
 }
 
-pub(crate) fn load_peers(path: &Path) -> io::Result<Vec<Peer>> {
+/// The peers stored at `path`; none if there is no file yet.
+pub fn load_peers(path: &Path) -> io::Result<Vec<Peer>> {
     match fs::read_to_string(path) {
         Ok(text) => {
             serde_json::from_str(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -136,13 +174,48 @@ pub(crate) fn load_peers(path: &Path) -> io::Result<Vec<Peer>> {
     }
 }
 
-/// Replaces the file atomically, so a crash never leaves half a list.
-pub(crate) fn save_peers(path: &Path, peers: &[Peer]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
+/// Stores `peers` at `path`, readable only by this user, replacing what was there in one
+/// step.
+pub fn save_peers(path: &Path, peers: &[Peer]) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(peers).map_err(io::Error::other)?;
+    let _locked = lock_beside(path);
+    replace_file(path, text.as_bytes())
+}
+
+/// Writes `bytes` to a new owner-only file beside `path`, flushes it to disk and renames
+/// it over `path`, so after a crash `path` holds the old contents or all of the new ones,
+/// never part of them. Every caller holds [`lock_beside`] for `path`, so a save in
+/// another process, such as `pr3-node` sharing the app's folder, cannot remove the file
+/// staging this one before it is renamed.
+fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    // Two saves at once in this process must not share the file that stages them.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    if let Some(dir) = dir {
         fs::create_dir_all(dir)?;
     }
-    let text = serde_json::to_string_pretty(peers).map_err(io::Error::other)?;
-    let partial = path.with_extension("json.partial");
-    fs::write(&partial, text)?;
-    fs::rename(&partial, path)
+    let mut partial = path.as_os_str().to_os_string();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    // What a crash left behind here was never in use.
+    match fs::remove_file(&partial) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&partial)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&partial, path)?;
+    // The rename itself is durable only once the folder is.
+    #[cfg(unix)]
+    if let Some(dir) = dir {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }

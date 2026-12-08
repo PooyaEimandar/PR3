@@ -1,0 +1,21 @@
+[package]
+name = "pr3-wasm-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["wasmi"]
+
+[[bin]]
+name = "probe"
+path = "probe.rs"
+
+[dependencies]
+wasmi = { version = "=2.0.5", optional = true, default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
+wasmtime = { version = "=51.0.0", optional = true, default-features = false, features = ["std", "runtime", "cranelift", "pulley"] }
+
+[profile.release]
+strip = true

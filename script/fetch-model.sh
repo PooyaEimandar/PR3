@@ -3,6 +3,13 @@
 #
 # Usage: script/fetch-model.sh            the models [model] selects for every device class
 #        script/fetch-model.sh ID...      specific models, e.g. qwen3.8-27b-q8
+#        script/fetch-model.sh speech     the speech pack, into model/qwen3-asr/, where
+#                                         debug builds and its tests find it
+#        script/fetch-model.sh call       the call model, LFM3-Omni, into model/lfm3-omni/
+#                                         (LFM Open License v1.0)
+#        script/fetch-model.sh tokenizer  Qwen3.5-4B's Hugging Face tokenizer and chat
+#                                         template, into model/qwen3.5-4b-tokenizer/, for
+#                                         pr3-node's tokenizer parity test
 #        script/fetch-model.sh --list     every model the config knows
 # PR3_MODELS_DIR overrides the destination folder.
 set -euo pipefail
@@ -22,9 +29,29 @@ models() {
 import sys, tomllib
 config = tomllib.load(open(sys.argv[1], "rb"))
 known, args = config["models"], sys.argv[2:]
+# Speech models of two files each, a model and its audio projector, and their folders.
+packs = {
+    name: (config[name], folder)
+    for name, folder in (("speech", "qwen3-asr"), ("call", "lfm3-omni"))
+    if name in config
+}
+# Not a model PR3 runs, so not in the config: Qwen3.5-4B's own tokenizer and template,
+# which pr3-node reads on a model server, for its parity test against the GGUF.
+qwen = {"repo": "Qwen/Qwen3.5-4B", "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"}
+packs["tokenizer"] = ({
+    "tokenizer": {**qwen, "file": "tokenizer.json", "size": 12807982,
+        "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"},
+    "template": {**qwen, "file": "chat_template.jinja", "size": 7756,
+        "sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"},
+}, "qwen3.5-4b-tokenizer")
 if args == ["--list"]:
     for id, m in known.items():
         print(f"{id:16} {m['file']:28} {m['size'] / 1e9:6.2f} GB  {m['repo']}", file=sys.stderr)
+    for name, (pack, _) in packs.items():
+        size = sum(m["size"] for m in pack.values())
+        parts = " and ".join(pack)
+        repo = next(iter(pack.values()))["repo"]
+        print(f"{name:16} {f'({parts})':28} {size / 1e9:6.2f} GB  {repo}", file=sys.stderr)
     sys.exit(0)
 if args:
     ids = args
@@ -32,10 +59,15 @@ else:
     selected = config["model"]
     ids = list(dict.fromkeys(selected[k] for k in ("desktop", "desktop_small", "mobile", "mobile_small") if k in selected))
 for id in ids:
+    if id in packs:
+        pack, folder = packs[id]
+        for m in pack.values():
+            print(id, m["repo"], m["revision"], m["file"], m["sha256"], m["size"], folder)
+        continue
     if id not in known:
         sys.exit(f"unknown model '{id}'; see script/fetch-model.sh --list")
     m = known[id]
-    print(id, m["repo"], m["revision"], m["file"], m["sha256"], m["size"])
+    print(id, m["repo"], m["revision"], m["file"], m["sha256"], m["size"], ".")
 EOF
 }
 
@@ -43,8 +75,9 @@ listing="$(models "$@")"
 [ -z "$listing" ] && exit 0
 mkdir -p "$DEST_DIR"
 
-while read -r id repo revision file sha256 size; do
-  dest="$DEST_DIR/$file"
+while read -r id repo revision file sha256 size folder; do
+  mkdir -p "$DEST_DIR/$folder"
+  dest="$DEST_DIR/$folder/$file"
   if [ -f "$dest" ] && echo "$sha256  $dest" | shasum -a 256 -c --status -; then
     echo "$id: $file already present and verified"
     continue

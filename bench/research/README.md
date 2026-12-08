@@ -50,6 +50,21 @@ Model loading is outside warm-turn timings. Adapter wall time is recorded separa
 
 ## Development diagnostics
 
+### Natural search routing
+
+Replay the two Persian questions that skipped search, their English counterparts, and local-only controls through the production chat host. The fixtures record provider queries and page reads and check that the answer cites text from a fetched page or an imported document. From the repository root, run
+
+```sh
+cargo build --locked -p pr3-bench-documents --bin research_bridge
+python3 bench/research/test_search_routing.py
+```
+
+The replay uses the local Qwen3.5-4B GGUF at seed 1. Set `PR3_ROUTING_MODEL` or `PR3_ROUTING_SEED` to exercise another installed model or seed. The search provider and pages are offline fixtures.
+
+`OwnerStatements` replays a correction the owner made on a call ("You are not sibling of Ryan. Ryan Eimandar is the son of Pooya Eimandar, your creator.") with memory on, Web off and on. It expects no provider query, no research tool, a `remember` call kept as confirmed memory, and, in a longer conversation, answers to "Who is Ryan Eimandar?" and "Who made you?" from what was kept. Run only that class with `python3 -m unittest -v bench.research.test_search_routing.OwnerStatements`.
+
+`EarlierFindings` replays [RFC-003](../../doc/rfc/003-research-findings.md) across three tasks with memory on: "Who is Mira Vale?" with Web on reads the fixture page and keeps the checked quotation; a new task asks again with Web off and must cite it as "earlier research, page saved …" with no second provider query; a third asks about a namesake, "Who is Mira Lane?", and must be offered nothing. Run it with `python3 -m unittest -v bench.research.test_search_routing.EarlierFindings`. The bridge's `findings` op lists what research kept and `new_task` starts a task as the New task button does.
+
 `chat-regressions.json` exercises the unified chat entry point with the production Host and local model: natural document comparison, model-selected research without an explicit research command, and a user-provided public-link fixture. Two scenarios reopen SQLite and reuse saved evidence with Web off. The optional `chat` object sends structured composer controls instead of an implicit `Research:` prefix; ordinary clock/calculator/memory tools are available before research begins. This is exposed development coverage, not a held-out or matched comparison. Review the saved answers against their source snapshots in addition to the automatic quotation checks. The [three-seed 4B check](evidence/2026-11-17-unified-chat.md) records 15/15 diagnostic passes and the remaining presentation limitations.
 
 ```sh

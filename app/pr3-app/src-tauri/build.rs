@@ -20,7 +20,14 @@ fn main() {
             .compile("pr3_folder_picker");
     }
     // Folders are named in the singular, so Tauri is told where the capabilities are.
-    let attributes = tauri_build::Attributes::new().capabilities_path_pattern("./capability/**/*");
+    // With the app's own permissions declared, the webview may call only the commands
+    // a capability grants (permission/ui.toml); without them, Tauri allows every one.
+    println!("cargo:rerun-if-changed=permission");
+    let attributes = tauri_build::Attributes::new()
+        .capabilities_path_pattern("./capability/**/*")
+        .app_manifest(
+            tauri_build::AppManifest::new().permissions_path_pattern("./permission/**/*"),
+        );
     if let Err(error) = tauri_build::try_build(attributes) {
         panic!("{error:#}");
     }

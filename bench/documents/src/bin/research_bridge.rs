@@ -80,6 +80,7 @@ impl SearchWeb for Network {
                         .as_str()
                         .unwrap_or("Read this source for evidence.")
                         .into(),
+                    published: None,
                 })
             })
             .collect()
@@ -126,6 +127,8 @@ struct Run {
     path: PathBuf,
     question: String,
     task: u64,
+    /// The case gives PR3 its memory tools, as the app does (`"memory": true`).
+    memory: bool,
 }
 fn toolset(library: &Library, network: &Arc<Network>) -> Vec<Box<dyn Tool>> {
     pr3_tool::research::tools(
@@ -133,6 +136,26 @@ fn toolset(library: &Library, network: &Arc<Network>) -> Vec<Box<dyn Tool>> {
         Some(network.clone()),
         Some(network.clone()),
     )
+}
+/// The production host over `library`, with memory when the case asks for it.
+fn pr3_host(
+    backend: &Arc<LlamaBackend>,
+    library: &Library,
+    network: &Arc<Network>,
+    memory: bool,
+) -> Result<Host, String> {
+    let mut tools = toolset(library, network);
+    if memory {
+        tools.extend(pr3_tool::memory_tools(library.clone()));
+    }
+    let host = Host::new(backend.clone(), tools).map_err(|e| e.to_string())?;
+    let host = if memory {
+        host.with_memory(library.clone())
+    } else {
+        host
+    };
+    host.with_tasks(library.clone(), 30)
+        .map_err(|e| e.to_string())
 }
 impl Run {
     fn new(v: &Value, path: PathBuf) -> Result<Self, String> {
@@ -148,6 +171,7 @@ impl Run {
             offline: AtomicBool::new(false),
             log: Mutex::new(vec![]),
         });
+        let memory = case["memory"] == true;
         let model = Path::new(field(v, "model")?);
         let seed =
             u32::try_from(v["seed"].as_u64().ok_or("seed required")?).map_err(|e| e.to_string())?;
@@ -155,10 +179,7 @@ impl Run {
             "pr3" => {
                 let backend =
                     Arc::new(LlamaBackend::load_seeded(model, seed).map_err(|e| e.to_string())?);
-                let host = Host::new(backend.clone(), toolset(&library, &network))
-                    .map_err(|e| e.to_string())?
-                    .with_tasks(library.clone(), 30)
-                    .map_err(|e| e.to_string())?;
+                let host = pr3_host(&backend, &library, &network, memory)?;
                 (Some(host), Some(backend), None)
             }
             "openjarvis" => {
@@ -202,6 +223,7 @@ impl Run {
             path,
             question: String::new(),
             task: 1,
+            memory,
         })
     }
     fn restart(&mut self) -> Result<(), String> {
@@ -217,10 +239,7 @@ impl Run {
         self.network.offline.store(true, Ordering::SeqCst);
         self.tools = toolset(&self.library, &self.network);
         if let Some(backend) = &self.backend {
-            let host = Host::new(backend.clone(), toolset(&self.library, &self.network))
-                .map_err(|e| e.to_string())?
-                .with_tasks(self.library.clone(), 30)
-                .map_err(|e| e.to_string())?;
+            let host = pr3_host(backend, &self.library, &self.network, self.memory)?;
             host.continue_task(SessionId(self.task))?;
             self.host = Some(host);
         }
@@ -239,6 +258,38 @@ impl Run {
             }
             "restart" => {
                 self.restart()?;
+                Ok(json!({"ready":true}))
+            }
+            "memories" => {
+                use pr3_memory::MemoryStore;
+                let db = self.library.lock().map_err(|_| "storage")?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?;
+                let now = pr3_memory::Timestamp(now.as_millis() as u64);
+                Ok(json!(
+                    db.recent(50, now)
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .map(|m| json!({"text":m.text,"status":m.status,"about":m.provenance.principal}))
+                        .collect::<Vec<_>>()
+                ))
+            }
+            // What research kept for later tasks (docs RFC-003).
+            "findings" => {
+                let db = self.library.lock().map_err(|_| "storage")?;
+                Ok(json!(
+                    db.research_findings(None)
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .map(|f| json!({"task":f.task,"question":f.kept.question,"quote":f.kept.quote,"url":f.kept.url,"captured_at":f.kept.captured_at}))
+                        .collect::<Vec<_>>()
+                ))
+            }
+            // The New task button: the next question starts a task of its own.
+            "new_task" => {
+                let host = self.host.as_ref().ok_or("PR3 not initialized")?;
+                host.new_topic()?;
                 Ok(json!({"ready":true}))
             }
             "evidence" => {
@@ -377,6 +428,7 @@ impl Run {
                         session: SessionId(self.task),
                         utterance: self.question.clone(),
                         earlier: vec![],
+                        read_untrusted: false,
                     },
                 );
                 let success = output.result.is_ok();

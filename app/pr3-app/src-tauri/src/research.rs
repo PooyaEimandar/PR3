@@ -64,6 +64,59 @@ pub fn set_research_key(
         .set_research_search_key(provider, key.trim())
         .map_err(|e| e.to_string())
 }
+/// A finding a later research task may cite, as Settings → Web lists it (docs RFC-003).
+/// The page text it came from stays in storage, for the research tool alone.
+#[derive(Serialize)]
+pub struct FindingView {
+    id: i64,
+    task: u64,
+    question: String,
+    quote: String,
+    url: String,
+    title: String,
+    captured_at: u64,
+    found_at: u64,
+}
+/// Every finding kept for later questions, newest first, or one task's.
+#[tauri::command]
+pub fn research_findings(app: AppHandle, task: Option<u64>) -> Result<Vec<FindingView>, String> {
+    let findings = library(&app)?
+        .lock()
+        .map_err(|_| "Research storage is unavailable")?
+        .research_findings(task)
+        .map_err(|e| e.to_string())?;
+    Ok(findings
+        .into_iter()
+        .map(|f| FindingView {
+            id: f.id,
+            task: f.task,
+            question: f.kept.question,
+            quote: f.kept.quote,
+            url: f.kept.url,
+            title: f.kept.title,
+            captured_at: f.kept.captured_at,
+            found_at: f.found_at,
+        })
+        .collect())
+}
+/// Forgets one finding; its task, chat and saved sources stay.
+#[tauri::command]
+pub fn forget_research_finding(app: AppHandle, id: i64) -> Result<bool, String> {
+    library(&app)?
+        .lock()
+        .map_err(|_| "Research storage is unavailable")?
+        .forget_research_finding(id)
+        .map_err(|e| e.to_string())
+}
+/// Forgets a task's findings, or every finding.
+#[tauri::command]
+pub fn forget_research_findings(app: AppHandle, task: Option<u64>) -> Result<usize, String> {
+    library(&app)?
+        .lock()
+        .map_err(|_| "Research storage is unavailable")?
+        .forget_research_findings(task)
+        .map_err(|e| e.to_string())
+}
 #[tauri::command]
 pub fn research_source(app: AppHandle, source: String) -> Result<Evidence, String> {
     let task = source

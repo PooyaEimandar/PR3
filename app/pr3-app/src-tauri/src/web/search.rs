@@ -42,6 +42,18 @@ fn secret_header(value: &str) -> Result<ureq::http::HeaderValue, String> {
 }
 impl pr3_tool::research::SearchWeb for Search {
     fn search(&self, user_topic: &str) -> Result<Vec<SearchHit>, String> {
+        self.find(user_topic, false)
+    }
+
+    fn search_recent(&self, user_topic: &str) -> Result<Vec<SearchHit>, String> {
+        self.find(user_topic, true)
+    }
+}
+
+impl Search {
+    /// What the provider set in Settings → Web finds for `user_topic`: anything, or
+    /// only news of the past week, dated.
+    fn find(&self, user_topic: &str, recent: bool) -> Result<Vec<SearchHit>, String> {
         self.fetch.check_enabled()?;
         // Read selection and its credential under one lock. Never fall back to a
         // different provider or retry a billable request automatically.
@@ -59,17 +71,7 @@ impl pr3_tool::research::SearchWeb for Search {
         let response = match provider {
             SearchProvider::Tavily => {
                 let bearer = zeroize::Zeroizing::new(format!("Bearer {}", key.as_str()));
-                let body = serde_json::json!({
-                    "query": user_topic,
-                    "search_depth": "basic",
-                    "auto_parameters": false,
-                    "topic": "general",
-                    "max_results": 5,
-                    "include_answer": false,
-                    "include_raw_content": false,
-                    "include_images": false,
-                })
-                .to_string();
+                let body = tavily_body(user_topic, recent).to_string();
                 self.agent
                     .post("https://api.tavily.com/search")
                     .header("Authorization", secret_header(bearer.as_str())?)
@@ -77,15 +79,21 @@ impl pr3_tool::research::SearchWeb for Search {
                     .header("Content-Type", "application/json")
                     .send(body.as_bytes())
             }
-            SearchProvider::Brave => self
-                .agent
-                .get("https://api.search.brave.com/res/v1/web/search")
-                .query("q", user_topic)
-                .query("count", "5")
-                .query("text_decorations", "false")
-                .header("Accept", "application/json")
-                .header("X-Subscription-Token", secret_header(key.as_str())?)
-                .call(),
+            SearchProvider::Brave => {
+                let mut request = self
+                    .agent
+                    .get("https://api.search.brave.com/res/v1/web/search")
+                    .query("q", user_topic)
+                    .query("count", "5")
+                    .query("text_decorations", "false");
+                if recent {
+                    request = request.query("freshness", "pw");
+                }
+                request
+                    .header("Accept", "application/json")
+                    .header("X-Subscription-Token", secret_header(key.as_str())?)
+                    .call()
+            }
         };
         let mut response = response
             .map_err(|_| "Search could not connect securely within its time limit".to_string())?;
@@ -114,12 +122,66 @@ impl pr3_tool::research::SearchWeb for Search {
         parse_search(provider, &bytes)
     }
 }
+/// Tavily's request for `user_topic`. A recent search asks for news of the past week,
+/// which Tavily dates: its general search, with no time limit, answered a call's
+/// "What will the Bitcoin price be next week?" with prices months old from pages it
+/// gave no date for.
+fn tavily_body(user_topic: &str, recent: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "query": user_topic,
+        "search_depth": "basic",
+        "auto_parameters": false,
+        "topic": "general",
+        "max_results": 5,
+        "include_answer": false,
+        "include_raw_content": false,
+        "include_images": false,
+    });
+    if recent {
+        body["topic"] = "news".into();
+        body["time_range"] = "week".into();
+        body["include_published_date"] = true.into();
+    }
+    body
+}
+
+/// The day a provider dates a page, "2026-12-03": Tavily's "Thu, 03 Dec 2026 14:05:00
+/// GMT", or Brave's "2026-12-03T14:05:00". `None` for anything else.
+fn published(date: &str) -> Option<String> {
+    let date = date.trim();
+    let iso = date.get(..10).filter(|day| {
+        day.bytes().enumerate().all(|(i, b)| {
+            if i == 4 || i == 7 {
+                b == b'-'
+            } else {
+                b.is_ascii_digit()
+            }
+        })
+    });
+    if let Some(day) = iso {
+        return Some(day.to_string());
+    }
+    // "Thu, 03 Dec 2026 14:05:00 GMT"
+    let mut words = date.split_whitespace().skip_while(|w| w.ends_with(','));
+    let day: u32 = words.next()?.parse().ok()?;
+    let month = words.next()?.to_ascii_lowercase();
+    let month = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .iter()
+    .position(|m| month.starts_with(m))?
+        + 1;
+    let year: u32 = words.next()?.parse().ok()?;
+    ((1..=31).contains(&day) && (1000..=9999).contains(&year))
+        .then(|| format!("{year:04}-{month:02}-{day:02}"))
+}
+
 fn parse_search(provider: SearchProvider, bytes: &[u8]) -> Result<Vec<SearchHit>, String> {
     let body: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| "Search provider returned invalid JSON")?;
-    let (path, snippet) = match provider {
-        SearchProvider::Tavily => ("/results", "content"),
-        SearchProvider::Brave => ("/web/results", "description"),
+    let (path, snippet, dated) = match provider {
+        SearchProvider::Tavily => ("/results", "content", "published_date"),
+        SearchProvider::Brave => ("/web/results", "description", "page_age"),
     };
     let rows = body
         .pointer(path)
@@ -144,6 +206,10 @@ fn parse_search(provider: SearchProvider, bytes: &[u8]) -> Result<Vec<SearchHit>
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("")
                     .into(),
+                published: row
+                    .get(dated)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(published),
             })
         })
         .collect()

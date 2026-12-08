@@ -38,7 +38,9 @@ pub async fn files(
 }
 
 /// Saves each file under the name the user chose, keeping its own extension, so the
-/// Markdown and the JSON stay side by side.
+/// Markdown and the JSON stay side by side. Only the file the dialog named may replace
+/// one already there, as the dialog asked about that one alone; another goes under the
+/// next free name, as "Lisbon notes 2.json".
 #[cfg(desktop)]
 fn save_beside(chosen: &std::path::Path, files: &[PathBuf]) -> Result<String, String> {
     let mut names = Vec::new();
@@ -47,7 +49,20 @@ fn save_beside(chosen: &std::path::Path, files: &[PathBuf]) -> Result<String, St
             Some(extension) => chosen.with_extension(extension),
             None => chosen.to_path_buf(),
         };
-        std::fs::copy(file, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+        let failed = |e: std::io::Error| format!("{}: {e}", target.display());
+        let target = if target == chosen {
+            std::fs::copy(file, &target).map_err(failed)?;
+            target
+        } else {
+            let (free, mut out) = create_free(&target).map_err(failed)?;
+            let copied =
+                std::fs::File::open(file).and_then(|mut from| std::io::copy(&mut from, &mut out));
+            if let Err(e) = copied {
+                let _ = std::fs::remove_file(&free);
+                return Err(format!("{}: {e}", free.display()));
+            }
+            free
+        };
         names.push(
             target
                 .file_name()
@@ -60,6 +75,36 @@ fn save_beside(chosen: &std::path::Path, files: &[PathBuf]) -> Result<String, St
         "Saved {} in {}.",
         names.join(" and "),
         folder.unwrap_or_default()
+    ))
+}
+
+/// Creates `target`, or the first of "name 2.ext", "name 3.ext"… that no file has.
+#[cfg(desktop)]
+fn create_free(target: &std::path::Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+    let extension = target
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1..1000 {
+        let candidate = if n == 1 {
+            target.to_path_buf()
+        } else {
+            target.with_file_name(format!("{stem} {n}{extension}"))
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every name like it is taken",
     ))
 }
 
@@ -200,6 +245,20 @@ mod tests {
         let md = std::fs::read_to_string(dir.join("Lisbon notes.md")).unwrap();
         let json = std::fs::read_to_string(dir.join("Lisbon notes.json")).unwrap();
         assert_eq!((md.as_str(), json.as_str()), ("md", "json"));
+
+        // The dialog asked only about the Markdown: the JSON already there stays.
+        std::fs::write(dir.join("Lisbon notes.json"), "mine").unwrap();
+        let said = save_beside(&dir.join("Lisbon notes.md"), &files).unwrap();
+        assert_eq!(
+            said,
+            format!(
+                "Saved Lisbon notes.md and Lisbon notes 2.json in {}.",
+                dir.display()
+            )
+        );
+        let kept = std::fs::read_to_string(dir.join("Lisbon notes.json")).unwrap();
+        let json = std::fs::read_to_string(dir.join("Lisbon notes 2.json")).unwrap();
+        assert_eq!((kept.as_str(), json.as_str()), ("mine", "json"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

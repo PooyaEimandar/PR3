@@ -3,7 +3,9 @@
 //! computer cannot be reached.
 //!
 //! Pairing enables generation and continuity. Per-item Share/Move selects the data;
-//! tools, vault keys and approval authority always stay with the executing device.
+//! tools, vault keys and approval authority always stay with the executing device. A
+//! request that carries what the phone's memory holds is answered on the phone, since a
+//! memory leaves it only by Share or Move.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -149,8 +151,7 @@ impl Link {
         let key = DeviceKey::open(&dir.join(KEY_FILE)).map_err(|e| e.to_string())?;
         let node =
             pr3_hybrid::pair(address, code, &key, &device_name()).map_err(|e| e.to_string())?;
-        let text = serde_json::to_string_pretty(&node).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join(NODE_FILE), text).map_err(|e| e.to_string())?;
+        node.save(&dir.join(NODE_FILE)).map_err(|e| e.to_string())?;
         self.set(Some(Arc::new(NodeClient::new(
             key,
             node.clone(),
@@ -204,6 +205,14 @@ impl Delegating {
 }
 
 impl Backend for Delegating {
+    fn supports_search_routing(&self) -> bool {
+        self.local.supports_search_routing() || self.link.get().is_some()
+    }
+
+    fn answers_on_device(&self) -> bool {
+        self.link.get().is_none()
+    }
+
     fn generate_memory_review(
         &self,
         request: &InferenceRequest,
@@ -265,6 +274,10 @@ impl Backend for Delegating {
                     });
                 }
                 Err(HybridError::Cancelled) => return Err("cancelled".to_string()),
+                // The computer is fine; this request is too large to send it.
+                Err(HybridError::TooLarge) => {
+                    eprintln!("PR3: request too large for the computer; answering on this phone");
+                }
                 // Unreachable, refused or failed: this phone answers instead.
                 Err(e) => {
                     self.unreachable.store(true, Ordering::Relaxed);
@@ -273,6 +286,19 @@ impl Backend for Delegating {
             }
         }
         self.local.generate_cancellable(request, on_token, cancel)
+    }
+
+    /// What the user's memory holds stays on this phone (docs Sec. 6.3).
+    fn generate_on_device(
+        &self,
+        request: &InferenceRequest,
+        on_token: &mut dyn FnMut(&str),
+        cancel: &AtomicBool,
+    ) -> Result<Generation, String> {
+        if cancel.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire) {
+            return Err("cancelled".to_string());
+        }
+        self.local.generate_on_device(request, on_token, cancel)
     }
 
     /// Only while this phone answers itself: the computer reads its own conversation.
@@ -355,6 +381,74 @@ mod memory_review_tests {
             std::io::ErrorKind::WouldBlock
         );
         assert!(!backend.unreachable.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn paired_phones_answer_what_carries_memory_themselves() {
+        struct Here;
+        impl Backend for Here {
+            fn label(&self) -> String {
+                "this phone".into()
+            }
+            fn generate(
+                &self,
+                _: &InferenceRequest,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<Generation, String> {
+                Ok(Generation {
+                    content: "answered here".into(),
+                    ..Generation::default()
+                })
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let link = Link::default();
+        link.set(Some(Arc::new(NodeClient::new(
+            DeviceKey::generate().unwrap(),
+            Peer {
+                name: "paired fixture".into(),
+                public_key: "00".repeat(32),
+                paired_at: 1,
+                address: Some(listener.local_addr().unwrap().to_string()),
+            },
+            "test phone",
+        ))));
+        let backend = Delegating::new(link, Arc::new(Here));
+        let request = InferenceRequest {
+            id: pr3_core::RequestId(1),
+            session: pr3_core::SessionId(1),
+            tools: vec![],
+            messages: vec![pr3_core::Message::new(
+                pr3_core::Role::User,
+                "What you remember about the user: their name is Ada.".into(),
+                crate::host::now(),
+            )],
+        };
+        let answer = backend
+            .generate_on_device(&request, &mut |_| {}, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(answer.content, "answered here");
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // Too large to send: answered here, and the computer is not called unreachable.
+        let huge = InferenceRequest {
+            messages: vec![pr3_core::Message::new(
+                pr3_core::Role::User,
+                "x".repeat(pr3_protocol::MAX_MESSAGE_BYTES),
+                crate::host::now(),
+            )],
+            ..request
+        };
+        let answer = backend.generate(&huge, &mut |_| {}).unwrap();
+        assert_eq!(answer.content, "answered here");
+        assert!(!backend.unreachable.load(Ordering::Relaxed));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 }
 

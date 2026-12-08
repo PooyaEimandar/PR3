@@ -1,16 +1,23 @@
 //! Android's speech engines: the on-device `SpeechRecognizer` and `TextToSpeech`,
 //! through `SpeechPlugin.kt` in the app's Android project. They live in the app rather
-//! than in `pr3-speech` because both need the app's activity.
+//! than in `pr3-speech` because both need the app's activity. The plugin also captures
+//! the microphone raw for PR3's own speech pack ([`AndroidMicrophone`]) and plays the
+//! call model's voice ([`AndroidSpeaker`]).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use pr3_speech::{Engines, Heard, OnHeard, Recognizer, SpeechError, Voice};
+use base64::Engine as _;
+use pr3_speech::{Engines, Heard, Microphone, OnHeard, Recognizer, Speaker, SpeechError, Voice};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::plugin::mobile::PluginInvokeError;
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{Manager, Wry};
+
+use crate::voice_call::PlaybackClock;
 
 /// The Kotlin plugin, registered at startup.
 pub struct SpeechHandle(pub PluginHandle<Wry>);
@@ -32,19 +39,21 @@ struct Status {
     locale: String,
 }
 
+/// The languages this phone recognizes on the device: `installed` now, `available`
+/// after a download on first use, both empty before Android 13, which cannot tell; and
+/// the languages of its on-device `voices`.
 #[derive(Deserialize)]
-struct Languages {
-    installed: Vec<String>,
-    available: Vec<String>,
+pub struct Languages {
+    pub installed: Vec<String>,
+    pub available: Vec<String>,
+    #[serde(default)]
+    pub voices: Vec<String>,
 }
 
-/// The languages this phone recognizes on the device, installed ones first; the others
-/// download on first use. Empty before Android 13, which cannot tell.
-pub fn languages(handle: &PluginHandle<Wry>) -> Result<(Vec<String>, Vec<String>), SpeechError> {
-    let reply: Languages = handle
+pub fn languages(handle: &PluginHandle<Wry>) -> Result<Languages, SpeechError> {
+    handle
         .run_mobile_plugin("languages", ())
-        .map_err(|e| speech_error(&e))?;
-    Ok((reply.installed, reply.available))
+        .map_err(|e| speech_error(&e))
 }
 
 #[derive(Deserialize)]
@@ -155,15 +164,235 @@ pub struct AndroidVoice {
 }
 
 impl Voice for AndroidVoice {
-    fn speak(&self, text: &str) -> Result<(), SpeechError> {
+    fn say(&self, text: &str, locale: Option<&str>, queue: bool) -> Result<(), SpeechError> {
+        let locale = locale.unwrap_or(&self.locale);
         self.handle
-            .run_mobile_plugin::<Value>("speak", json!({ "text": text, "locale": self.locale }))
+            .run_mobile_plugin::<Value>(
+                "speak",
+                json!({ "text": text, "locale": locale, "queue": queue }),
+            )
             .map(drop)
             .map_err(|e| speech_error(&e))
     }
 
+    fn speaking(&self) -> bool {
+        self.handle
+            .run_mobile_plugin::<Value>("speaking", ())
+            .ok()
+            .and_then(|v| v.get("speaking").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
     fn stop(&self) {
         let _ = self.handle.run_mobile_plugin::<Value>("stopSpeaking", ());
+    }
+}
+
+/// What one capture has sent and not yet been read.
+#[derive(Default)]
+struct Captured {
+    samples: Vec<f32>,
+    failed: Option<String>,
+    over: bool,
+}
+
+type Capture = Arc<(Mutex<Captured>, Condvar)>;
+
+/// The microphone, raw, through the plugin: 16-bit chunks it sends on a channel, made
+/// afresh for each capture so a late chunk of the last one is never read. In a call it
+/// records from the source meant for voice calls instead.
+pub struct AndroidMicrophone {
+    handle: PluginHandle<Wry>,
+    current: Mutex<Option<Capture>>,
+    call: AtomicBool,
+}
+
+impl AndroidMicrophone {
+    pub fn new(handle: &PluginHandle<Wry>) -> Self {
+        Self {
+            handle: handle.clone(),
+            current: Mutex::new(None),
+            call: AtomicBool::new(false),
+        }
+    }
+
+    fn current(&self) -> Option<Capture> {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// 16-bit little-endian samples as floats from -1 to 1.
+fn samples(pcm: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    pcm.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
+}
+
+impl Microphone for AndroidMicrophone {
+    fn start(&self) -> Result<(), SpeechError> {
+        let capture: Capture = Arc::default();
+        let sink = Arc::clone(&capture);
+        let channel: Channel<Value> = Channel::new(move |body| {
+            let InvokeResponseBody::Json(json) = body else {
+                return Ok(());
+            };
+            let Ok(event) = serde_json::from_str::<Value>(&json) else {
+                return Ok(());
+            };
+            let (state, arrived) = &*sink;
+            let mut captured = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(pcm) = event.get("pcm").and_then(Value::as_str) {
+                if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(pcm) {
+                    captured.samples.extend(samples(&pcm));
+                    // A minute at most waits; a reader that fell behind loses the oldest.
+                    let most = 60 * pr3_speech::SAMPLE_RATE;
+                    if captured.samples.len() > most {
+                        let extra = captured.samples.len() - most;
+                        captured.samples.drain(..extra);
+                    }
+                }
+            } else if let Some(why) = event.get("error").and_then(Value::as_str) {
+                captured.failed = Some(why.to_string());
+            }
+            arrived.notify_all();
+            Ok(())
+        });
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(capture);
+        self.handle
+            .run_mobile_plugin::<Value>(
+                "captureStart",
+                json!({ "onAudio": channel, "call": self.call.load(Ordering::SeqCst) }),
+            )
+            .map(drop)
+            .map_err(|e| speech_error(&e))
+    }
+
+    fn read(&self, timeout: Duration) -> Result<Vec<f32>, SpeechError> {
+        let stopped = || SpeechError::Platform("the microphone stopped".to_string());
+        let capture = self.current().ok_or_else(stopped)?;
+        let (state, arrived) = &*capture;
+        let captured = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut captured, _) = arrived
+            .wait_timeout_while(captured, timeout, |c| {
+                c.samples.is_empty() && c.failed.is_none() && !c.over
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if !captured.samples.is_empty() {
+            return Ok(std::mem::take(&mut captured.samples));
+        }
+        if let Some(why) = &captured.failed {
+            return Err(SpeechError::Platform(why.clone()));
+        }
+        if captured.over {
+            return Err(stopped());
+        }
+        Ok(Vec::new())
+    }
+
+    fn stop(&self) {
+        if let Some(capture) = self
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let (state, arrived) = &*capture;
+            let mut captured = state.lock().unwrap_or_else(PoisonError::into_inner);
+            captured.over = true;
+            captured.samples.clear();
+            arrived.notify_all();
+        }
+        let _ = self.handle.run_mobile_plugin::<Value>("captureStop", ());
+    }
+
+    /// A call records from the source meant for voice calls, which evens out the
+    /// voice's loudness and quietens the room: from the one meant for speech
+    /// recognition, a Galaxy S25 Ultra heard a voice a metre away at -54 dBFS, under
+    /// where a call hears speech. PR3 still listens only between its answers, as its
+    /// own voice, taken out by the phone, was not tried against talking over it.
+    fn begin_call(&self) -> bool {
+        self.call.store(true, Ordering::SeqCst);
+        false
+    }
+
+    fn end_call(&self) {
+        self.call.store(false, Ordering::SeqCst);
+    }
+}
+
+/// PR3's voice in a call, through the plugin's `AudioTrack` on the call's audio path:
+/// the earpiece, or the loudspeaker when asked. The track cannot be asked how much it
+/// has left to play, so a clock reckons it from what was queued.
+pub struct AndroidSpeaker {
+    handle: PluginHandle<Wry>,
+    clock: Mutex<PlaybackClock>,
+}
+
+impl AndroidSpeaker {
+    /// Puts the phone's audio in a call's mode, on the earpiece, until it is dropped.
+    pub fn begin(handle: &PluginHandle<Wry>) -> Result<Self, SpeechError> {
+        handle
+            .run_mobile_plugin::<Value>("callAudioBegin", ())
+            .map_err(|e| speech_error(&e))?;
+        Ok(Self {
+            handle: handle.clone(),
+            clock: Mutex::default(),
+        })
+    }
+
+    fn clock(&self) -> std::sync::MutexGuard<'_, PlaybackClock> {
+        self.clock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Samples from -1 to 1 as 16-bit little-endian.
+fn pcm(samples: &[f32]) -> Vec<u8> {
+    samples
+        .iter()
+        .flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())
+        .collect()
+}
+
+impl Speaker for AndroidSpeaker {
+    fn play(&self, samples: &[f32]) -> Result<(), SpeechError> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let pcm = base64::engine::general_purpose::STANDARD.encode(pcm(samples));
+        self.handle
+            .run_mobile_plugin::<Value>("callPlay", json!({ "pcm": pcm }))
+            .map_err(|e| speech_error(&e))?;
+        self.clock().queued(Instant::now(), samples.len());
+        Ok(())
+    }
+
+    fn playing(&self) -> bool {
+        self.clock().playing(Instant::now())
+    }
+
+    fn stop(&self) {
+        self.clock().stopped();
+        let _ = self
+            .handle
+            .run_mobile_plugin::<Value>("callStopPlaying", ());
+    }
+
+    fn loudspeaker(&self, on: bool) -> bool {
+        self.handle
+            .run_mobile_plugin::<Value>("callLoudspeaker", json!({ "on": on }))
+            .ok()
+            .and_then(|v| v.get("on").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+}
+
+impl Drop for AndroidSpeaker {
+    fn drop(&mut self) {
+        let _ = self.handle.run_mobile_plugin::<Value>("callAudioEnd", ());
     }
 }
 

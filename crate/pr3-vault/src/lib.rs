@@ -19,7 +19,8 @@ mod apple;
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
@@ -150,19 +151,27 @@ pub struct SoftwareVault {
 impl SoftwareVault {
     /// Opens the key at `path`, creating it the first time.
     pub fn open(path: &Path) -> Result<Self, VaultError> {
+        // Two first opens at once, here or in another process, must not each create a
+        // different key.
+        static CREATING: Mutex<()> = Mutex::new(());
+        let _creating = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _locked = lock_beside(path);
         match fs::read_to_string(path) {
-            Ok(text) => {
+            Ok(text) if !unfinished(&text) => {
                 let bytes = from_hex(text.trim()).ok_or(VaultError::Corrupt)?;
                 let key = SigningKey::from_slice(&bytes).map_err(|_| VaultError::Corrupt)?;
                 Ok(Self { key })
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let vault = Self::generate()?;
-                vault.save(path)?;
-                Ok(vault)
-            }
+            Ok(_) => Self::create(path),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::create(path),
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn create(path: &Path) -> Result<Self, VaultError> {
+        let vault = Self::generate()?;
+        vault.save(path)?;
+        Ok(vault)
     }
 
     /// A key that lives only in memory, for tests.
@@ -179,20 +188,64 @@ impl SoftwareVault {
         Err(VaultError::Entropy)
     }
 
+    /// Writes the key beside `path`, flushes it to disk and renames it into place, so
+    /// after a crash `path` is missing or holds the whole key.
     fn save(&self, path: &Path) -> Result<(), VaultError> {
-        if let Some(dir) = path.parent() {
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        if let Some(dir) = dir {
             fs::create_dir_all(dir)?;
         }
+        let mut partial = path.as_os_str().to_os_string();
+        partial.push(".partial");
+        let partial = PathBuf::from(partial);
+        // What a crash left behind here was never in use.
+        match fs::remove_file(&partial) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
         let mut options = OpenOptions::new();
-        // create_new: never overwrite a key that appeared meanwhile.
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(path)?;
+        let mut file = options.open(&partial)?;
         file.write_all(to_hex(&self.key.to_bytes()).as_bytes())?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&partial, path)?;
+        #[cfg(unix)]
+        if let Some(dir) = dir {
+            fs::File::open(dir)?.sync_all()?;
+        }
         Ok(())
     }
+}
+
+/// Locks a file beside `path` against other processes until the returned file is
+/// dropped, so two first opens at once in different processes do not each create a key,
+/// the second replacing the one the first goes on using. Where the lock cannot be had,
+/// as on a file system without one, only this process is kept in step: a key that
+/// exists must still open.
+fn lock_beside(path: &Path) -> Option<fs::File> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).ok()?;
+    }
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(PathBuf::from(name)).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+/// Earlier builds created the key file before writing the key, so a crash in between left
+/// it empty or holding the start of the key. Such a key never signed anything, and a new
+/// one takes its place.
+fn unfinished(text: &str) -> bool {
+    let text = text.trim();
+    text.len() < 64 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 impl Vault for SoftwareVault {
@@ -292,6 +345,49 @@ mod tests {
             SoftwareVault::open(&path),
             Err(VaultError::Corrupt)
         ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_key_file_a_crash_left_unwritten_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("pr3-vault-unfinished-{}", std::process::id()));
+        let path = dir.join("vault.key");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Earlier builds created the file, then wrote the key: a crash left one of these.
+        for left in ["", "\n", "3f9a0c"] {
+            fs::write(&path, left).unwrap();
+            let first = SoftwareVault::open(&path).unwrap();
+            let again = SoftwareVault::open(&path).unwrap();
+            assert_eq!(first.public_key(), again.public_key());
+        }
+        assert!(!dir.join("vault.key.partial").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// While another process creates the key it holds the lock: an open waits, then
+    /// takes that key instead of writing its own over it.
+    #[test]
+    fn an_open_waits_for_the_key_another_process_is_creating() {
+        let dir = std::env::temp_dir().join(format!("pr3-vault-other-{}", std::process::id()));
+        let path = dir.join("vault.key");
+        let _ = fs::remove_dir_all(&dir);
+        let Some(other) = lock_beside(&path) else {
+            return;
+        };
+        let opening = std::thread::spawn({
+            let path = path.clone();
+            move || SoftwareVault::open(&path).map(|vault| vault.public_key())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !opening.is_finished(),
+            "opened while the key was being made"
+        );
+        let theirs = SoftwareVault::generate().unwrap();
+        theirs.save(&path).unwrap();
+        drop(other);
+        assert_eq!(opening.join().unwrap().unwrap(), theirs.public_key());
         let _ = fs::remove_dir_all(dir);
     }
 }

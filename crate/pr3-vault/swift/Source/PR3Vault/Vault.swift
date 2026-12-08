@@ -123,13 +123,18 @@ public func pr3VaultAuthenticate(_ reason: UnsafePointer<CChar>) -> UnsafeMutabl
 }
 
 /// Loads the key at `path`, or creates it if there is no file. An unreadable file is an
-/// error, never silently replaced: a new key would be a different approver.
+/// error, never silently replaced: a new key would be a different approver. An empty
+/// file is the exception: earlier builds created the file before writing the key, so a
+/// crash in between left one that never held a key.
 private func enclaveKey(at path: String, context: LAContext?) throws -> SecureEnclave.P256.Signing.PrivateKey {
     let url = URL(fileURLWithPath: path)
     if FileManager.default.fileExists(atPath: path) {
         let wrapped = try Data(contentsOf: url)
-        return try SecureEnclave.P256.Signing.PrivateKey(
-            dataRepresentation: wrapped, authenticationContext: context)
+        if !wrapped.isEmpty {
+            return try SecureEnclave.P256.Signing.PrivateKey(
+                dataRepresentation: wrapped, authenticationContext: context)
+        }
+        try FileManager.default.removeItem(at: url)
     }
     var error: Unmanaged<CFError>?
     guard
@@ -142,8 +147,40 @@ private func enclaveKey(at path: String, context: LAContext?) throws -> SecureEn
     let key = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
     try FileManager.default.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try key.dataRepresentation.write(to: url, options: .withoutOverwriting)
+    if try !publish(key.dataRepresentation, at: path) {
+        // Another caller created the key first; it is the approver.
+        return try enclaveKey(at: path, context: context)
+    }
     return key
+}
+
+/// Writes `bytes` beside `path`, flushes them to disk and renames the file into place,
+/// so `path` is missing or whole. Returns false, writing nothing, when a file appeared
+/// at `path` meanwhile.
+private func publish(_ bytes: Data, at path: String) throws -> Bool {
+    let partial = path + ".partial"
+    unlink(partial)
+    let file = open(partial, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard file >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    let written = bytes.withUnsafeBytes { write(file, $0.baseAddress, $0.count) }
+    let flushed = fcntl(file, F_FULLFSYNC)
+    close(file)
+    guard written == bytes.count, flushed == 0 else {
+        unlink(partial)
+        throw POSIXError(.EIO)
+    }
+    if renamex_np(partial, path, UInt32(RENAME_EXCL)) != 0 {
+        let code = errno
+        unlink(partial)
+        if code == EEXIST { return false }
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+    let folder = open((path as NSString).deletingLastPathComponent, O_RDONLY)
+    if folder >= 0 {
+        fsync(folder)
+        close(folder)
+    }
+    return true
 }
 
 private func reply(_ object: [String: Any]) -> UnsafeMutablePointer<CChar> {

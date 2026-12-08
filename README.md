@@ -19,6 +19,8 @@ cargo test --workspace
 cd app/pr3-app && npm ci && cargo tauri dev   # the macOS app
 ```
 
+In the browser, open **Settings → Models**, download a GGUF from the desktop and Android catalog, and choose **Use** to chat locally. You can also open an existing GGUF. To search from chat, set a Tavily key in **Settings → Web** and turn on **Web** under the globe beside the message field. [Run the browser app](doc/development.md#browser-workspace).
+
 iOS, Android, configuration, pairing and benchmarks: [doc/development.md](doc/development.md). Ready-made builds for the iOS simulator, Android, macOS, Windows and Linux: each version on the [Releases](https://github.com/PooyaEimandar/PR3/releases) page, and each push to `main` for 7 days ([dev builds](doc/development.md#dev-builds)); they download their model in Settings ([models](doc/development.md#models)).
 
 ## Documentation

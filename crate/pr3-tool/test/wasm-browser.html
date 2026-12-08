@@ -1,0 +1,138 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>PR3 browser tool conformance</title>
+<link rel="stylesheet" href="/ui/tool-visual.css">
+<script type="module">
+async function check() {
+    const { runWasmTool } = await import("/embed/tools/index.js");
+    const cases = await (await fetch("/cases.json")).json();
+    // Concurrent calls must use independent workers, memories and results.
+    await Promise.all(cases.map(async ({ expression, ok, text }) => {
+        const actual = await runWasmTool("calculate", { expression }).then(
+            value => ({ ok: true, text: value }), error => ({ ok: false, text: error.message })
+        );
+        if (ok !== actual.ok || text !== actual.text) throw Error(expression + ": " + JSON.stringify(actual));
+    }));
+    async function rejects(promise, matches) {
+        try { await promise; } catch (error) {
+            if (matches(error)) return;
+            throw error;
+        }
+        throw Error("Expected the tool call to fail");
+    }
+    const args = { expression: "2+2" };
+    await rejects(runWasmTool("unknown", args), e => e.message === "Unknown Wasm tool");
+    await rejects(runWasmTool("calculate", {}), e => e.message === "missing 'expression'");
+    await rejects(runWasmTool("calculate", {expression: "÷".repeat(129)}), e => e.message.includes("256"));
+    if (await runWasmTool("calculate", {expression: "1" + "+1".repeat(127)}) !== "128") {
+        throw Error("Failed to evaluate a long expression");
+    }
+    // This URL serves the released worker but holds the Wasm response open.
+    const slow = await import("/slow/index.js");
+    const controller = new AbortController();
+    const interrupted = slow.runWasmTool("calculate", args, { signal: controller.signal });
+    controller.abort();
+    await rejects(interrupted, e => e.name === "AbortError");
+    await rejects(slow.runWasmTool("calculate", args, {timeoutMs: 200}), e => e.name === "TimeoutError");
+    // A different, valid binary with identical arithmetic must fail integrity checking.
+    const changed = await import("/changed/index.js");
+    await rejects(changed.runWasmTool("calculate", args), () => true);
+    if (await runWasmTool("calculate", args) !== "4") throw Error("Failed after cancellation");
+    const { verifyRoute } = await import("/maze/oracle.mjs");
+    const map = (await (await fetch("/maze/map.txt")).text()).trimEnd();
+    const maze = new Worker("/maze/worker.js", { type: "module" });
+    try {
+        const result = await new Promise((resolve, reject) => {
+            maze.onmessage = e => resolve(e.data);
+            maze.onerror = e => reject(Error(e.message));
+            maze.postMessage(new TextEncoder().encode(map));
+        });
+        if (!result.ok) throw Error(result.text);
+        const { renderToolVisual } = await import("/ui/tool-visual.js");
+        async function until(check) {
+            const end = performance.now() + 6000;
+            while (!check()) {
+                if (performance.now() > end) throw Error("Timed out: " + check);
+                await new Promise(resolve => setTimeout(resolve, 30));
+            }
+        }
+        const show = (name, output) => {
+            const card = renderToolVisual({ name, output, success: true });
+            if (!card) throw Error("Missing visual for " + name);
+            document.body.append(card);
+            return card;
+        };
+        if (renderToolVisual({name:"simulate_particles", success:true, output:"{}"}) ||
+            renderToolVisual({name:"solve_key_maze", success:false, output:"DD"})) throw Error("Invalid result displayed");
+        const board = show("solve_key_maze", result.text), scrub = board.querySelector("input");
+        await until(() => !scrub.disabled);
+        const initial = board.querySelector("canvas").toDataURL();
+        scrub.value = "121"; scrub.dispatchEvent(new Event("input"));
+        if (!board.textContent.includes("Step 121 of 121") || board.querySelector("canvas").toDataURL() === initial) throw Error("Maze did not advance");
+        board.remove();
+
+        const output = await runWasmTool("simulate_particles", {seed: 42});
+        await rejects(runWasmTool("simulate_particles", {seed: -1}), e => e.message.includes("seed"));
+        const checkField = async () => {
+            const card = show("simulate_particles", output);
+            const host = document.createElement("section");
+            card.before(host);
+            host.append(card);
+            card.querySelector("button").click();
+            await until(() => /WebGPU|Canvas 2D/.test(card.querySelector(".visual-heading span").textContent));
+            const backend = card.dataset.renderer;
+            const canvas = card.querySelector("canvas");
+            const fits = (width) => Math.abs(canvas.getBoundingClientRect().width - width) <= 1 &&
+                canvas.width === Math.round(canvas.getBoundingClientRect().width * Math.min(devicePixelRatio, 2));
+            for (const width of [720, 285, 640]) {
+                host.style.width = width + "px";
+                await until(() => card.offsetWidth === width && fits(card.clientWidth));
+            }
+            // Embeds may deny native fullscreen. The modal must keep this same live canvas.
+            const surface = card.querySelector(".visual-surface"), toggle = card.querySelector(".visual-fullscreen");
+            surface.requestFullscreen = async () => { throw Error("Fullscreen denied by embedder"); };
+            toggle.click();
+            await until(() => card.querySelector("dialog:modal") && toggle.textContent === "Exit full screen" &&
+                fits(surface.clientWidth) && canvas.getBoundingClientRect().height > innerHeight - 160);
+            toggle.click();
+            await until(() => toggle.textContent === "Full screen" && fits(card.clientWidth));
+            if (canvas !== card.querySelector("canvas") || card.querySelector("button").textContent !== "Pause") throw Error("Fullscreen interrupted playback");
+            toggle.click();
+            await until(() => card.querySelector("dialog:modal"));
+            card.querySelector("dialog").close(); // Platform dismissal, including Escape.
+            await until(() => toggle.textContent === "Full screen" && fits(card.clientWidth));
+            card.querySelector("button").click();
+            host.remove();
+            return backend;
+        };
+        const particles = await checkField();
+        if (await navigator.gpu?.requestAdapter()) {
+            if (particles !== "webgpu") throw Error("WebGPU adapter exists but renderer fell back");
+            // Force a draw and copy the canvas within the same task before presentation clears it.
+            const {openParticleGPU, parseParticleScene, orbitalElements} = await import("/ui/particle-visual.js");
+            const scene = parseParticleScene(output);
+            const surface = document.createElement("canvas");
+            const renderer = await openParticleGPU(surface, scene, orbitalElements(scene), new AbortController().signal, () => {});
+            const copy = document.createElement("canvas").getContext("2d");
+            function pixels(time) {
+                renderer.draw(time);
+                copy.drawImage(surface, 0, 0);
+                return copy.getImageData(0, 0, surface.width, surface.height).data;
+            }
+            try {
+                const a = pixels(0), b = pixels(2);
+                if (!a.some((v,i) => i%4 !== 3 && v > 80) || !a.some((v,i) => v !== b[i])) throw Error("Missing or static WebGPU particles");
+            } finally { renderer.dispose(); }
+        }
+        Object.defineProperty(navigator, "gpu", {configurable:true, value:undefined});
+        try {
+            if (await checkField() !== "canvas2d") throw Error("Missing fallback");
+        } finally { delete navigator.gpu; }
+        return { count: cases.length, mazeSteps: verifyRoute(map, result.text), particles };
+    } finally {
+        maze.terminate();
+    }
+}
+const result = await check().catch(error => ({error: error.stack || error.message}));
+await fetch("/result", {method: "POST", body: JSON.stringify(result)});
+</script>

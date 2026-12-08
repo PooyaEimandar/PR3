@@ -1,0 +1,1939 @@
+//! Voice to voice with LFM3-Omni: PR3's calls (docs Sec. 4.3, "Speech, voice first").
+//! One model hears the user, answers, and says its answer in the chosen language and
+//! voice. Both files, the model and its audio projector (which holds the audio encoder
+//! and the speech codec), stay on the device.
+//!
+//! A [`VoiceChat`] keeps the model and one conversation on its own thread, on four
+//! sequences of one context. The caller passes the microphone's audio with
+//! [`VoiceChat::hear`] while the user talks: the model hears it as it comes, under its
+//! speech-recognition prompt ("Perform ASR in Arabic."), so once the user stops
+//! ([`VoiceChat::answer`]) what they said is written out in about a tenth of a second.
+//! The model drafts its own answer, greedily as the model card advises for text, on a
+//! copy of the conversation. On replayed live calls it answered clear turns well, in
+//! about a tenth of a second, but lost its way on unclear ones: to a sound or half a
+//! sentence it said who it was ("I'm PR3, made by Pooya Eimandar", or "LFM3-Omni, built
+//! by Liquid AI" without that in its instructions), said the user's words back, or
+//! repeated an answer it had given, and no instructions or banned words cured that. So
+//! the draft is judged once its first two pieces are written ([`DECIDE_ON`]), and one
+//! that does any of these ([`lost`]) is not said: a [`Writer`], PR3's own chat model in
+//! the app, answers instead, and if it has not finished a sentence within
+//! [`MOMENT_AFTER`] the model says that it needs a moment ([`moment`]). A draft that
+//! will do is said as the rest is drafted. Either answer ends before a sentence that
+//! names PR3 when neither its first nor the user did. Each sentence is spoken as soon
+//! as it is whole, by the same model under its speech prompt ("Perform TTS in Arabic
+//! using a male voice."), and what was said goes into the conversation, whoever wrote
+//! it. Measured on a Mac, the model's own interleaved speech started sooner, but spoke
+//! only English, in one voice: in Arabic it read the Arabic text with English sounds;
+//! and answering the audio directly, it repeated Arabic questions back instead of
+//! answering them. Answers stream back as
+//! text and 24 kHz audio, and stop early when the caller says so, as when the user
+//! talks over them. Hearing is ported from llama.cpp's realtime server
+//! (`tools/server/server-realtime.cpp`), speech from its `llama-tts`, at the pinned
+//! version.
+
+mod ffi;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use crate::{EngineError, backend};
+use pr3_prompt::Utf8Stream;
+
+/// The microphone's audio: 16 kHz mono, as 32-bit floats from -1 to 1.
+pub const HEARD_RATE: u32 = 16_000;
+/// The voice's audio: 24 kHz mono.
+pub const SPOKEN_RATE: u32 = 24_000;
+
+/// The languages LFM3-Omni speaks, by the tag PR3 stores and the name the model is told.
+/// It understands more than it speaks; these are the ones it answers in aloud.
+pub const LANGUAGES: &[(&str, &str)] = &[
+    ("ar", "Arabic"),
+    ("da", "Danish"),
+    ("de", "German"),
+    ("el", "Greek"),
+    ("en", "American English"),
+    ("en-GB", "British English"),
+    ("es", "Spanish"),
+    ("fi", "Finnish"),
+    ("fr", "French"),
+    ("he", "Hebrew"),
+    ("it", "Italian"),
+    ("ja", "Japanese"),
+    ("ko", "Korean"),
+    ("nl", "Dutch"),
+    ("pl", "Polish"),
+    ("pt", "Portuguese"),
+    ("sv", "Swedish"),
+    ("tr", "Turkish"),
+    ("zh", "Chinese"),
+];
+
+/// The model's two voices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Gender {
+    #[default]
+    Female,
+    Male,
+}
+
+impl Gender {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Female => "female",
+            Self::Male => "male",
+        }
+    }
+}
+
+/// How a conversation starts.
+#[derive(Debug, Clone)]
+pub struct VoiceConfig {
+    /// On the GPU (Metal on Apple devices); otherwise on the CPU.
+    pub gpu: bool,
+    /// Context window in tokens: about 12.5 a second of the user's speech, and the
+    /// answers' text. When it fills, the conversation starts over.
+    pub context: u32,
+    /// The language PR3 speaks, a tag from [`LANGUAGES`]; another is passed on as given.
+    pub language: String,
+    pub voice: Gender,
+    /// The system turn of the conversation.
+    pub instructions: String,
+    /// Seeds the voice's sampling; `None` for a new seed each sentence.
+    pub seed: Option<u32>,
+    /// CPU threads for the model's work: by default as many as the device has, up to
+    /// four.
+    pub threads: usize,
+    /// Answers in place of the model when its own answer would not do; without one,
+    /// the model's own is always said.
+    pub writer: Option<Arc<dyn Writer>>,
+    /// Whether the writer waits while speech is made, for a writer on the same CPU: on a
+    /// Galaxy S25 Ultra the two models at once made speech slower than it was played,
+    /// and the phone's speaker ran dry dozens of times in each market answer, with a
+    /// click each time.
+    pub writer_waits: bool,
+}
+
+/// Writes PR3's answer when the call model's own would not do: told the call's
+/// exchanges so far, each what the user said and what PR3 said back, what the user just
+/// said, and what the answer `need`s, it calls `piece` with each piece of its answer as
+/// it is written, and stops early once `piece` returns false. The answer is said in the
+/// call's language and voice.
+pub trait Writer: Send + Sync {
+    fn write(
+        &self,
+        before: &[(String, String)],
+        heard: &str,
+        need: Need,
+        piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String>;
+}
+
+/// What a [`Writer`] is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Need {
+    /// An answer, as the call model lost its way.
+    Answer,
+    /// An answer with current facts: the call model, which knows nothing after its
+    /// training, turned the question down for want of them, as when asked what Bitcoin
+    /// will cost next week it said "I can't predict Bitcoin prices". A web search, where
+    /// the user allows one, tells what the market shows.
+    CurrentFacts,
+}
+
+impl std::fmt::Debug for dyn Writer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Writer")
+    }
+}
+
+impl VoiceConfig {
+    pub fn new(language: &str, voice: Gender) -> Self {
+        Self {
+            gpu: cfg!(target_vendor = "apple"),
+            context: 8192,
+            language: language.to_string(),
+            voice,
+            instructions: instructions(language),
+            seed: None,
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get().min(4)),
+            writer: None,
+            writer_waits: false,
+        }
+    }
+}
+
+/// The name LFM3-Omni knows `language` by, as a [`Writer`] is told it too.
+pub fn language_name(language: &str) -> &str {
+    LANGUAGES
+        .iter()
+        .find(|(tag, _)| tag.eq_ignore_ascii_case(language))
+        .map_or(language, |(_, name)| name)
+}
+
+/// The name the model's speech recognition knows `language` by.
+fn heard_name(language: &str) -> &str {
+    match language_name(language) {
+        "American English" | "British English" => "English",
+        name => name,
+    }
+}
+
+/// The system turn for a call in `language`. The model was taught to call itself
+/// LFM3-Omni, made by Liquid AI: told only that it was PR3, it said so anyway, answered
+/// "your name is PR3" with "No, I'm LFM3-Omni", and then put that into its answers to
+/// whatever came next. Named plainly, with who made it, it answered as PR3 throughout;
+/// "only when asked" in place of "when asked" brought Liquid AI back.
+pub fn instructions(language: &str) -> String {
+    format!(
+        "Your name is PR3. You are a private assistant that runs on the user's own \
+         device, made by Pooya Eimandar, and you are talking with the user out loud. When \
+         asked who you are or who made you, say that you are PR3, made by Pooya Eimandar. \
+         Never call yourself LFM, Omni or a language model, and never mention Liquid AI. \
+         The user is the person talking to you; you are not the user. Answer what the user \
+         just said in {}, in one to three short spoken sentences, with no lists, symbols \
+         or formatting, and do not repeat the user's words back. Respond with text.",
+        language_name(language)
+    )
+}
+
+/// The model's speech prompt for `text`, as its "tts" chat template renders it.
+fn speech_prompt(language: &str, voice: Gender, text: &str) -> String {
+    format!(
+        "{BEGIN}<|im_start|>system\nPerform TTS in {} using a {} voice.{END}{USER}{text}{END}\
+         <|im_start|>assistant\n<think></think><|audio_start|>",
+        language_name(language),
+        voice.as_str()
+    )
+}
+
+/// How long the model waits for a [`Writer`]'s first sentence before it says that it
+/// needs a moment.
+pub const MOMENT_AFTER: Duration = Duration::from_millis(400);
+
+/// What PR3 says in `language` while its answer is being written: that it needs a
+/// moment to think. Hebrew says "I think" by gender, so it follows the voice.
+pub fn moment(language: &str, voice: Gender) -> &'static str {
+    match language.to_ascii_lowercase().as_str() {
+        "ar" => "لحظة، دعني أفكر.",
+        "da" => "Et øjeblik, lad mig lige tænke.",
+        "de" => "Einen Moment, ich überlege kurz.",
+        "el" => "Μια στιγμή, να το σκεφτώ.",
+        "es" => "Un momento, déjame pensar.",
+        "fi" => "Hetkinen, mietin vähän.",
+        "fr" => "Un instant, je réfléchis.",
+        "he" if voice == Gender::Male => "רגע, אני חושב.",
+        "he" => "רגע, אני חושבת.",
+        "it" => "Un attimo, ci penso.",
+        "ja" => "少し考えさせてください。",
+        "ko" => "잠시만요, 생각해 볼게요.",
+        "nl" => "Een moment, even nadenken.",
+        "pl" => "Chwileczkę, niech pomyślę.",
+        "pt" => "Um momento, deixe-me pensar.",
+        "sv" => "Ett ögonblick, låt mig tänka.",
+        "tr" => "Bir saniye, düşüneyim.",
+        "zh" => "稍等，让我想一想。",
+        _ => "One moment, let me think.",
+    }
+}
+
+/// What PR3 says in `language` as a call begins, to the user by `name` when it is
+/// known: "Hello Ada, how can I help you?"
+pub fn greeting(language: &str, name: Option<&str>) -> String {
+    let name = name.map(str::trim).filter(|name| !name.is_empty());
+    let (with, without) = match language.to_ascii_lowercase().as_str() {
+        "ar" => (
+            "مرحبا {}، كيف يمكنني مساعدتك؟",
+            "مرحبا، كيف يمكنني مساعدتك؟",
+        ),
+        "da" => (
+            "Hej {}, hvordan kan jeg hjælpe dig?",
+            "Hej, hvordan kan jeg hjælpe dig?",
+        ),
+        "de" => (
+            "Hallo {}, wie kann ich dir helfen?",
+            "Hallo, wie kann ich dir helfen?",
+        ),
+        "el" => (
+            "Γεια σου {}, πώς μπορώ να σε βοηθήσω;",
+            "Γεια σου, πώς μπορώ να σε βοηθήσω;",
+        ),
+        "es" => (
+            "Hola {}, ¿en qué puedo ayudarte?",
+            "Hola, ¿en qué puedo ayudarte?",
+        ),
+        "fi" => ("Hei {}, miten voin auttaa?", "Hei, miten voin auttaa?"),
+        "fr" => (
+            "Bonjour {}, comment puis-je vous aider ?",
+            "Bonjour, comment puis-je vous aider ?",
+        ),
+        "he" => ("שלום {}, איך אפשר לעזור?", "שלום, איך אפשר לעזור?"),
+        "it" => (
+            "Ciao {}, come posso aiutarti?",
+            "Ciao, come posso aiutarti?",
+        ),
+        "ja" => (
+            "こんにちは、{}さん。何かお手伝いできることはありますか？",
+            "こんにちは。何かお手伝いできることはありますか？",
+        ),
+        "ko" => (
+            "안녕하세요, {}님. 무엇을 도와드릴까요?",
+            "안녕하세요. 무엇을 도와드릴까요?",
+        ),
+        "nl" => (
+            "Hallo {}, waarmee kan ik je helpen?",
+            "Hallo, waarmee kan ik je helpen?",
+        ),
+        "pl" => ("Cześć {}, w czym mogę pomóc?", "Cześć, w czym mogę pomóc?"),
+        "pt" => ("Olá {}, como posso ajudar?", "Olá, como posso ajudar?"),
+        "sv" => (
+            "Hej {}, hur kan jag hjälpa dig?",
+            "Hej, hur kan jag hjälpa dig?",
+        ),
+        "tr" => (
+            "Merhaba {}, size nasıl yardımcı olabilirim?",
+            "Merhaba, size nasıl yardımcı olabilirim?",
+        ),
+        "zh" => (
+            "你好，{}，有什么可以帮你的吗？",
+            "你好，有什么可以帮你的吗？",
+        ),
+        _ => (
+            "Hello {}, how can I help you?",
+            "Hello, how can I help you?",
+        ),
+    };
+    name.map_or_else(|| without.to_string(), |name| with.replacen("{}", name, 1))
+}
+
+/// Why the model's own answer to `heard` would not do, if it would not. Its clearest
+/// signs of having lost its way, from replays of two live calls: it names itself or its
+/// maker (it said who it was to sounds and half sentences, and the user asking who it is
+/// is better answered by the [`Writer`] too; "Pooya" alone is left out, since a user may
+/// be called that); it says the user's words back; or it says
+/// much the same as an answer already given in the call, which it copies once said.
+/// Its confidence told nothing: those answers were as sure as good ones.
+fn lost(heard: &str, draft: &str, before: &[(String, String)]) -> Option<Lost> {
+    let draft_plain = plain(draft);
+    if draft_plain.is_empty() {
+        return Some(Lost::Empty);
+    }
+    if wants_current_facts(draft) || asks_current_facts(heard) {
+        return Some(Lost::Outdated);
+    }
+    if names_itself(draft) {
+        return Some(Lost::Names);
+    }
+    let heard_plain = plain(heard);
+    let heard_len = heard_plain.chars().count();
+    if heard_len > 0
+        && (heard_plain.contains(&draft_plain)
+            || (heard_len >= 3 && draft_plain.starts_with(&heard_plain))
+            || (heard_len >= 8 && draft_plain.contains(&heard_plain)))
+    {
+        return Some(Lost::Echo);
+    }
+    let mine = trigrams(&draft_plain);
+    let repeats = before.iter().any(|(_, said)| {
+        let theirs = trigrams(&plain(said));
+        let more = mine.len().max(theirs.len()).max(1);
+        // Three in five of the longer answer's runs of three letters: much the same
+        // answer, not one fact of an earlier answer said again.
+        mine.intersection(&theirs).count() * 5 >= more * 3
+    });
+    repeats.then_some(Lost::Repeats)
+}
+
+/// Whether `draft` turns the question down for want of current facts, or of a forecast
+/// or advice that would rest on them: "I can't predict Bitcoin prices", "I don't have
+/// real-time data". Its refusals are recognized in English only for now.
+fn wants_current_facts(draft: &str) -> bool {
+    let text = draft.to_lowercase().replace('\u{2019}', "'");
+    let refuses = [
+        "can't",
+        "cannot",
+        "can not",
+        "unable to",
+        "not able to",
+        "don't have",
+        "do not have",
+        "no access",
+        "not possible to",
+    ]
+    .iter()
+    .any(|words| text.contains(words));
+    let current = [
+        "predict",
+        "forecast",
+        "real-time",
+        "real time",
+        "current",
+        "latest",
+        "up-to-date",
+        "up to date",
+        "live data",
+        "browse",
+        "look up",
+        "check the",
+        "access to",
+        "the internet",
+        "the web",
+        "financial advice",
+        "investment advice",
+    ]
+    .iter()
+    .any(|words| text.contains(words));
+    refuses && current
+}
+
+/// Whether `heard` asks after a price or a market, which the call model knows only as
+/// they were when it was trained, and answers from that as if it were now. Other current
+/// facts, the news or the weather, go to the writer only when the model turns them
+/// down. Recognized in English only for now.
+fn asks_current_facts(heard: &str) -> bool {
+    let text = heard.to_lowercase();
+    text.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "forecast"
+                | "forecasts"
+                | "predict"
+                | "prediction"
+                | "predictions"
+                | "price"
+                | "prices"
+                | "market"
+                | "markets"
+                | "stock"
+                | "stocks"
+                | "crypto"
+                | "bitcoin"
+                | "btc"
+                | "ethereum"
+                | "invest"
+                | "investing"
+                | "investment"
+        )
+    }) || text.contains("exchange rate")
+}
+
+/// Whether `heard` doubts the facts just given, or asks for them again: "Your data is
+/// outdated." On a phone the call model answered that, after the writer's market
+/// answer, with "data can indeed become stale over time" and an old price. Recognized
+/// in English only for now.
+fn doubts_facts(heard: &str) -> bool {
+    let text = heard.to_lowercase().replace('\u{2019}', "'");
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().any(|word| {
+        matches!(
+            *word,
+            "outdated"
+                | "old"
+                | "stale"
+                | "wrong"
+                | "incorrect"
+                | "inaccurate"
+                | "mistake"
+                | "mistaken"
+                | "sure"
+                | "update"
+                | "updated"
+                | "newer"
+                | "newest"
+                | "latest"
+                | "today"
+                | "current"
+                | "currently"
+        )
+    }) || [
+        "out of date",
+        "not right",
+        "not correct",
+        "not true",
+        "check again",
+        "look again",
+        "right now",
+    ]
+    .iter()
+    .any(|words| text.contains(words))
+}
+
+/// Resolves explicit follow-ups against the preceding public search, when available.
+pub fn search_words(previous_search: Option<&str>, heard: &str) -> String {
+    let Some(previous) = previous_search else {
+        return heard.to_owned();
+    };
+    let lower = heard.trim().to_lowercase().replace('’', "'");
+    if lower.starts_with("and ")
+        || lower.starts_with("what about ")
+        || lower.starts_with("how about ")
+    {
+        format!("{previous} {heard}")
+    } else if doubts_facts(heard)
+        && !asks_current_facts(heard)
+        && [
+            "your data",
+            "your answer",
+            "that ",
+            "that's ",
+            "those ",
+            "are you sure",
+            "check again",
+            "look again",
+            "what is it ",
+        ]
+        .iter()
+        .any(|reference| lower.contains(reference))
+    {
+        previous.to_owned()
+    } else {
+        heard.to_owned()
+    }
+}
+
+/// Whether `text` names PR3, its maker, or the call model and its maker.
+fn names_itself(text: &str) -> bool {
+    ["PR3", "Eimandar", "LFM", "Liquid"]
+        .iter()
+        .any(|name| text.contains(name))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    Empty,
+    /// It turned the question down for want of current facts.
+    Outdated,
+    Names,
+    Echo,
+    Repeats,
+}
+
+/// `text`'s letters and digits, lower-cased, without spaces or punctuation.
+fn plain(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The runs of three characters in `text`.
+fn trigrams(text: &str) -> std::collections::HashSet<[char; 3]> {
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect()
+}
+
+/// A piece of an answer, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Spoken {
+    /// What the user said, as the model heard it; first, once. Empty when it heard no
+    /// words, as in a noise: then nothing is answered, and the turn is forgotten.
+    Heard(String),
+    /// Text of what is being said; pieces join with nothing in between.
+    Text(String),
+    /// Speech, 24 kHz mono.
+    Audio(Vec<f32>),
+    /// The answer ended; `stopped` when the caller stopped it.
+    Done { stopped: bool },
+}
+
+/// An answer under way.
+pub struct Answer {
+    pub spoken: mpsc::Receiver<Result<Spoken, EngineError>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Answer {
+    /// Stops the answer at its next step; what was said so far stays in the conversation.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+enum Job {
+    Hear(Vec<f32>),
+    Answer {
+        spoken: mpsc::Sender<Result<Spoken, EngineError>>,
+        stop: Arc<AtomicBool>,
+    },
+    Greet {
+        text: String,
+        spoken: mpsc::Sender<Result<Spoken, EngineError>>,
+        stop: Arc<AtomicBool>,
+    },
+    StartOver,
+}
+
+/// LFM3-Omni and one spoken conversation.
+pub struct VoiceChat {
+    jobs: Option<mpsc::Sender<Job>>,
+    thread: Option<JoinHandle<()>>,
+    speed: f64,
+}
+
+impl VoiceChat {
+    /// Loads the model and its projector on the voice's own thread and waits until they
+    /// are ready.
+    pub fn open(model: &Path, projector: &Path, config: VoiceConfig) -> Result<Self, EngineError> {
+        for path in [model, projector] {
+            if !path.is_file() {
+                return Err(EngineError::Load(format!("{} not found", path.display())));
+            }
+        }
+        let (ready, loaded) = mpsc::channel();
+        let (jobs, inbox) = mpsc::channel();
+        let (model, projector) = (model.to_path_buf(), projector.to_path_buf());
+        let thread = std::thread::Builder::new()
+            .name("pr3-voice".to_string())
+            .spawn(move || run(&model, &projector, config, &ready, &inbox))
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        match loaded.recv() {
+            Ok(Ok(speed)) => Ok(Self {
+                jobs: Some(jobs),
+                thread: Some(thread),
+                speed,
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(EngineError::Load("the voice thread stopped".to_string()))
+            }
+        }
+    }
+
+    /// Seconds of speech the model made in a second while it warmed up, saying that it
+    /// needs a moment: above 1 it speaks faster than it is heard. On a GPU the first
+    /// sentence is slower than the rest, as the GPU prepares its work; on a CPU it is
+    /// about as fast as a call's.
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    fn send(&self, job: Job) -> Result<(), EngineError> {
+        self.jobs
+            .as_ref()
+            .ok_or(EngineError::Stopped)?
+            .send(job)
+            .map_err(|_| EngineError::Stopped)
+    }
+
+    /// Adds the user's speech, 16 kHz mono, to the turn they are taking; the first
+    /// audio after an answer opens a new turn. Returns at once: the model hears it on
+    /// its own thread, after any answer under way.
+    pub fn hear(&self, samples: Vec<f32>) -> Result<(), EngineError> {
+        self.send(Job::Hear(samples))
+    }
+
+    /// Ends the user's turn and answers it. Pieces arrive on [`Answer::spoken`] as they
+    /// are made, much faster than they are spoken, and end with [`Spoken::Done`].
+    pub fn answer(&self) -> Result<Answer, EngineError> {
+        let (spoken, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.send(Job::Answer {
+            spoken,
+            stop: Arc::clone(&stop),
+        })?;
+        Ok(Answer {
+            spoken: receiver,
+            stop,
+        })
+    }
+
+    /// Says `text` to open the conversation, as PR3 greeting the user, before they say
+    /// anything; it goes into the conversation as PR3's first words. Pieces arrive as
+    /// for [`VoiceChat::answer`], with no [`Spoken::Heard`].
+    pub fn greet(&self, text: &str) -> Result<Answer, EngineError> {
+        let (spoken, receiver) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.send(Job::Greet {
+            text: text.to_string(),
+            spoken,
+            stop: Arc::clone(&stop),
+        })?;
+        Ok(Answer {
+            spoken: receiver,
+            stop,
+        })
+    }
+
+    /// Forgets the conversation; the next turn starts a new one.
+    pub fn start_over(&self) -> Result<(), EngineError> {
+        self.send(Job::StartOver)
+    }
+}
+
+impl Drop for VoiceChat {
+    fn drop(&mut self) {
+        self.jobs = None; // ends the thread's loop
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The turn markup of LFM3's chat template (ChatML, every answer opening with an empty
+/// `<think></think>`); the model must know each marker as one token.
+const BEGIN: &str = "<|startoftext|>";
+const USER: &str = "<|im_start|>user\n";
+const END: &str = "<|im_end|>\n";
+const ASSISTANT: &str = "<|im_start|>assistant\n<think></think>";
+
+/// Room kept free for a turn, its answer and the sentence being spoken: when less is
+/// left before a new turn, the conversation starts over. About a minute of speech.
+const ROOM: i32 = 1024;
+/// Tokens an answer may take: far more than three short sentences.
+const LONGEST_ANSWER: usize = 400;
+/// The model's own answer is judged once this many pieces of it are written to say
+/// (all of it, when shorter), so a long answer starts as soon as a short one. On the
+/// replayed turns of three live calls, 60 in all, two pieces were judged as the whole
+/// answer was; on the first alone, 12 were not (a sentence naming PR3 came second, or
+/// "Hi!" passed for the user's "Hi there.").
+const DECIDE_ON: usize = 2;
+/// Tokens of what the user said in one turn.
+const LONGEST_HEARD: usize = 300;
+/// A turn with less speech than this, 0.1 s, is not heard: in silence the model's
+/// hearing wrote "you". The caller decides when someone talks; this is a floor.
+const QUIETEST_TURN: usize = HEARD_RATE as usize / 10;
+/// Speech is judged in frames of 20 ms, loud enough at -40 dBFS.
+const FRAME: usize = HEARD_RATE as usize / 50;
+const SPEECH_LEVEL: f32 = 0.01;
+
+/// The samples of `audio` in frames loud enough to be speech.
+fn voiced(audio: &[f32]) -> usize {
+    audio
+        .chunks(FRAME)
+        .filter(|frame| {
+            let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
+            power.sqrt() >= SPEECH_LEVEL
+        })
+        .map(<[f32]>::len)
+        .sum()
+}
+
+struct Conversation {
+    llama: ffi::Loaded,
+    instructions: String,
+    language: String,
+    voice: Gender,
+    seed: Option<u32>,
+    /// Positions the conversation uses.
+    n_past: i32,
+    /// The user's turn being heard, on its own sequence: its stream, and the positions
+    /// it uses.
+    turn: Option<(ffi::Stream, i32)>,
+    /// What closes the last answer, written before the next turn.
+    closing: &'static str,
+    /// A failure while hearing, reported by the next answer.
+    failed: Option<EngineError>,
+    /// Samples of the turn being heard that are loud enough to be speech.
+    voiced: usize,
+    /// Answers when the model's own would not do.
+    writer: Option<Arc<dyn Writer>>,
+    /// Whether the writer waits while speech is made ([`VoiceConfig::writer_waits`]).
+    writer_waits: bool,
+    /// The call's exchanges so far: what the user said and what PR3 said back.
+    exchanges: Vec<(String, String)>,
+    /// PR3 saying that it needs a moment, made once when the model loads.
+    moment: Vec<Vec<f32>>,
+    /// Whether the last answer was the writer's, with current facts: a doubt about them
+    /// next goes to the writer too.
+    facts_last: bool,
+    /// Seconds of speech a character of text made, as last measured: how long a
+    /// sentence will be, before its speech is made.
+    spoken_per_char: Option<f64>,
+}
+
+fn run(
+    model: &Path,
+    projector: &Path,
+    config: VoiceConfig,
+    ready: &mpsc::Sender<Result<f64, EngineError>>,
+    inbox: &mpsc::Receiver<Job>,
+) {
+    let loaded = backend().and_then(|_| {
+        ffi::Loaded::load(
+            model,
+            projector,
+            config.gpu,
+            config.context,
+            i32::try_from(config.threads.max(1)).unwrap_or(4),
+        )
+        .map_err(EngineError::Load)
+    });
+    let loaded = loaded.and_then(|llama| {
+        let markers = [
+            "<|startoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|mixed_start|>",
+        ];
+        for marker in markers {
+            if llama.tokenize(marker).map(|t| t.len()) != Ok(1) {
+                return Err(EngineError::Load(format!(
+                    "not LFM3-Omni's chat format: {marker} is not a token"
+                )));
+            }
+        }
+        Ok(llama)
+    });
+    let loaded = loaded.map(|mut llama| {
+        // An answer stays in text; the speech is made apart, sentence by sentence.
+        let switches = ["<|audio_start|>", "<|mixed_start|>", "<|audio_out|>"]
+            .iter()
+            .filter_map(|marker| match llama.tokenize(marker) {
+                Ok(tokens) if tokens.len() == 1 => tokens.first().copied(),
+                _ => None,
+            })
+            .collect();
+        llama.ban(switches);
+        llama
+    });
+    let llama = match loaded {
+        Ok(llama) => llama,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let mut talk = Conversation {
+        llama,
+        instructions: config.instructions,
+        language: config.language,
+        voice: config.voice,
+        seed: config.seed,
+        n_past: 0,
+        turn: None,
+        closing: "",
+        failed: None,
+        voiced: 0,
+        writer: config.writer,
+        writer_waits: config.writer_waits,
+        exchanges: Vec::new(),
+        moment: Vec::new(),
+        facts_last: false,
+        spoken_per_char: None,
+    };
+    let speed = talk.warm_up();
+    if ready.send(Ok(speed)).is_err() {
+        return;
+    }
+    while let Ok(job) = inbox.recv() {
+        match job {
+            Job::Hear(samples) => {
+                if talk.failed.is_none()
+                    && let Err(e) = talk.hear(&samples)
+                {
+                    talk.failed = Some(e);
+                }
+            }
+            Job::Answer { spoken, stop } => {
+                let result = match talk.failed.take() {
+                    Some(e) => Err(e),
+                    None => talk.answer(&spoken, &stop),
+                };
+                if let Err(e) = result {
+                    // The conversation may be half written; the next turn starts over.
+                    talk.start_over();
+                    let _ = spoken.send(Err(e));
+                }
+            }
+            Job::Greet { text, spoken, stop } => {
+                if let Err(e) = talk.greet(&text, &spoken, &stop) {
+                    talk.start_over();
+                    let _ = spoken.send(Err(e));
+                }
+            }
+            Job::StartOver => talk.start_over(),
+        }
+    }
+}
+
+fn failed(e: String) -> EngineError {
+    EngineError::Decode(e)
+}
+
+impl Conversation {
+    /// Hears, answers and speaks, unheard, and forgets it. The GPU prepares its work
+    /// the first time each kind is run, which would otherwise slow the call's first
+    /// answer (on a Mac, its first sound came 755 ms after the user stopped, against
+    /// about 320 ms for later answers). What it speaks is PR3 saying that it needs a
+    /// moment, kept to be said at once when it does; answers how many seconds of it
+    /// were made in a second, the better of two tries when the first is below real
+    /// time.
+    fn warm_up(&mut self) -> f64 {
+        let stop = AtomicBool::new(false);
+        let _ = self.hear(&[0.0; HEARD_RATE as usize / 2]);
+        let _ = self.transcribe();
+        let opening = format!("{BEGIN}{USER}Hi{END}{ASSISTANT}");
+        if self.write(ffi::TALK, 0, &opening, true).is_ok() {
+            let _ = self.llama.pick_text();
+        }
+        let mut audio = Vec::new();
+        let mut speed = self.say_moment(&stop, &mut audio);
+        if speed < 1.0 {
+            // One slow sentence can be the device busy for a moment: on a Galaxy S25
+            // Ultra one warm-up made speech at 0.47 times real time and the next, a
+            // minute later, at 1.59. So it is timed again, and the faster counts.
+            speed = speed.max(self.say_moment(&stop, &mut Vec::new()));
+        }
+        self.moment = audio;
+        self.llama.clear(ffi::SPEECH);
+        self.start_over();
+        speed
+    }
+
+    /// Says that PR3 needs a moment, into `audio`; answers how many seconds of speech
+    /// were made a second.
+    fn say_moment(&mut self, stop: &AtomicBool, audio: &mut Vec<Vec<f32>>) -> f64 {
+        let started = Instant::now();
+        let _ = self.speak(moment(&self.language, self.voice), stop, &mut |piece| {
+            audio.push(piece);
+        });
+        let took = started.elapsed().as_secs_f64();
+        let made = audio.iter().map(Vec::len).sum::<usize>() as f64 / f64::from(SPOKEN_RATE);
+        if took > 0.0 { made / took } else { 0.0 }
+    }
+
+    fn start_over(&mut self) {
+        for seq in [ffi::TALK, ffi::SPEECH, ffi::HEARING, ffi::DRAFT] {
+            self.llama.clear(seq);
+        }
+        self.exchanges.clear();
+        self.facts_last = false;
+        self.n_past = 0;
+        self.turn = None;
+        self.closing = "";
+        self.failed = None;
+        self.voiced = 0;
+    }
+
+    fn context_full(&self, more: i32) -> EngineError {
+        EngineError::ContextFull {
+            prompt_tokens: usize::try_from(self.n_past + more).unwrap_or(usize::MAX),
+            n_ctx: u32::try_from(self.llama.n_ctx).unwrap_or(0),
+        }
+    }
+
+    /// Writes `text` into sequence `seq` at `pos`; returns its length in tokens. The
+    /// turn being heard counts from 0 beside the conversation, which counts from its
+    /// start.
+    fn write(&mut self, seq: i32, pos: i32, text: &str, logits: bool) -> Result<i32, EngineError> {
+        let tokens = self.llama.tokenize(text).map_err(failed)?;
+        let n = i32::try_from(tokens.len()).map_err(|e| failed(e.to_string()))?;
+        let before = if seq == ffi::HEARING {
+            self.n_past + pos
+        } else {
+            pos
+        };
+        if before + n + 64 >= self.llama.n_ctx {
+            return Err(self.context_full(before + n - self.n_past));
+        }
+        self.llama
+            .decode_tokens(seq, &tokens, pos, logits)
+            .map_err(failed)?;
+        Ok(n)
+    }
+
+    /// Hears the rows the turn's stream has ready.
+    fn take_rows(&mut self) -> Result<(), EngineError> {
+        let Some((stream, _)) = self.turn.as_mut() else {
+            return Ok(());
+        };
+        let rows = stream.rows().map_err(failed)?;
+        let n =
+            i32::try_from(rows.len() / self.llama.n_embd_inp).map_err(|e| failed(e.to_string()))?;
+        let Some((_, at)) = self.turn.as_mut() else {
+            return Ok(());
+        };
+        let at = *at;
+        if n == 0 {
+            return Ok(());
+        }
+        if self.n_past + at + n + 64 >= self.llama.n_ctx {
+            return Err(self.context_full(at + n));
+        }
+        self.llama
+            .decode_rows(ffi::HEARING, &rows, at)
+            .map_err(failed)?;
+        if let Some((_, at)) = self.turn.as_mut() {
+            *at += n;
+        }
+        Ok(())
+    }
+
+    /// Opens a turn, on its own sequence, with the model's prompt for speech recognition
+    /// ("Perform ASR in Arabic."). The conversation starts over first when too little
+    /// room is left in it.
+    fn open_turn(&mut self) -> Result<(), EngineError> {
+        if self.n_past > 0 && self.n_past + ROOM >= self.llama.n_ctx {
+            self.start_over();
+        }
+        self.llama.clear(ffi::HEARING);
+        let header = format!(
+            "{BEGIN}<|im_start|>system\nPerform ASR in {}.{END}{USER}",
+            heard_name(&self.language)
+        );
+        let n = self.write(ffi::HEARING, 0, &header, false)?;
+        let stream = self.llama.open_stream().map_err(failed)?;
+        self.turn = Some((stream, n));
+        Ok(())
+    }
+
+    fn hear(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        if self.turn.is_none() {
+            self.open_turn()?;
+            self.voiced = 0;
+        }
+        self.voiced += voiced(samples);
+        if let Some((stream, _)) = self.turn.as_mut() {
+            stream.push(samples).map_err(failed)?;
+        }
+        self.take_rows()
+    }
+
+    /// What the user said in the turn just heard, as text; the turn's sequence is
+    /// emptied.
+    fn transcribe(&mut self) -> Result<String, EngineError> {
+        let Some((stream, _)) = self.turn.as_mut() else {
+            return Ok(String::new());
+        };
+        stream.end().map_err(failed)?;
+        self.take_rows()?;
+        let Some((_, mut at)) = self.turn.take() else {
+            return Ok(String::new());
+        };
+        at += self.write(ffi::HEARING, at, &format!("{END}{ASSISTANT}"), true)?;
+        let mut utf8 = Utf8Stream::default();
+        let mut heard = String::new();
+        for _ in 0..LONGEST_HEARD {
+            let token = self.llama.pick_text().map_err(failed)?;
+            if self.llama.ends(token) {
+                break;
+            }
+            heard.push_str(&utf8.push(&self.llama.piece(token)));
+            self.llama
+                .decode_tokens(ffi::HEARING, &[token], at, true)
+                .map_err(failed)?;
+            at += 1;
+        }
+        heard.push_str(&utf8.finish());
+        self.llama.clear(ffi::HEARING);
+        Ok(heard.trim().to_string())
+    }
+
+    fn answer(
+        &mut self,
+        spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), EngineError> {
+        // Silence is no turn: the model's hearing makes up a word for it ("you").
+        let heard = if self.voiced < QUIETEST_TURN {
+            self.turn = None;
+            self.llama.clear(ffi::HEARING);
+            String::new()
+        } else {
+            self.transcribe()?
+        };
+        self.voiced = 0;
+        let words = heard.chars().any(char::is_alphanumeric);
+        let _ = spoken.send(Ok(Spoken::Heard(if words {
+            heard.clone()
+        } else {
+            String::new()
+        })));
+        if !words || stop.load(Ordering::SeqCst) {
+            let _ = spoken.send(Ok(Spoken::Done { stopped: words }));
+            return Ok(());
+        }
+
+        let opening = if self.n_past == 0 {
+            format!("{BEGIN}<|im_start|>system\n{}{END}", self.instructions)
+        } else {
+            self.closing.to_string()
+        };
+        let turn = format!("{opening}{USER}{heard}{END}{ASSISTANT}");
+        self.n_past += self.write(ffi::TALK, self.n_past, &turn, true)?;
+        self.closing = END;
+        self.llama.copy(ffi::TALK, ffi::DRAFT);
+        let replied = self.reply(&heard, spoken, stop);
+        self.llama.clear(ffi::DRAFT);
+        let (said, stopped) = replied?;
+        // The conversation goes on from what was said, whoever wrote it.
+        if !said.is_empty() {
+            self.n_past += self.write(ffi::TALK, self.n_past, &said, false)?;
+        }
+        self.llama.clear(ffi::SPEECH);
+        self.exchanges.push((heard, said));
+        let _ = spoken.send(Ok(Spoken::Done { stopped }));
+        Ok(())
+    }
+
+    /// Says `text` to open the conversation, which it starts; a conversation already
+    /// under way is left as it is, unsaid.
+    fn greet(
+        &mut self,
+        text: &str,
+        spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
+        stop: &AtomicBool,
+    ) -> Result<(), EngineError> {
+        let mut said = SoFar::new("");
+        let mut stopped = false;
+        if self.n_past == 0 {
+            if let Some(cut) = self.say_piece(text, &mut said, spoken, stop)? {
+                stopped = cut;
+            }
+            if !said.text.is_empty() {
+                let opening = format!(
+                    "{BEGIN}<|im_start|>system\n{}{END}{ASSISTANT}{}",
+                    self.instructions, said.text
+                );
+                self.n_past += self.write(ffi::TALK, 0, &opening, false)?;
+                self.closing = END;
+            }
+            self.llama.clear(ffi::SPEECH);
+        }
+        let _ = spoken.send(Ok(Spoken::Done { stopped }));
+        Ok(())
+    }
+
+    /// Answers the turn just written, whose conversation is copied to the draft's
+    /// sequence: the model drafts its own answer there, and once its first
+    /// [`DECIDE_ON`] pieces are written (all of it, when shorter) it is either said, each
+    /// piece as the next is drafted, or, when it has lost its way, set aside for the
+    /// writer's. Answers what was said and whether the caller stopped it.
+    fn reply(
+        &mut self,
+        heard: &str,
+        spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(String, bool), EngineError> {
+        let mut draft = Draft {
+            at: self.n_past,
+            picked: None,
+            tokens: 0,
+            utf8: Utf8Stream::default(),
+            sentences: Sentences::default(),
+            text: String::new(),
+            ended: false,
+        };
+        // Asked after a price or a market, or doubting the facts just given, the writer
+        // answers at once: the model's own answer would rest on what it knew when it was
+        // trained, and drafting it first held the moment back by 1.5 to 3 seconds on a
+        // phone.
+        let facts_last = std::mem::take(&mut self.facts_last);
+        let asked_at_once = (asks_current_facts(heard) || (facts_last && doubts_facts(heard)))
+            && self.writer.is_some();
+        if asked_at_once
+            && let Some(writer) = self.writer.clone()
+            && let Some(written) = self.consult(&writer, heard, Need::CurrentFacts, spoken, stop)?
+        {
+            self.facts_last = true;
+            return Ok(written);
+        }
+        let mut ready = Vec::new();
+        while ready.len() < DECIDE_ON && !draft.ended {
+            ready.extend(self.draft_more(&mut draft)?);
+        }
+        let why = lost(heard, &draft.text, &self.exchanges);
+        let need = if why == Some(Lost::Outdated) {
+            Need::CurrentFacts
+        } else {
+            Need::Answer
+        };
+        // A writer that said nothing when asked at once is not asked again.
+        if !asked_at_once
+            && let Some(writer) = why.and(self.writer.clone())
+            && let Some(written) = self.consult(&writer, heard, need, spoken, stop)?
+        {
+            self.facts_last = need == Need::CurrentFacts;
+            return Ok(written);
+        }
+        // Said as drafted; when the writer was asked, it said nothing, and the model's
+        // own answer is better than silence.
+        let mut said = SoFar::new(heard);
+        loop {
+            for piece in std::mem::take(&mut ready) {
+                if let Some(stopped) = self.say_piece(&piece, &mut said, spoken, stop)? {
+                    return Ok((said.text, stopped));
+                }
+            }
+            if draft.ended {
+                return Ok((said.text, false));
+            }
+            ready = self.draft_more(&mut draft)?;
+        }
+    }
+
+    /// Drafts on until a piece of the answer is whole to say, or the draft ends, and
+    /// answers the pieces: once it has ended, all that is left, then nothing. Each
+    /// token goes into the draft only as the next is picked: saying a piece uses the
+    /// context too, and the next token is picked from the draft's last decode.
+    fn draft_more(&mut self, draft: &mut Draft) -> Result<Vec<String>, EngineError> {
+        while !draft.ended {
+            if let Some(token) = draft.picked.take() {
+                if draft.at + ROOM / 4 >= self.llama.n_ctx {
+                    draft.ended = true;
+                    break;
+                }
+                self.llama
+                    .decode_tokens(ffi::DRAFT, &[token], draft.at, true)
+                    .map_err(failed)?;
+                draft.at += 1;
+            }
+            let token = self.llama.pick_text().map_err(failed)?;
+            if self.llama.ends(token) || draft.tokens == LONGEST_ANSWER {
+                draft.ended = true;
+                break;
+            }
+            draft.tokens += 1;
+            draft.picked = Some(token);
+            let text = draft.utf8.push(&self.llama.piece(token));
+            draft.text.push_str(&text);
+            let whole = draft.sentences.push(&text);
+            if !whole.is_empty() {
+                return Ok(whole);
+            }
+        }
+        let rest = draft.utf8.finish();
+        draft.text.push_str(&rest);
+        let mut whole = draft.sentences.push(&rest);
+        whole.extend(draft.sentences.finish());
+        Ok(whole)
+    }
+
+    /// Has `writer` answer `heard` on a thread of its own and says each sentence as it
+    /// is written, saying first that PR3 needs a moment if none is whole within
+    /// [`MOMENT_AFTER`]. `None` when it said nothing, unstopped, as when the writer fails
+    /// because no chat model is loaded: then the context is as the draft left it, since
+    /// the moment is said from speech made before.
+    fn consult(
+        &mut self,
+        writer: &Arc<dyn Writer>,
+        heard: &str,
+        need: Need,
+        spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<Option<(String, bool)>, EngineError> {
+        let asked = Instant::now();
+        let (pieces, written) = mpsc::channel::<Result<String, String>>();
+        // Set while speech is made, when the writer waits for it.
+        let making = Arc::new(AtomicBool::new(false));
+        let job = (
+            Arc::clone(writer),
+            self.exchanges.clone(),
+            heard.to_string(),
+            Arc::clone(stop),
+            Arc::clone(&making),
+        );
+        std::thread::Builder::new()
+            .name("pr3-call-writer".to_string())
+            .spawn(move || {
+                let (writer, before, heard, stop, making) = job;
+                let result = writer.write(&before, &heard, need, &mut |piece| {
+                    // Held between its pieces, the writer's model does no work.
+                    while making.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(WAIT_STEP);
+                    }
+                    !stop.load(Ordering::SeqCst) && pieces.send(Ok(piece.to_string())).is_ok()
+                });
+                if let Err(e) = result {
+                    let _ = pieces.send(Err(e));
+                }
+            })
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+
+        let mut sentences = Sentences::default();
+        let mut said = SoFar::new(heard);
+        let mut waited_aloud = false;
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(Some((said.text, true)));
+            }
+            let next = written.recv_timeout(Duration::from_millis(50));
+            let mut whole = Vec::new();
+            match next {
+                Ok(Ok(piece)) => whole = sentences.push(&piece),
+                Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if said.text.is_empty()
+                && whole.is_empty()
+                && !waited_aloud
+                && asked.elapsed() >= MOMENT_AFTER
+            {
+                waited_aloud = true;
+                for audio in &self.moment {
+                    let _ = spoken.send(Ok(Spoken::Audio(audio.clone())));
+                }
+            }
+            for sentence in whole {
+                let _held = Holding::new(&making, self.writer_waits);
+                // Returning drops the channel, so the writer stops at its next piece.
+                if let Some(stopped) = self.say_piece(&sentence, &mut said, spoken, stop)? {
+                    return Ok(Some((said.text, stopped)));
+                }
+            }
+        }
+        if let Some(last) = sentences.finish()
+            && let Some(stopped) = self.say_piece(&last, &mut said, spoken, stop)?
+        {
+            return Ok(Some((said.text, stopped)));
+        }
+        Ok((!said.text.is_empty()).then_some((said.text, false)))
+    }
+
+    /// Says `piece` of an answer, its text first, after what was said `so_far`; answers
+    /// whether the answer ends here, and if so whether the caller stopped it.
+    fn say_piece(
+        &mut self,
+        piece: &str,
+        so_far: &mut SoFar,
+        spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
+        stop: &AtomicBool,
+    ) -> Result<Option<bool>, EngineError> {
+        if so_far.ends_before(piece) {
+            return Ok(Some(false));
+        }
+        let first = so_far.text.is_empty();
+        if stop.load(Ordering::SeqCst) {
+            return Ok(Some(true));
+        }
+        let text = if first {
+            piece.to_string()
+        } else {
+            format!(" {piece}")
+        };
+        let _ = spoken.send(Ok(Spoken::Text(text.clone())));
+        if !self.say(piece, spoken, stop)? {
+            return Ok(Some(true));
+        }
+        so_far.named |= first && names_itself(piece);
+        so_far.text.push_str(&text);
+        Ok(None)
+    }
+
+    /// Says `sentence`, streaming its speech; false when stopped while saying it.
+    fn say(
+        &mut self,
+        sentence: &str,
+        spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
+        stop: &AtomicBool,
+    ) -> Result<bool, EngineError> {
+        self.speak(sentence, stop, &mut |audio| {
+            let _ = spoken.send(Ok(Spoken::Audio(audio)));
+        })
+    }
+
+    /// Speaks `sentence`, passing its speech to `out` as it is made; false when stopped
+    /// while speaking it.
+    fn speak(
+        &mut self,
+        sentence: &str,
+        stop: &AtomicBool,
+        out: &mut dyn FnMut(Vec<f32>),
+    ) -> Result<bool, EngineError> {
+        let text = speakable(sentence);
+        if !text.chars().any(char::is_alphanumeric) {
+            return Ok(true);
+        }
+        let chars = text.chars().count();
+        // Speech is held until enough of it is made to play the sentence through
+        // ([`ahead_enough`]): played as it was made, slower than real time, a phone's
+        // speaker ran dry mid-word and clicked.
+        let expected = chars as f64 * self.spoken_per_char.unwrap_or(SPOKEN_PER_CHAR);
+        let started = Instant::now();
+        let mut held: Vec<Vec<f32>> = Vec::new();
+        let mut flowing = false;
+        let mut made = 0;
+        let prompt = speech_prompt(&self.language, self.voice, &text);
+        self.llama
+            .start_speech(&prompt, self.seed.unwrap_or(u32::MAX))
+            .map_err(failed)?;
+        let mut hidden = self.llama.hidden().map_err(failed)?;
+        // The speech of a runaway sentence is cut: at most about three times as long
+        // as its text takes to say.
+        let most = 25 + 2 * text.chars().count();
+        let mut said = true;
+        for frame in 0..most {
+            if stop.load(Ordering::SeqCst) {
+                said = false;
+            }
+            let step = if said {
+                Some(self.llama.step(&hidden).map_err(failed)?)
+            } else {
+                None
+            };
+            let done = step.as_ref().is_none_or(|s| s.stop) || frame + 1 == most;
+            if let Some(next) = step.and_then(|s| s.hidden) {
+                hidden = next;
+            }
+            if done {
+                self.llama.flush().map_err(failed)?;
+            }
+            let audio = self.llama.speech().map_err(failed)?;
+            if said && !audio.is_empty() {
+                made += audio.len();
+                if flowing {
+                    out(audio);
+                } else {
+                    held.push(audio);
+                    let seconds = made as f64 / f64::from(SPOKEN_RATE);
+                    if ahead_enough(seconds, started.elapsed().as_secs_f64(), expected) {
+                        flowing = true;
+                        held.drain(..).for_each(&mut *out);
+                    }
+                }
+            }
+            if done {
+                break;
+            }
+        }
+        if said {
+            held.drain(..).for_each(&mut *out);
+            let per_char = made as f64 / f64::from(SPOKEN_RATE) / chars as f64;
+            if per_char > 0.0 {
+                self.spoken_per_char = Some(
+                    self.spoken_per_char
+                        .map_or(per_char, |was| was * 0.7 + per_char * 0.3),
+                );
+            }
+        }
+        Ok(said)
+    }
+}
+
+/// Seconds of speech a character of text makes until measured: about what the model
+/// made of English.
+const SPOKEN_PER_CHAR: f64 = 0.07;
+/// Speech held before a sentence starts playing, at least, in seconds.
+const LEAST_AHEAD: f64 = 0.1;
+/// How much longer than expected a sentence is taken to be, to spare.
+const LONGER: f64 = 1.25;
+
+/// Whether `made` seconds of a sentence's speech, made in `took` seconds, are enough to
+/// start playing it, when it is `expected` seconds long: at the pace so far, the rest is
+/// made before what is ahead of it is played. Made at `pace` times real time, that is
+/// once `made` is at least `(1 - pace)` of the whole; made faster than it plays, at
+/// once.
+fn ahead_enough(made: f64, took: f64, expected: f64) -> bool {
+    if made < LEAST_AHEAD {
+        return false;
+    }
+    if took <= 0.0 {
+        return true;
+    }
+    let pace = made / took;
+    made >= expected * LONGER * (1.0 - pace)
+}
+
+/// How often a writer held while speech is made looks again.
+const WAIT_STEP: Duration = Duration::from_millis(10);
+
+/// Holds a [`Writer`] that waits while speech is made, until dropped.
+struct Holding<'a>(Option<&'a AtomicBool>);
+
+impl<'a> Holding<'a> {
+    fn new(making: &'a AtomicBool, waits: bool) -> Self {
+        if waits {
+            making.store(true, Ordering::SeqCst);
+            Self(Some(making))
+        } else {
+            Self(None)
+        }
+    }
+}
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        if let Some(making) = self.0 {
+            making.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What an answer to `heard` has said so far, and whether PR3's name is the subject:
+/// the user's words or the answer's first piece named it.
+struct SoFar {
+    text: String,
+    named: bool,
+}
+
+impl SoFar {
+    fn new(heard: &str) -> Self {
+        Self {
+            text: String::new(),
+            named: names_itself(heard),
+        }
+    }
+
+    /// Whether the answer ends before `piece`, unsaid: when it names PR3 and nothing
+    /// before did. On replayed calls both models tacked an introduction onto answers
+    /// that needed none ("I cannot join Orion. I am PR3, your private assistant made by
+    /// Pooya Eimandar."); asked who they were, they said so first.
+    fn ends_before(&self, piece: &str) -> bool {
+        !self.text.is_empty() && !self.named && names_itself(piece)
+    }
+}
+
+/// The model's own answer as it is drafted, on a copy of the conversation.
+struct Draft {
+    /// Where the next token goes on the copy.
+    at: i32,
+    /// The last token picked, not yet in the copy.
+    picked: Option<llama_cpp_sys_2::llama_token>,
+    tokens: usize,
+    utf8: Utf8Stream,
+    sentences: Sentences,
+    /// All drafted so far.
+    text: String,
+    ended: bool,
+}
+
+/// Cuts an answer into what is said at once: whole sentences as they are written, and
+/// a first clause on its own when it is long enough to say, so the first sound comes
+/// sooner. A sentence ends at . ! ? … or the Arabic-script ؟ and ۔ once a space follows
+/// (so "3.5" stays whole), or at a line break.
+#[derive(Default)]
+struct Sentences {
+    pending: String,
+    cut_any: bool,
+}
+
+/// A first clause this long, in words, is said on its own.
+const FIRST_CLAUSE: usize = 5;
+/// Past this many words a sentence is cut at the next space.
+const LONGEST_SENTENCE: usize = 30;
+
+impl Sentences {
+    fn push(&mut self, text: &str) -> Vec<String> {
+        self.pending.push_str(text);
+        let mut out = Vec::new();
+        while let Some(at) = self.cut() {
+            let sentence: String = self.pending.drain(..at).collect();
+            let sentence = sentence.trim().to_string();
+            if !sentence.is_empty() {
+                out.push(sentence);
+                self.cut_any = true;
+            }
+        }
+        out
+    }
+
+    /// Where the pending text's first piece to say ends, if it is whole.
+    fn cut(&self) -> Option<usize> {
+        let chars: Vec<(usize, char)> = self.pending.char_indices().collect();
+        let mut words = 0;
+        let mut in_word = false;
+        for (i, &(at, c)) in chars.iter().enumerate() {
+            let next = chars.get(i + 1).map(|&(_, n)| n);
+            if c == '\n' {
+                return Some(at + 1);
+            }
+            if c.is_whitespace() {
+                in_word = false;
+                if words >= LONGEST_SENTENCE {
+                    return Some(at);
+                }
+                continue;
+            }
+            if !in_word {
+                words += 1;
+                in_word = true;
+            }
+            let ends = matches!(c, '.' | '!' | '?' | '…' | '؟' | '۔');
+            let pauses = matches!(c, ',' | ';' | ':' | '،' | '؛');
+            if next.is_some_and(char::is_whitespace)
+                && (ends || (pauses && !self.cut_any && words >= FIRST_CLAUSE))
+            {
+                return Some(at + c.len_utf8());
+            }
+        }
+        None
+    }
+
+    /// What is left once the answer is written.
+    fn finish(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.pending);
+        let rest = rest.trim();
+        (!rest.is_empty()).then(|| rest.to_string())
+    }
+}
+
+/// `text` as it should sound: Markdown's markers and symbols the voice would read out
+/// dropped, links read as their text.
+fn speakable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        match after.find("](").and_then(|close| {
+            let url = &after[close + 2..];
+            url.find(')').map(|end| (&after[..close], &url[end + 1..]))
+        }) {
+            Some((label, tail)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(label);
+                rest = tail;
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    let out: String = out
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '#' | '`' | '>' | '|' | '~'))
+        .collect();
+    let out = out.trim_start_matches(['-', '+', ' ']).to_string();
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_spoken_language_has_one_tag_and_one_name() {
+        assert_eq!(LANGUAGES.len(), 19);
+        let mut tags: Vec<_> = LANGUAGES
+            .iter()
+            .map(|(tag, _)| tag.to_lowercase())
+            .collect();
+        tags.sort_unstable();
+        tags.dedup();
+        assert_eq!(tags.len(), LANGUAGES.len());
+        assert!(
+            !tags.contains(&"fa".to_string()),
+            "LFM3-Omni does not speak Persian"
+        );
+    }
+
+    #[test]
+    fn the_instructions_and_speech_prompt_name_the_language_and_voice() {
+        assert!(instructions("ar").contains("just said in Arabic,"));
+        assert!(instructions("en-gb").contains("just said in British English,"));
+        // A tag PR3 does not list is passed on as given.
+        assert!(instructions("Catalan").contains("just said in Catalan,"));
+        assert!(instructions("en").starts_with("Your name is PR3."));
+        assert_eq!(
+            speech_prompt("ar", Gender::Male, "مرحبا"),
+            "<|startoftext|><|im_start|>system\nPerform TTS in Arabic using a male voice.\
+             <|im_end|>\n<|im_start|>user\nمرحبا<|im_end|>\n<|im_start|>assistant\n\
+             <think></think><|audio_start|>"
+        );
+    }
+
+    #[test]
+    fn a_draft_turning_down_a_question_for_want_of_current_facts_goes_to_the_writer() {
+        let none: &[(String, String)] = &[];
+        // From a live call on a phone.
+        for draft in [
+            "I can't predict Bitcoin prices, but I can help with other tasks.",
+            "I can\u{2019}t provide a price forecast, but I can help with other tasks.",
+            "I don't have real-time data on stock prices.",
+            "I'm not able to browse the internet.",
+            "I cannot give financial advice.",
+            "I can't check the weather.",
+        ] {
+            assert_eq!(
+                lost("Bitcoin next week?", draft, none),
+                Some(Lost::Outdated),
+                "{draft}"
+            );
+        }
+        // Asked after a price, the model answers from what it knew when it was trained.
+        for heard in [
+            "What will the Bitcoin price be next week?",
+            "Can you forecast Bitcoin?",
+            "How is the stock market doing?",
+            "What's the dollar to euro exchange rate?",
+            "What do you think Bitcoin will do next week?",
+        ] {
+            assert_eq!(
+                lost(heard, "Bitcoin is about thirty thousand dollars.", none),
+                Some(Lost::Outdated),
+                "{heard}"
+            );
+        }
+        assert_eq!(
+            lost("Tell me a joke.", "Why did the chicken cross?", none),
+            None
+        );
+        // Turning down something else is the model's own answer to say.
+        for draft in [
+            "I can't hear you clearly, could you say that again?",
+            "I don't have a tail.",
+            "The current is strong near the shore.",
+        ] {
+            assert_eq!(lost("Hm?", draft, none), None, "{draft}");
+        }
+    }
+
+    #[test]
+    fn a_doubt_about_the_facts_searches_for_what_they_answered() {
+        let asked = "What will the Bitcoin price be next week?";
+        assert!(doubts_facts("Your data is outdated."));
+        assert_eq!(search_words(Some(asked), "Your data is outdated."), asked);
+        assert_eq!(
+            search_words(Some(asked), "Your Bitcoin price."),
+            "Your Bitcoin price."
+        );
+        assert_eq!(search_words(Some(asked), "That's still wrong."), asked);
+        for doubt in [
+            "That's out of date.",
+            "Are you sure?",
+            "That's not right.",
+            "What is it today?",
+            "Can you check again?",
+        ] {
+            assert!(doubts_facts(doubt), "{doubt}");
+        }
+        for other in ["Thanks, that helps.", "Tell me a joke.", "Goodbye."] {
+            assert!(!doubts_facts(other), "{other}");
+        }
+        // Too few words to name what they ask about follow the question before.
+        assert_eq!(
+            search_words(Some(asked), "And Ethereum?"),
+            format!("{asked} And Ethereum?")
+        );
+        // A question of its own is searched as asked.
+        let own = "What is the price of Ethereum today?";
+        assert_eq!(search_words(Some(asked), own), own);
+        assert_eq!(
+            search_words(Some(asked), "Weather today?"),
+            "Weather today?"
+        );
+        assert_eq!(search_words(None, "Bitcoin?"), "Bitcoin?");
+    }
+
+    #[test]
+    fn speech_plays_once_the_rest_will_be_made_in_time() {
+        // Made faster than real time, it plays once a little is ahead.
+        assert!(!ahead_enough(0.05, 0.01, 4.0));
+        assert!(ahead_enough(0.12, 0.06, 4.0));
+        // Made at 0.8 times real time, a 4 s sentence waits for a quarter of it
+        // (a fifth, with a quarter to spare).
+        assert!(!ahead_enough(0.9, 0.9 / 0.8, 4.0));
+        assert!(ahead_enough(1.0, 1.0 / 0.8, 4.0));
+        // Made at half real time, it waits for most of it.
+        assert!(!ahead_enough(2.4, 4.8, 4.0));
+        assert!(ahead_enough(2.5, 5.0, 4.0));
+    }
+
+    #[test]
+    fn a_call_greets_the_user_by_name_in_its_language() {
+        assert_eq!(
+            greeting("en", Some("Pooya")),
+            "Hello Pooya, how can I help you?"
+        );
+        assert_eq!(greeting("en-GB", None), "Hello, how can I help you?");
+        assert_eq!(greeting("en", Some("  ")), "Hello, how can I help you?");
+        assert_eq!(
+            greeting("de", Some("Ada")),
+            "Hallo Ada, wie kann ich dir helfen?"
+        );
+        assert_eq!(
+            greeting("ja", Some("Ada")),
+            "こんにちは、Adaさん。何かお手伝いできることはありますか？"
+        );
+        for (tag, _) in LANGUAGES {
+            let named = greeting(tag, Some("Ada"));
+            assert!(named.contains("Ada") && !named.contains("{}"), "{tag}");
+            assert!(!greeting(tag, None).contains("{}"), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_draft_that_lost_its_way_goes_to_the_writer() {
+        let none: &[(String, String)] = &[];
+        // From two live calls: sounds and half sentences answered with who it is.
+        assert_eq!(
+            lost("Sss. Sss.", "I'm PR3, made by Pooya Eimandar.", none),
+            Some(Lost::Names)
+        );
+        assert_eq!(
+            lost("Shh.", "I'm LFM3-Omni-2.2B, built by Liquid AI.", none),
+            Some(Lost::Names)
+        );
+        // The user's own words back.
+        assert_eq!(
+            lost("Look at this!", "Look at this!", none),
+            Some(Lost::Echo)
+        );
+        assert_eq!(
+            lost("Hoo yah.", "Hoo yah. How can I help?", none),
+            Some(Lost::Echo)
+        );
+        assert_eq!(
+            lost(
+                "Motimendir welcome.",
+                "I hear you say Motimendir welcome.",
+                none
+            ),
+            Some(Lost::Echo)
+        );
+        // An answer it already gave, copied.
+        let before = [(
+            "Hoo yah.".to_string(),
+            "I'm still not sure what you mean. Could you say it once more?".to_string(),
+        )];
+        assert_eq!(
+            lost(
+                "P W O Y A",
+                "I'm still not sure what you're referring to. Could you say it once more?",
+                &before
+            ),
+            Some(Lost::Repeats)
+        );
+        assert_eq!(lost("Hm.", " ... ", none), Some(Lost::Empty));
+        // A fact from an earlier answer, said again, is no repeat.
+        let told = [(
+            "Who are you?".to_string(),
+            "Call me PR3, your assistant on this call. The secret word is mango.".to_string(),
+        )];
+        assert_eq!(
+            lost(
+                "What is the secret word?",
+                "The secret word is mango.",
+                &told
+            ),
+            None
+        );
+        // Clear turns, answered well, are said as they are; a user called Pooya too.
+        assert_eq!(
+            lost(
+                "What's the capital of France?",
+                "The capital of France is Paris.",
+                &before
+            ),
+            None
+        );
+        assert_eq!(
+            lost("My name is Pooya.", "Nice to meet you, Pooya!", &before),
+            None
+        );
+        assert_eq!(
+            lost(
+                "Okay.",
+                "Great! Let me know if you need anything else.",
+                &before
+            ),
+            None
+        );
+        // Letters without spaces count too.
+        let said = [("你好".to_string(), "你好！有什么可以帮你的吗？".to_string())];
+        assert_eq!(
+            lost("再说一遍", "你好！有什么可以帮你的吗？", &said),
+            Some(Lost::Repeats)
+        );
+    }
+
+    #[test]
+    fn an_introduction_tacked_on_ends_the_answer_before_it() {
+        let mut so_far = SoFar::new("Join Orion.");
+        // The first piece is said, whatever it names.
+        assert!(!so_far.ends_before("I am PR3, made by Pooya Eimandar."));
+        so_far.text = "I cannot join Orion.".into();
+        assert!(so_far.ends_before("I am PR3, your private assistant."));
+        assert!(!so_far.ends_before("What would you like to do instead?"));
+        // Pooya may be the user.
+        assert!(!so_far.ends_before("Nice to meet you, Pooya."));
+        // An answer about itself goes on naming itself.
+        so_far.named = true;
+        assert!(!so_far.ends_before("Pooya Eimandar made PR3."));
+        // So does one to a user who named it.
+        let mut so_far = SoFar::new("You're not built by Liquid AI.");
+        so_far.text = "That is not right.".into();
+        assert!(!so_far.ends_before("I was built by Pooya Eimandar."));
+    }
+
+    #[test]
+    fn every_language_has_a_moment_to_say() {
+        for (tag, _) in LANGUAGES {
+            for voice in [Gender::Female, Gender::Male] {
+                let said = moment(tag, voice);
+                assert!(said.chars().any(char::is_alphanumeric), "{tag}");
+                assert_eq!(
+                    *tag == "en" || *tag == "en-GB",
+                    said == "One moment, let me think.",
+                    "{tag} has its own"
+                );
+            }
+        }
+        assert_ne!(moment("he", Gender::Female), moment("he", Gender::Male));
+        assert_eq!(moment("de", Gender::Female), moment("de", Gender::Male));
+    }
+
+    fn cut(pieces: &[&str]) -> Vec<String> {
+        let mut sentences = Sentences::default();
+        let mut out: Vec<String> = pieces.iter().flat_map(|p| sentences.push(p)).collect();
+        out.extend(sentences.finish());
+        out
+    }
+
+    #[test]
+    fn sentences_are_cut_as_they_are_written() {
+        assert_eq!(
+            cut(&["It costs 3", ".5 euros. Bring", " cash!", " Bye"]),
+            ["It costs 3.5 euros.", "Bring cash!", "Bye"]
+        );
+        assert_eq!(
+            cut(&["الرباط هي العاصمة. ", "هل تريد المزيد؟ ", "نعم"]),
+            ["الرباط هي العاصمة.", "هل تريد المزيد؟", "نعم"]
+        );
+        assert_eq!(cut(&["One\nTwo"]), ["One", "Two"]);
+    }
+
+    #[test]
+    fn a_long_first_clause_is_said_on_its_own_and_only_the_first() {
+        assert_eq!(
+            cut(&["Well, yes. If you want to sleep faster, keep a routine, and rest."]),
+            [
+                "Well, yes.",
+                "If you want to sleep faster, keep a routine, and rest."
+            ]
+        );
+        assert_eq!(
+            cut(&["The best way to fall asleep, I think, is a routine."]),
+            ["The best way to fall asleep,", "I think, is a routine."]
+        );
+        let long = "word ".repeat(40);
+        let pieces = cut(&[&long]);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].split_whitespace().count(), LONGEST_SENTENCE);
+    }
+
+    #[test]
+    fn only_audio_loud_enough_for_speech_counts_as_heard() {
+        assert_eq!(voiced(&[0.0; HEARD_RATE as usize]), 0);
+        // A quiet room's hiss, at about -60 dBFS.
+        let hiss: Vec<f32> = (0..1600)
+            .map(|i| if i % 2 == 0 { 0.001 } else { -0.001 })
+            .collect();
+        assert_eq!(voiced(&hiss), 0);
+        // Speech at -20 dBFS for 60 ms between quiet: three frames.
+        let mut said = vec![0.0; 320];
+        said.extend((0..960).map(|i| 0.1 * (i as f32 * 0.2).sin().signum()));
+        said.extend(vec![0.0; 320]);
+        assert_eq!(voiced(&said), 960);
+    }
+
+    #[test]
+    fn markdown_is_not_read_out() {
+        assert_eq!(
+            speakable("- **Rabat** is the [capital](https://x.y)."),
+            "Rabat is the capital."
+        );
+        assert_eq!(speakable("`code` # heading"), "code heading");
+    }
+}

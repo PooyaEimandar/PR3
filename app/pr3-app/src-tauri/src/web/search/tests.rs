@@ -303,3 +303,63 @@ fn empty_malformed_and_excess_results_are_handled_for_each_provider() {
         assert!(hits.iter().all(|hit| hit.snippet.is_empty()));
     }
 }
+
+#[test]
+fn a_recent_search_asks_each_provider_for_dated_news_of_the_past_week() {
+    let (search, recorded, _) = fixture(
+        Tavily,
+        200,
+        r#"{"results":[{"title":"Bitcoin","url":"https://example.org/","content":"BTC 52,900","published_date":"Thu, 03 Dec 2026 14:05:00 GMT"},{"title":"Old","url":"https://example.org/old","content":"BTC 73,751"}]}"#,
+        false,
+    );
+    let hits = search
+        .search_recent("What will the Bitcoin price be next week?")
+        .unwrap();
+    assert_eq!(hits[0].published.as_deref(), Some("2026-12-03"));
+    assert_eq!(hits[1].published, None);
+    let wire = String::from_utf8(recorded.lock().unwrap().wire.clone()).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"query":"What will the Bitcoin price be next week?","search_depth":"basic","auto_parameters":false,"topic":"news","time_range":"week","include_published_date":true,"max_results":5,"include_answer":false,"include_raw_content":false,"include_images":false})
+    );
+
+    let (search, recorded, _) = fixture(
+        Brave,
+        200,
+        r#"{"web":{"results":[{"title":"Bitcoin","url":"https://example.org/","description":"BTC 52,900","page_age":"2026-12-03T14:05:00"}]}}"#,
+        false,
+    );
+    let hits = search.search_recent("bitcoin price").unwrap();
+    assert_eq!(hits[0].published.as_deref(), Some("2026-12-03"));
+    assert_eq!(
+        recorded.lock().unwrap().uris,
+        [
+            "https://api.search.brave.com/res/v1/web/search?q=bitcoin%20price&count=5&text_decorations=false&freshness=pw"
+        ]
+    );
+}
+
+#[test]
+fn provider_dates_are_read_as_days_or_not_at_all() {
+    assert_eq!(
+        published("Thu, 03 Dec 2026 14:05:00 GMT").as_deref(),
+        Some("2026-12-03")
+    );
+    assert_eq!(published("3 Sept 2026").as_deref(), Some("2026-09-03"));
+    assert_eq!(
+        published("2026-12-03T14:05:00Z").as_deref(),
+        Some("2026-12-03")
+    );
+    assert_eq!(published("2026-12-03").as_deref(), Some("2026-12-03"));
+    for bad in [
+        "",
+        "yesterday",
+        "2 days ago",
+        "Thu, 41 Dec 2026",
+        "Dec 3, 2026",
+    ] {
+        assert_eq!(published(bad), None, "{bad}");
+    }
+}

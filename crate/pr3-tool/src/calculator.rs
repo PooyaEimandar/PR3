@@ -6,7 +6,7 @@
 
 use std::fmt;
 
-const MAX_LEN: usize = 256;
+pub const MAX_LEN: usize = 256;
 const MAX_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +66,9 @@ pub fn format_number(value: f64) -> String {
     }
     let decimals = (11 - magnitude.log10().floor() as i32).clamp(0, 20) as usize;
     let text = format!("{value:.decimals$}");
+    if decimals == 0 {
+        return text;
+    }
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
@@ -207,6 +210,7 @@ impl Parser {
         let text: String = self.chars[start..self.pos].iter().collect();
         text.parse::<f64>()
             .or_else(|_| err(format!("'{text}' is not a number")))
+            .and_then(finite)
     }
 }
 

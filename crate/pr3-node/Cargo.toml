@@ -1,0 +1,43 @@
+[package]
+name = "pr3-node"
+description = "PR3's model server: lends a model running on SGLang to the phones and computers paired with it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "pr3-node"
+path = "src/main.rs"
+
+# Compares this tokenizer with llama.cpp's on a real model. It builds llama.cpp, so only
+# with `--features parity` (see the test).
+[[test]]
+name = "parity"
+path = "test/parity.rs"
+required-features = ["parity"]
+
+[features]
+parity = ["dep:llama-cpp-2"]
+
+[dependencies]
+pr3-core = { workspace = true, features = ["std"] }
+pr3-hybrid = { path = "../pr3-hybrid" }
+pr3-memory.workspace = true
+pr3-prompt.workspace = true
+pr3-protocol = { workspace = true, features = ["std"] }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+getrandom = "0.3"
+toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+# Hugging Face's own tokenizer, as SGLang uses; pure Rust, no Oniguruma.
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+# Plain HTTP to SGLang on this machine: no TLS, no proxy.
+ureq = { version = "3", default-features = false }
+# The devices' llama.cpp, at pr3-llamacpp's pin, for the parity test only.
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "d94c59486926bfbaa2e7ebfcf142fcfc3be24ede", default-features = false, optional = true }

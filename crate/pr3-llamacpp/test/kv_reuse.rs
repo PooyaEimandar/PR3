@@ -273,3 +273,42 @@ fn cancelling_one_answer_leaves_the_engine_ready() {
     let answer = engine.chat(&question, &mut |_| {}).expect("still answers");
     assert!(answer.contains("Paris"), "{answer}");
 }
+
+/// A Stop while the model reasons, before it has written a visible word, ends the
+/// answer at the next token instead of after the whole hidden block.
+#[test]
+#[ignore = "needs the models in model/"]
+fn a_stop_while_the_model_thinks_ends_the_answer() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/Qwen3.5-2B-Q4_K_M.gguf");
+    if !path.is_file() {
+        eprintln!("{} missing, skipped", path.display());
+        return;
+    }
+    let config = EngineConfig {
+        thinking: true,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::load(&path, config).expect("loads");
+    let messages = [ChatMessage::new(
+        ChatRole::User,
+        "Think carefully, step by step, about which of 17, 51 and 91 are prime, then answer.",
+    )];
+    let mut calls = 0;
+    let mut shown = String::new();
+    let started = Instant::now();
+    let stopped = engine.chat_with_tools_until(&messages, &[], &mut |text| {
+        calls += 1;
+        shown.push_str(text);
+        calls < 5
+    });
+    assert!(
+        matches!(stopped, Err(pr3_llamacpp::EngineError::Stopped)),
+        "{stopped:?}"
+    );
+    assert_eq!(calls, 5, "the engine went on after the callback said stop");
+    assert!(
+        shown.is_empty(),
+        "stopped while still reasoning, yet showed {shown:?}"
+    );
+    eprintln!("stopped after {:.2?}", started.elapsed());
+}

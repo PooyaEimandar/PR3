@@ -1,8 +1,16 @@
 package ai.pooya.pr3
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -13,6 +21,7 @@ import android.speech.RecognitionSupportCallback
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.util.Base64
 import app.tauri.PermissionState
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -24,8 +33,13 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Locale
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 @InvokeArg
 class StartArgs {
@@ -35,9 +49,33 @@ class StartArgs {
 }
 
 @InvokeArg
+class CaptureArgs {
+  /**
+   * Receives {"pcm": base64 of 16-bit little-endian samples}, 16 kHz mono, about ten
+   * times a second; or {"error": why} once, when capture fails.
+   */
+  lateinit var onAudio: Channel
+  /** For a call: the source meant for voice calls, which evens out the voice's loudness. */
+  var call: Boolean = false
+}
+
+@InvokeArg
+class PlayArgs {
+  /** Base64 of 16-bit little-endian samples, 24 kHz mono: PR3's voice in a call. */
+  lateinit var pcm: String
+}
+
+@InvokeArg
+class LoudspeakerArgs {
+  var on: Boolean = false
+}
+
+@InvokeArg
 class SpeakArgs {
   lateinit var text: String
   lateinit var locale: String
+  /** After what is still to be spoken, rather than interrupting it. */
+  var queue: Boolean = false
 }
 
 /**
@@ -45,6 +83,10 @@ class SpeakArgs {
  * recognizer (Android 12+); where a phone has none, PR3 offers no voice input rather
  * than send audio to a server. Replies are spoken by TextToSpeech with a voice that
  * needs no network. Both need the activity's main thread, so every call runs there.
+ * For PR3's own speech pack, which hears languages the phone's recognizer does not, it
+ * also captures the microphone raw (captureStart), and the app transcribes on the phone.
+ * In a call it plays PR3's own voice, made by the call model, raw (callPlay), with the
+ * phone in its communication mode for the call's length (callAudioBegin, callAudioEnd).
  */
 @TauriPlugin(
   permissions = [Permission(strings = [Manifest.permission.RECORD_AUDIO], alias = "microphone")]
@@ -53,9 +95,16 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
   private val main = Handler(Looper.getMainLooper())
   private var recognizer: SpeechRecognizer? = null
   private var session: Session? = null
+  private var capture: Capture? = null
+  /** PR3's voice in a call; commands may come on any thread, so it is used under its lock. */
+  private val playerLock = Any()
+  private var player: Player? = null
+  /** The audio mode before a call put the phone in its communication mode. */
+  private var modeBeforeCall: Int? = null
   private var tts: TextToSpeech? = null
   private var nextReply = 0L
-  private var currentReply: String? = null
+  /** Bumped when speech stops, so speech asked for before then is dropped. */
+  private var voiceGeneration = 0
   private var ttsReady: Boolean? = null
   private val waitingForTts = mutableListOf<(TextToSpeech?) -> Unit>()
   /** How often to look for an on-device voice, half a second apart. */
@@ -72,45 +121,67 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
 
   /**
    * The languages this phone recognizes on the device: {"installed": [...], "available":
-   * [...]}, BCP 47 tags; available ones download on first use. Android 13 and later can
-   * tell; before that, only the phone's own language is offered.
+   * [...], "voices": [...]}, BCP 47 tags; available ones download on first use, and
+   * voices are the languages replies can be spoken in. Android 13 and later can tell
+   * which languages it recognizes; before that, only the phone's own language is offered.
    */
   @Command
   fun languages(invoke: Invoke) {
     main.post {
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !onDeviceRecognition()) {
-        val result = JSObject()
-        result.put("installed", JSArray())
-        result.put("available", JSArray())
-        invoke.resolve(result)
-        return@post
-      }
-      // A recognizer of its own, so a voice note in progress is not disturbed.
-      val probe = SpeechRecognizer.createOnDeviceSpeechRecognizer(activity)
-      val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-        .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-      probe.checkRecognitionSupport(
-        intent,
-        ContextCompat.getMainExecutor(activity),
-        object : RecognitionSupportCallback {
-          override fun onSupportResult(support: RecognitionSupport) {
-            probe.destroy()
-            val result = JSObject()
-            result.put("installed", JSArray(support.installedOnDeviceLanguages))
-            result.put(
-              "available",
-              JSArray(support.supportedOnDeviceLanguages + support.pendingOnDeviceLanguages)
-            )
-            invoke.resolve(result)
-          }
-
-          override fun onError(error: Int) {
-            probe.destroy()
-            invoke.reject("could not list the speech languages (error $error)", "failed")
-          }
+      withTts { engine ->
+        val voices = JSArray(engine?.let { onDeviceVoices(it) }.orEmpty())
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU || !onDeviceRecognition()) {
+          val result = JSObject()
+          result.put("installed", JSArray())
+          result.put("available", JSArray())
+          result.put("voices", voices)
+          invoke.resolve(result)
+        } else {
+          recognitionLanguages(invoke, voices)
         }
-      )
+      }
     }
+  }
+
+  /** The languages of the voices that run on the phone, none that needs the network. */
+  private fun onDeviceVoices(engine: TextToSpeech): List<String> =
+    engine.voices.orEmpty()
+      .filter {
+        !it.isNetworkConnectionRequired &&
+          !it.features.orEmpty().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED)
+      }
+      .map { it.locale.toLanguageTag() }
+      .distinct()
+      .sorted()
+
+  @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+  private fun recognitionLanguages(invoke: Invoke, voices: JSArray) {
+    // A recognizer of its own, so a voice note in progress is not disturbed.
+    val probe = SpeechRecognizer.createOnDeviceSpeechRecognizer(activity)
+    val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+    probe.checkRecognitionSupport(
+      intent,
+      ContextCompat.getMainExecutor(activity),
+      object : RecognitionSupportCallback {
+        override fun onSupportResult(support: RecognitionSupport) {
+          probe.destroy()
+          val result = JSObject()
+          result.put("installed", JSArray(support.installedOnDeviceLanguages))
+          result.put(
+            "available",
+            JSArray(support.supportedOnDeviceLanguages + support.pendingOnDeviceLanguages)
+          )
+          result.put("voices", voices)
+          invoke.resolve(result)
+        }
+
+        override fun onError(error: Int) {
+          probe.destroy()
+          invoke.reject("could not list the speech languages (error $error)", "failed")
+        }
+      }
+    )
   }
 
   /** Starts listening, asking for the microphone the first time. */
@@ -155,6 +226,135 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  /** Starts capturing the microphone raw for the speech pack, asking for it the first time. */
+  @Command
+  fun captureStart(invoke: Invoke) {
+    if (getPermissionState("microphone") == PermissionState.GRANTED) {
+      beginCapture(invoke)
+    } else {
+      requestPermissionForAlias("microphone", invoke, "captureMicrophoneAnswered")
+    }
+  }
+
+  @PermissionCallback
+  private fun captureMicrophoneAnswered(invoke: Invoke) {
+    if (getPermissionState("microphone") == PermissionState.GRANTED) {
+      beginCapture(invoke)
+    } else {
+      invoke.reject("the microphone", "denied")
+    }
+  }
+
+  private fun beginCapture(invoke: Invoke) {
+    val args = invoke.parseArgs(CaptureArgs::class.java)
+    main.post {
+      capture?.stop()
+      capture = null
+      stopVoice()
+      val started = Capture(args.onAudio, args.call)
+      val why = started.start()
+      if (why != null) {
+        invoke.reject(why, "failed")
+        return@post
+      }
+      capture = started
+      invoke.resolve()
+    }
+  }
+
+  /** Stops capturing; what was not sent yet is dropped. */
+  @Command
+  fun captureStop(invoke: Invoke) {
+    main.post {
+      capture?.stop()
+      capture = null
+      invoke.resolve()
+    }
+  }
+
+  /** A call begins: the phone goes into its communication mode, sound to the earpiece. */
+  @Command
+  fun callAudioBegin(invoke: Invoke) {
+    main.post {
+      val audio = activity.getSystemService(AudioManager::class.java)
+      if (modeBeforeCall == null) modeBeforeCall = audio.mode
+      audio.mode = AudioManager.MODE_IN_COMMUNICATION
+      route(audio, false)
+      invoke.resolve()
+    }
+  }
+
+  /** The call ended: its voice stops and the phone's audio mode is put back. */
+  @Command
+  fun callAudioEnd(invoke: Invoke) {
+    synchronized(playerLock) {
+      player?.stop()
+      player = null
+    }
+    main.post {
+      val audio = activity.getSystemService(AudioManager::class.java)
+      if (Build.VERSION.SDK_INT >= 31) {
+        audio.clearCommunicationDevice()
+      } else {
+        @Suppress("DEPRECATION")
+        audio.isSpeakerphoneOn = false
+      }
+      audio.mode = modeBeforeCall ?: AudioManager.MODE_NORMAL
+      modeBeforeCall = null
+      invoke.resolve()
+    }
+  }
+
+  /** Queues PR3's voice behind what is still to be played. */
+  @Command
+  fun callPlay(invoke: Invoke) {
+    val args = invoke.parseArgs(PlayArgs::class.java)
+    val pcm = try {
+      Base64.decode(args.pcm, Base64.NO_WRAP)
+    } catch (e: IllegalArgumentException) {
+      invoke.reject("the voice could not be read", "failed")
+      return
+    }
+    val why = synchronized(playerLock) {
+      val current = player ?: Player().also { player = it }
+      current.play(pcm)
+    }
+    if (why != null) invoke.reject(why, "failed") else invoke.resolve()
+  }
+
+  /** Stops PR3's voice at once, dropping what waits. */
+  @Command
+  fun callStopPlaying(invoke: Invoke) {
+    synchronized(playerLock) {
+      player?.stop()
+      player = null
+    }
+    invoke.resolve()
+  }
+
+  /** Sends the call to the loudspeaker or back to the earpiece: {"on": whether it could}. */
+  @Command
+  fun callLoudspeaker(invoke: Invoke) {
+    val args = invoke.parseArgs(LoudspeakerArgs::class.java)
+    main.post {
+      val answer = JSObject()
+      answer.put("on", route(activity.getSystemService(AudioManager::class.java), args.on))
+      invoke.resolve(answer)
+    }
+  }
+
+  /** Routes communication audio to the loudspeaker or the earpiece; false if it cannot. */
+  private fun route(audio: AudioManager, loudspeaker: Boolean): Boolean {
+    if (Build.VERSION.SDK_INT >= 31) {
+      val type = if (loudspeaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
+      val device = audio.availableCommunicationDevices.firstOrNull { it.type == type } ?: return false
+      return audio.setCommunicationDevice(device)
+    }
+    @Suppress("DEPRECATION")
+    audio.isSpeakerphoneOn = loudspeaker
+    return true
+  }
+
   /** Stops listening and answers with the transcript: {"text": …}. */
   @Command
   fun stop(invoke: Invoke) {
@@ -181,28 +381,38 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
-  /** Speaks a reply, interrupting anything still being spoken. */
+  /** Speaks a reply, interrupting anything still being spoken, or after it with `queue`. */
   @Command
   fun speak(invoke: Invoke) {
     val args = invoke.parseArgs(SpeakArgs::class.java)
     main.post {
-      stopVoice()
+      if (!args.queue) stopVoice()
+      val generation = voiceGeneration
       val id = (++nextReply).toString()
-      currentReply = id
       withTts { engine ->
-        if (currentReply != id) {
+        if (generation != voiceGeneration) {
           invoke.resolve()
         } else if (engine == null) {
           invoke.reject("text-to-speech is unavailable on this phone", "unavailable")
         } else {
-          speakWith(engine, args, invoke, voiceTries, id)
+          speakWith(engine, args, invoke, voiceTries, generation, id)
         }
       }
     }
   }
 
-  private fun speakWith(engine: TextToSpeech, args: SpeakArgs, invoke: Invoke, tries: Int, id: String) {
-    if (id != currentReply) {
+  /** Whether anything is still being spoken. */
+  @Command
+  fun speaking(invoke: Invoke) {
+    main.post {
+      val result = JSObject()
+      result.put("speaking", tts?.isSpeaking == true)
+      invoke.resolve(result)
+    }
+  }
+
+  private fun speakWith(engine: TextToSpeech, args: SpeakArgs, invoke: Invoke, tries: Int, generation: Int, id: String) {
+    if (generation != voiceGeneration) {
       invoke.resolve()
       return
     }
@@ -219,14 +429,15 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     if (voice == null) {
       // A freshly started engine may still be installing its voices; wait for them.
       if (tries > 1) {
-        main.postDelayed({ speakWith(engine, args, invoke, tries - 1, id) }, 500)
+        main.postDelayed({ speakWith(engine, args, invoke, tries - 1, generation, id) }, 500)
       } else {
         invoke.reject("no on-device voice for ${locale.displayName}", "unavailable")
       }
       return
     }
     engine.voice = voice
-    if (engine.speak(args.text, TextToSpeech.QUEUE_FLUSH, null, id) == TextToSpeech.SUCCESS) {
+    val mode = if (args.queue) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH
+    if (engine.speak(args.text, mode, null, id) == TextToSpeech.SUCCESS) {
       invoke.resolve()
     } else {
       invoke.reject("could not speak", "failed")
@@ -234,7 +445,7 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   private fun stopVoice() {
-    currentReply = null
+    voiceGeneration++
     tts?.stop()
   }
 
@@ -384,6 +595,171 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     override fun onBufferReceived(buffer: ByteArray?) {}
     override fun onEndOfSpeech() {}
     override fun onEvent(eventType: Int, params: Bundle?) {}
+  }
+
+  /**
+   * The microphone, raw: 16 kHz mono from the source meant for speech recognition, or in
+   * a call the one meant for voice calls, sent as it comes on a thread of its own.
+   * Nothing is kept here.
+   */
+  private class Capture(private val events: Channel, private val call: Boolean) {
+    @Volatile private var running = true
+    private var record: AudioRecord? = null
+
+    /** Starts recording; answers why it cannot, or null. */
+    @SuppressLint("MissingPermission") // the caller has the microphone permission
+    fun start(): String? {
+      val least = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+      if (least <= 0) return "the microphone cannot record at 16 kHz"
+      val made = try {
+        AudioRecord(
+          if (call) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION,
+          RATE,
+          AudioFormat.CHANNEL_IN_MONO,
+          AudioFormat.ENCODING_PCM_16BIT,
+          maxOf(least, RATE * 2)
+        )
+      } catch (e: Exception) {
+        return e.message ?: "the microphone failed"
+      }
+      if (made.state != AudioRecord.STATE_INITIALIZED) {
+        made.release()
+        return "the microphone is unavailable"
+      }
+      try {
+        made.startRecording()
+      } catch (e: IllegalStateException) {
+        made.release()
+        return e.message ?: "the microphone failed"
+      }
+      record = made
+      Thread({ pump(made) }, "pr3-capture").start()
+      return null
+    }
+
+    private fun pump(record: AudioRecord) {
+      val chunk = ShortArray(RATE / 10)
+      val bytes = ByteBuffer.allocate(chunk.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+      try {
+        while (running) {
+          val read = record.read(chunk, 0, chunk.size)
+          if (read < 0) {
+            if (running) {
+              val event = JSObject()
+              event.put("error", "the microphone stopped (error $read)")
+              events.send(event)
+            }
+            break
+          }
+          if (read == 0) continue
+          bytes.clear()
+          for (i in 0 until read) bytes.putShort(chunk[i])
+          val event = JSObject()
+          event.put("pcm", Base64.encodeToString(bytes.array(), 0, read * 2, Base64.NO_WRAP))
+          events.send(event)
+        }
+      } finally {
+        record.release()
+      }
+    }
+
+    /** Stops recording; the pump releases the recorder once its last read returns. */
+    fun stop() {
+      running = false
+      try {
+        record?.stop()
+      } catch (_: IllegalStateException) {
+      }
+      record = null
+    }
+
+    companion object {
+      const val RATE = 16000
+    }
+  }
+
+  /**
+   * PR3's voice in a call, 24 kHz mono, written to an AudioTrack on a thread of its own
+   * so callPlay returns at once. Stopping releases it; the next answer makes a new one.
+   */
+  private class Player {
+    private val queue = LinkedBlockingQueue<ByteArray>()
+    @Volatile private var running = true
+    @Volatile private var track: AudioTrack? = null
+    /** Why the voice cannot play, set by the pump when the track fails. */
+    @Volatile private var failed: String? = null
+
+    init {
+      val least = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+      try {
+        val made = AudioTrack.Builder()
+          .setAudioAttributes(
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+              .build()
+          )
+          .setAudioFormat(
+            AudioFormat.Builder()
+              .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+              .setSampleRate(RATE)
+              .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+              .build()
+          )
+          .setTransferMode(AudioTrack.MODE_STREAM)
+          .setBufferSizeInBytes(maxOf(least, RATE * 2 / 5))
+          .build()
+        made.play()
+        track = made
+        Thread({ pump(made) }, "pr3-call-voice").start()
+      } catch (e: Exception) {
+        failed = e.message ?: "the speaker is unavailable"
+      }
+    }
+
+    /** Queues `pcm`; answers why it cannot be played, or null. */
+    fun play(pcm: ByteArray): String? {
+      failed?.let { return it }
+      if (!running) return "the call's voice stopped"
+      queue.put(pcm)
+      return null
+    }
+
+    private fun pump(track: AudioTrack) {
+      try {
+        while (running) {
+          val pcm = queue.poll(100, TimeUnit.MILLISECONDS) ?: continue
+          var at = 0
+          while (running && at < pcm.size) {
+            val wrote = track.write(pcm, at, pcm.size - at)
+            if (wrote < 0) {
+              failed = "the speaker failed (error $wrote)"
+              running = false
+              break
+            }
+            at += wrote
+          }
+        }
+      } finally {
+        track.release()
+      }
+    }
+
+    /** Stops at once; the pump releases the track once its last write returns. */
+    fun stop() {
+      running = false
+      queue.clear()
+      try {
+        track?.pause()
+        track?.flush()
+      } catch (_: IllegalStateException) {
+      }
+      track = null
+    }
+
+    companion object {
+      const val RATE = 24000
+    }
   }
 
   private fun describe(code: Int): String = when (code) {

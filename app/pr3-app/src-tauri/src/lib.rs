@@ -2,26 +2,14 @@
 
 #![cfg_attr(test, allow(clippy::disallowed_macros))] // tests may assert (clippy.toml)
 
-#[cfg(feature = "legacy-email-bench")]
-#[path = "../../../../bench/legacy-email/actions.rs"]
 mod actions;
-#[cfg(not(feature = "legacy-email-bench"))]
-mod actions;
-#[cfg(all(feature = "legacy-email-bench", not(debug_assertions)))]
-compile_error!("Historical email fixtures must never be compiled into release builds");
 #[cfg(target_os = "android")]
 mod android_speech;
 #[cfg(target_os = "android")]
 mod android_vault;
 mod backup;
 mod config;
-#[cfg(feature = "legacy-email-bench")]
-#[path = "../../../../bench/legacy-email/contacts.rs"]
-mod contacts;
 mod continuity;
-#[cfg(feature = "legacy-email-bench")]
-#[path = "../../../../bench/legacy-email/device_mail.rs"]
-mod device_mail;
 mod documents;
 #[cfg(feature = "e2e")]
 mod e2e;
@@ -33,13 +21,17 @@ mod https;
 mod hybrid;
 mod llama;
 mod memory;
+mod model_files;
 mod models;
 mod network;
+mod shaping;
 mod share;
 mod speech;
+mod speech_pack;
 mod storage;
 mod task;
 mod trace_export;
+mod voice_call;
 mod web;
 
 use std::sync::{Arc, Mutex};
@@ -228,6 +220,17 @@ fn start_hybrid(app: &tauri::AppHandle, settings: &config::Node) {
     continuity::refresh_pairing(app);
 }
 
+/// How a program the screen tried started (`TurnEvent::Program`): its first error, or
+/// none once it has run for a moment.
+#[tauri::command]
+fn program_checked(
+    check: u64,
+    error: Option<String>,
+    host: tauri::State<'_, Host>,
+) -> Result<(), String> {
+    host.program_checked(check, error)
+}
+
 /// The user's answer on the confirmation card for a consequential action.
 #[tauri::command]
 fn answer_approval(
@@ -400,10 +403,13 @@ fn start_tracing(app: &tauri::AppHandle, settings: config::Traces) {
     let Ok(dir) = app.path().app_data_dir() else {
         return;
     };
+    let path = dir.join("traces.jsonl");
+    if let Err(e) = trace_export::restrict(&path) {
+        eprintln!("PR3: could not make {} private: {e}", path.display());
+    }
     if !settings.enabled {
         return;
     }
-    let path = dir.join("traces.jsonl");
     let max_bytes = settings.max_mb.saturating_mul(1024 * 1024);
     eprintln!("PR3: tracing to {}", path.display());
     app.state::<Host>().set_trace_sink(Arc::new(move |trace| {
@@ -447,7 +453,16 @@ fn prepare_data_dir(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default().manage(documents::Uploads::default());
+    let builder = tauri::Builder::default()
+        .register_uri_scheme_protocol("pr3-canvas", |_, _| {
+            use tauri::http::{header, HeaderValue, Response};
+            let mut response = Response::new(include_bytes!("canvas-frame.html").as_slice());
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+            headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; script-src 'unsafe-inline' blob:; worker-src blob:; connect-src 'none'; base-uri 'none'; form-action 'none'"));
+            response
+        })
+        .manage(documents::Uploads::default());
     #[cfg(feature = "e2e")]
     let builder = builder.plugin(tauri_plugin_wdio_webdriver::init());
     #[cfg(target_os = "android")]
@@ -481,15 +496,20 @@ pub fn run() {
             let reading = config.as_ref().map(|c| c.web).unwrap_or_default();
             let (web, fetcher) = web::open(data_dir.as_deref(), reading.enabled);
             app.manage(web);
-            app.manage(host(app.handle(), tasks, fetcher)?);
+            // The chat view tries each program a turn writes.
+            app.manage(host(app.handle(), tasks, fetcher)?.with_program_trials());
             let node = config.as_ref().map(|c| c.node.clone()).unwrap_or_default();
             start_hybrid(app.handle(), &node);
             start_tracing(
                 app.handle(),
                 config.as_ref().map(|c| c.traces).unwrap_or_default(),
             );
+            let pack = config.as_ref().ok().and_then(|c| c.speech.clone());
+            let call_model = config.as_ref().ok().and_then(|c| c.call.clone());
             app.manage(models::Models::new(data_dir.as_deref(), config));
             app.state::<models::Models>().start(app.handle());
+            app.manage(speech_pack::SpeechPack::new(data_dir.as_deref(), pack));
+            app.manage(voice_call::VoiceCall::new(data_dir.as_deref(), call_model));
             app.manage(speech::Speech::open(app.handle()));
             documents::folders::start(app.handle());
             Ok(())
@@ -515,12 +535,16 @@ pub fn run() {
             documents::document_source,
             documents::remove_document,
             research::research_source,
+            research::research_findings,
+            research::forget_research_finding,
+            research::forget_research_findings,
             research::chat_scope,
             research::research_settings,
             research::set_research_provider,
             research::set_research_key,
             platform_info,
             send_message,
+            program_checked,
             answer_approval,
             devices_info,
             start_pairing,
@@ -534,7 +558,22 @@ pub fn run() {
             speech::stop_listening,
             speech::cancel_listening,
             speech::speak,
+            speech::speaking,
             speech::stop_speaking,
+            speech::begin_call,
+            speech::end_call,
+            speech_pack::speech_pack_status,
+            speech_pack::download_speech_pack,
+            speech_pack::cancel_speech_pack,
+            speech_pack::remove_speech_pack,
+            voice_call::call_model_status,
+            voice_call::download_call_model,
+            voice_call::cancel_call_model,
+            voice_call::remove_call_model,
+            voice_call::start_voice_call,
+            voice_call::end_voice_call,
+            voice_call::mute_voice_call,
+            voice_call::voice_call_loudspeaker,
             memory::list_memories,
             memory::add_memory,
             memory::confirm_memory,

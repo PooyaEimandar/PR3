@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><script>
+"use strict";
+// This separate-origin frame only relays the parent's private port to its dedicated worker.
+addEventListener("message", function connect(event) {
+  if (event.source !== parent || !event.ports[0]) return;
+  removeEventListener("message", connect);
+  const port = event.ports[0];
+  const url = URL.createObjectURL(new Blob([event.data.bootstrap], { type: "text/javascript" }));
+  const worker = new Worker(url);
+  URL.revokeObjectURL(url);
+  port.onmessage = ({ data }) => worker.postMessage(data, data.type === "start" ? [data.canvas] : []);
+  worker.onmessage = ({ data }) => port.postMessage(data);
+  worker.onerror = event => {
+    event.preventDefault();
+    port.postMessage({ type: "fault", message: event.message, line: event.lineno });
+  };
+  addEventListener("pagehide", () => { worker.terminate(); port.close(); }, { once: true });
+});
+</script>

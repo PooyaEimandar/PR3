@@ -84,6 +84,12 @@ impl Web {
         self.on.store(on, Ordering::Relaxed);
         Ok(())
     }
+
+    /// A web search through the provider and key set in Settings → Web, for a caller
+    /// outside a chat turn, as a call; it refuses while reading the web is off.
+    pub(crate) fn search(&self, library: pr3_tool::documents::Library) -> Search {
+        Search::new(library, Arc::new(Fetcher::new(Arc::clone(&self.on))))
+    }
 }
 
 #[tauri::command]
@@ -209,15 +215,17 @@ impl Fetch for Fetcher {
             .mime_type()
             .unwrap_or_default()
             .to_ascii_lowercase();
+        let charset = response.body().charset().map(str::to_owned);
         // A type PR3 does not read is refused by the tool, which names it; its body is
         // never downloaded.
         let body = if MEDIA_TYPES.contains(&media_type.as_str()) {
-            response
+            let body = response
                 .body_mut()
                 .with_config()
                 .limit(MAX_BODY_BYTES)
                 .read_to_vec()
-                .map_err(reason)?
+                .map_err(reason)?;
+            pr3_tool::web::utf8_body(&media_type, charset.as_deref(), body)?
         } else {
             Vec::new()
         };
@@ -480,6 +488,7 @@ mod tests {
                 session: pr3_core::SessionId(1),
                 utterance: said.to_string(),
                 earlier: Vec::new(),
+                read_untrusted: false,
             };
             let args = serde_json::from_str(&format!(r#"{{"url":"{url}"}}"#)).unwrap();
             tool.run(&args, &ctx)

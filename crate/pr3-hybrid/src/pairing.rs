@@ -1,8 +1,11 @@
 //! The two handshakes: pairing with a code, and sessions between paired devices.
 //!
-//! Every connection opens with a plaintext frame naming which one follows.
+//! Every connection opens with a plaintext frame naming which one follows. Pairing comes
+//! in two kinds, each with its own frame, bound into the handshake: a phone with a PR3
+//! computer, and a phone or computer with a model server. A node refuses the kind it
+//! does not take, so neither can be mistaken for the other.
 
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 
 use snow::{Builder, HandshakeState};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
@@ -12,13 +15,57 @@ use crate::channel::{Channel, NOISE_MAX, read_frame, write_frame};
 use crate::keys::{DeviceKey, clean_name};
 
 pub(crate) const PAIR_HELLO: &[u8] = b"pr3/0 pair";
+pub(crate) const PAIR_MODEL_HELLO: &[u8] = b"pr3/0 pair model";
 pub(crate) const SESSION_HELLO: &[u8] = b"pr3/0 session";
+/// Begins the plaintext frame a node sends instead of pairing, followed by a reason a
+/// person can read. Nothing is agreed yet, so the reason is no secret.
+const REFUSED: &[u8] = b"pr3/0 refused: ";
 
 const PAIR_NOISE: &str = "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s";
 pub(crate) const SESSION_NOISE: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const PAIR_IDENTITY: &[u8] = b"pr3-pairing/0";
 /// The node's last pairing message: it has stored the phone.
 const PAIRED: &[u8] = b"paired";
+
+/// Which devices a node pairs with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PairingKind {
+    /// Phones, borrowing a PR3 computer's model and keeping continuity with it.
+    #[default]
+    Phones,
+    /// Phones and computers using a model server's model (`pr3-node`). Never continuity.
+    ModelClients,
+}
+
+impl PairingKind {
+    pub(crate) fn hello(self) -> &'static [u8] {
+        match self {
+            Self::Phones => PAIR_HELLO,
+            Self::ModelClients => PAIR_MODEL_HELLO,
+        }
+    }
+
+    /// Added to the handshake's prologue, so a pairing whose first frame was swapped on
+    /// the way fails. Empty for phones, whose pairing predates the kinds.
+    fn marker(self) -> &'static [u8] {
+        match self {
+            Self::Phones => b"",
+            Self::ModelClients => b" model",
+        }
+    }
+
+    /// Why a node of this kind refuses the other kind.
+    pub(crate) fn refusal(self) -> &'static str {
+        match self {
+            Self::Phones => {
+                "this is a PR3 computer, not a model server: pair a phone with it in Settings, then Devices"
+            }
+            Self::ModelClients => {
+                "this is a model server: connect to it in Settings, then Models, with a PR3 that can"
+            }
+        }
+    }
+}
 
 fn builder<'a>(pattern: &str) -> Result<Builder<'a>, HybridError> {
     let params = pattern
@@ -53,6 +100,7 @@ fn spake(
     stream: &TcpStream,
     code: &str,
     phone_first: bool,
+    kind: PairingKind,
 ) -> Result<([u8; 32], Vec<u8>), HybridError> {
     let (state, ours) = Spake2::<Ed25519Group>::start_symmetric(
         &Password::new(code.as_bytes()),
@@ -60,6 +108,9 @@ fn spake(
     );
     write_frame(stream, &ours)?;
     let theirs = read_frame(stream)?;
+    if phone_first && let Some(reason) = theirs.strip_prefix(REFUSED) {
+        return Err(HybridError::Refused(clean_reason(reason)));
+    }
     let key = state
         .finish(&theirs)
         .map_err(|e| HybridError::Protocol(format!("pairing: {e:?}")))?;
@@ -73,20 +124,36 @@ fn spake(
         (theirs, ours)
     };
     let mut prologue = PAIR_NOISE.as_bytes().to_vec();
+    prologue.extend_from_slice(kind.marker());
     prologue.extend_from_slice(&first);
     prologue.extend_from_slice(&second);
     Ok((key, prologue))
 }
 
-/// The phone's side of pairing. Returns the node's name and public key.
+/// One line a person can read, from the other device: printable and short.
+fn clean_reason(reason: &[u8]) -> String {
+    let reason: String = String::from_utf8_lossy(reason)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect();
+    match reason.trim() {
+        "" => "the node refused to pair".to_string(),
+        reason => reason.to_string(),
+    }
+}
+
+/// The phone's side of pairing, or a model client's. Returns the node's name and public
+/// key.
 pub(crate) fn pair_as_phone(
     stream: &TcpStream,
     key: &DeviceKey,
     code: &str,
     device: &str,
+    kind: PairingKind,
 ) -> Result<(String, [u8; 32]), HybridError> {
-    write_frame(stream, PAIR_HELLO)?;
-    let (psk, prologue) = spake(stream, code, true)?;
+    write_frame(stream, kind.hello())?;
+    let (psk, prologue) = spake(stream, code, true, kind)?;
     let mut state = builder(PAIR_NOISE)?
         .local_private_key(&key.private)?
         .psk(3, &psk)?
@@ -111,14 +178,15 @@ pub(crate) fn pair_as_phone(
     Ok((clean_name(&paired.1), node_key))
 }
 
-/// The node's side of pairing, after it read [`PAIR_HELLO`]. Returns the phone's name and
+/// The node's side of pairing, after it read `kind`'s hello. Returns the phone's name and
 /// public key, and the channel on which to confirm.
 pub(crate) fn pair_as_node(
     stream: &TcpStream,
     key: &DeviceKey,
     code: &str,
+    kind: PairingKind,
 ) -> Result<(String, [u8; 32], Channel), HybridError> {
-    let (psk, prologue) = spake(stream, code, false)?;
+    let (psk, prologue) = spake(stream, code, false, kind)?;
     let mut state = builder(PAIR_NOISE)?
         .local_private_key(&key.private)?
         .psk(3, &psk)?
@@ -135,6 +203,18 @@ pub(crate) fn pair_as_node(
         phone_key,
         channel,
     ))
+}
+
+/// Answers a pairing of a kind this node does not take with `reason`, after reading the
+/// device's first pairing message: closing with it unread could reset the connection
+/// before the device reads the reason.
+pub(crate) fn refuse_pairing(stream: &TcpStream, reason: &str) -> Result<(), HybridError> {
+    read_frame(stream)?;
+    let mut frame = REFUSED.to_vec();
+    frame.extend_from_slice(reason.as_bytes());
+    write_frame(stream, &frame)?;
+    let _ = stream.shutdown(Shutdown::Write);
+    Ok(())
 }
 
 /// Tells the phone it is stored, with the node's name.
@@ -159,11 +239,13 @@ pub(crate) fn open_session(
         .remote_public_key(node_key)?
         .build_initiator()?;
     write_handshake(stream, &mut state, &[])?;
-    // A node that does not know this phone hangs up instead of answering.
+    // A node that does not know this phone hangs up instead of answering, and so does
+    // one with every connection taken.
     read_handshake(stream, &mut state).map_err(|e| match e {
-        HybridError::Unreachable(_) => {
-            HybridError::Refused("the node does not know this device; pair again".into())
-        }
+        HybridError::Unreachable(_) => HybridError::Refused(
+            "the node hung up: it is busy, or no longer knows this device; pair again if this keeps happening"
+                .into(),
+        ),
         other => other,
     })?;
     Ok(Channel::new(

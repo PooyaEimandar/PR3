@@ -250,13 +250,47 @@ header svg, #attach-file svg, #settings .settings-row svg, .composer-line summar
 .memory-review { border: 1px solid var(--line, #344634); padding: 14px; }
 .memory-candidate { margin: 12px 0; }
 .memory-review h3 { margin-top: 0; }
+.memory-saved p { margin: 0 0 6px; }
+.memory-saved button { margin-inline-end: 8px; }
+/* What a research report kept for later questions (docs RFC-003). */
+.research-kept { margin: 8px 0 0; }
+.research-finding .choices button { margin-inline-end: 8px; }
+/* The task record's line: a tinted box with a label, which a reply's Markdown (a rule,
+   a quote, bold text) cannot draw. */
 .runtime-result {
-  border-top: 1px solid var(--line);
-  padding-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
   margin: 10px 0 0;
+  padding: 6px 10px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
   color: var(--text);
   font-size: 12px;
   white-space: normal;
+}
+
+.runtime-result-label {
+  color: var(--accent);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 11px;
+}
+
+/* Read by screen readers, not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 #composer {
@@ -634,9 +668,8 @@ button.small {
 
 #talk { display: grid; place-items: center; padding: 0; width: 40px; height: 40px; background: transparent; color: var(--muted); }
 
-/* Push-to-talk: held, so no text selection, callouts or scrolling on touch. */
+/* A tap target: no text selection or callouts on touch. */
 #talk {
-  touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
@@ -652,9 +685,18 @@ button.small {
   fill: currentColor;
 }
 
-#talk.listening {
+/* The language PR3 listens in, as a short code; a tap switches to the next one on. */
+#voice-language-switch { display: grid; place-items: center; padding: 0; width: 40px; height: 40px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .04em; }
+#voice-language-switch[hidden] { display: none; }
+#voice-language-switch:disabled { opacity: .48; }
+
+/* On while PR3 is talking with the user; it pulses while PR3 listens. */
+#talk.in-call {
   background: var(--action);
   color: #032108;
+}
+
+#talk.in-call.hearing {
   animation: listening 1.2s ease-in-out infinite;
 }
 
@@ -914,6 +956,14 @@ button.danger {
 #devices .row > button { flex-shrink: 0; white-space: nowrap; }
 #devices .continuity-settings { margin-top: 24px; }
 
+#voice-languages { display: flex; flex-direction: column; gap: 8px; }
+#voice-languages[hidden] { display: none; }
+#speech-pack { display: flex; flex-direction: column; gap: 8px; }
+#speech-pack[hidden], #speech-pack [hidden] { display: none; }
+#voice-language-list { display: flex; flex-direction: column; gap: 6px; }
+#voice-language-list .item { flex-direction: row; flex-wrap: wrap; align-items: center; column-gap: 12px; }
+#voice-language-list .item .meta { flex: 1 1 12em; }
+#voice-language-list .item button { margin-left: auto; }
 #voice-switch { align-self: flex-start; min-height: 42px; display: flex; gap: 8px; align-items: center; padding: 8px; background: transparent; color: var(--muted); border: 0; border-radius: 5px; }
 #voice-switch svg { width: 21px; height: 21px; }
 #voice-switch[aria-pressed="true"] { color: var(--accent); }
@@ -947,3 +997,64 @@ body.ios::before {
 #documents .document-row input[type=checkbox] { flex: none; }
 #file-results .document-row > span { flex: 1; }
 #file-results .document-row > button { flex: none; }
+
+/* The call button sits beside the microphone, and looks like it. */
+#call { display: grid; place-items: center; padding: 0; width: 40px; height: 40px; background: transparent; color: var(--muted); user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+#call svg { width: 20px; height: 20px; fill: currentColor; }
+
+/* A text-like button inside a sentence, such as "Read the licence". */
+button.link { padding: 0; background: transparent; color: var(--accent); font-weight: 600; text-decoration: underline; }
+.licence-dialog { width: min(640px, calc(100vw - 32px)); }
+.licence-dialog pre { max-height: min(60vh, 520px); overflow: auto; margin: 0 0 14px; white-space: pre-wrap; font-size: 12px; color: var(--muted); }
+
+/* A call, over everything: who it is with and for how long at the top, the three
+   round buttons at the bottom. */
+#call-screen {
+  position: fixed; inset: 0; z-index: 20;
+  display: flex; flex-direction: column; align-items: center;
+  padding: calc(env(safe-area-inset-top, 0px) + 16px) calc(env(safe-area-inset-right, 0px) + 16px)
+    calc(env(safe-area-inset-bottom, 0px) + 32px) calc(env(safe-area-inset-left, 0px) + 16px);
+  background: var(--bg); color: var(--text);
+}
+#call-minimize { align-self: flex-end; display: grid; place-items: center; padding: 0; width: 44px; height: 44px; border-radius: 22px; background: transparent; color: var(--text); }
+#call-minimize svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.call-who { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 8vh; text-align: center; }
+.call-avatar {
+  display: grid; place-items: center; width: 112px; height: 112px; border-radius: 50%;
+  background: var(--accent); color: var(--bg); font-size: 30px; font-weight: 800; letter-spacing: -.02em;
+}
+#call-screen.speaking .call-avatar { animation: speaking 1.4s ease-in-out infinite; }
+#call-screen.hearing .call-avatar { box-shadow: 0 0 0 8px color-mix(in srgb, var(--action) 45%, transparent); }
+@keyframes speaking { 50% { box-shadow: 0 0 0 12px color-mix(in srgb, var(--accent) 25%, transparent); } }
+@media (prefers-reduced-motion: reduce) { #call-screen.speaking .call-avatar { animation: none; box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 25%, transparent); } }
+#call-name { margin: 10px 0 0; font-size: 28px; letter-spacing: -.03em; }
+#call-time { margin: 0; font-size: 17px; font-variant-numeric: tabular-nums; color: var(--muted); }
+#call-state { margin: 0; min-height: 1.3em; font-size: 14px; color: var(--muted); }
+#call-caption {
+  flex: 1; width: min(520px, 100%); margin: 24px 0; overflow: auto;
+  font-size: 16px; line-height: 1.45; text-align: center; color: var(--text); overflow-wrap: anywhere;
+}
+.call-buttons { display: flex; justify-content: center; gap: 36px; }
+.call-round {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 0; background: transparent; color: var(--text); font-size: 13px; font-weight: 600;
+}
+.call-round svg {
+  box-sizing: border-box; width: 64px; height: 64px; padding: 18px; border-radius: 50%;
+  background: var(--panel); border: 1px solid var(--line);
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+.call-round[aria-pressed="true"] svg { background: var(--text); color: var(--bg); border-color: var(--text); }
+.call-round .muted-line { display: none; }
+#call-mute[aria-pressed="true"] .muted-line { display: inline; }
+.call-round.end svg { background: #e5383b; border-color: #e5383b; color: #fff; }
+.call-round svg .fill, #call-return svg .fill { fill: currentColor; stroke: none; }
+/* A Mac has one speaker: the choice is a phone's. */
+body.macos #call-speaker { display: none; }
+
+/* The call goes on behind the chat: a bar back to it under the header. */
+#call-return {
+  display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%;
+  padding: 8px 14px; border-radius: 0; background: var(--action); color: #032108; font-variant-numeric: tabular-nums;
+}
+#call-return svg { width: 16px; height: 16px; }

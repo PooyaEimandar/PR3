@@ -197,6 +197,7 @@ fn request(run: &mut Run, v: &Value) -> Result<Value, String> {
                     session: pr3_core::SessionId(1),
                     utterance: String::new(),
                     earlier: Vec::new(),
+                    read_untrusted: false,
                 },
             );
             let success = result.result.is_ok();

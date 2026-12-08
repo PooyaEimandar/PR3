@@ -2,11 +2,12 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <!-- An app, not a web page: a pinch or double tap does not zoom it, which would leave
-         it wider than the screen. -->
-    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <!-- Pinch to zoom stays: people who need larger text use it. Inputs are 16px or
+         more, so iOS does not zoom by itself when one takes focus. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>PR3</title>
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="tool-visual.css" />
     <!-- Compiled from src/main.ts (npm run build). -->
     <script type="module" src="main.js"></script>
   </head>
@@ -64,9 +65,47 @@
         </button>
         <p id="voice-unavailable" class="meta" hidden></p>
         <label id="voice-language" class="field" hidden>
-          <span class="meta">Language of voice notes and spoken replies</span>
-          <select aria-label="Voice language"></select>
+          <span class="meta">PR3 listens in</span>
+          <select aria-label="Listening language"></select>
         </label>
+        <section id="voice-languages" aria-labelledby="voice-languages-title" hidden>
+          <h3 id="voice-languages-title">Your languages</h3>
+          <p class="meta">PR3 listens in one language at a time; with two or more on, the button beside the microphone switches between them. Each reply is spoken by a voice for the language it is written in.</p>
+          <div id="voice-language-list"></div>
+          <label class="field">
+            <span class="meta">Add a language</span>
+            <select id="voice-language-add" aria-label="Add a language"></select>
+          </label>
+        </section>
+        <section id="speech-pack" aria-labelledby="speech-pack-title" hidden>
+          <h3 id="speech-pack-title">Speech pack</h3>
+          <p class="meta">PR3's own speech recognition hears 30 languages on this device, among them Persian and Arabic, wherever the device's own does not. What you say is turned into text on this device and never kept.</p>
+          <p id="speech-pack-state" class="meta"></p>
+          <progress id="speech-pack-progress" hidden></progress>
+          <p id="speech-pack-error" class="error-text" hidden></p>
+          <div id="speech-pack-choices" class="choices"></div>
+        </section>
+        <section id="calls" aria-labelledby="calls-title" hidden>
+          <h3 id="calls-title">Calls</h3>
+          <p class="meta">The call button beside the microphone opens a call: PR3 hears you and answers in its own voice, with LFM3-Omni, a speech model that runs on this device. A call is for talking: PR3 uses no tools, documents or memory in one. What you say and what PR3 answers are written into the chat; the audio is never kept.</p>
+          <p id="calls-unavailable" class="meta" hidden></p>
+          <p id="calls-state" class="meta"></p>
+          <progress id="calls-progress" hidden></progress>
+          <p id="calls-error" class="error-text" hidden></p>
+          <div id="calls-choices" class="choices"></div>
+          <p class="meta">LFM3-Omni is Liquid AI's, under the LFM Open License v1.0: free to use, except for commercial use by a company that, with its affiliates, makes US$10 million or more a year. <button type="button" id="calls-licence" class="link">Read the licence</button></p>
+          <label class="field">
+            <span class="meta">Calls speak</span>
+            <select id="call-language" aria-label="The language of calls"></select>
+          </label>
+          <label class="field">
+            <span class="meta">PR3's voice</span>
+            <select id="call-voice" aria-label="PR3's voice in calls">
+              <option value="female">Female</option>
+              <option value="male">Male</option>
+            </select>
+          </label>
+        </section>
       </div>
       <div id="memory" class="pane" hidden></div>
       <div id="devices" class="pane" hidden></div>
@@ -121,7 +160,49 @@
         </div>
       </form>
     </dialog>
-    <main id="log" aria-live="polite"></main>
+    <dialog id="licence-dialog" class="confirm-dialog licence-dialog" aria-labelledby="licence-title">
+      <form method="dialog">
+        <h2 id="licence-title">LFM Open License v1.0</h2>
+        <pre id="licence-text" tabindex="0"></pre>
+        <div class="choices">
+          <button type="submit" value="close" autofocus>Close</button>
+        </div>
+      </form>
+    </dialog>
+    <!-- A call with PR3 (voice_call.rs), over everything while it is open. -->
+    <section id="call-screen" role="dialog" aria-modal="true" aria-labelledby="call-name" aria-describedby="call-state" hidden>
+      <button type="button" id="call-minimize" aria-label="Back to the chat; the call goes on" title="Back to the chat">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>
+      </button>
+      <div class="call-who">
+        <div class="call-avatar" aria-hidden="true">PR3</div>
+        <h2 id="call-name">PR3</h2>
+        <p id="call-time">Connecting…</p>
+        <p id="call-state" role="status"></p>
+      </div>
+      <p id="call-caption" dir="auto"></p>
+      <div class="call-buttons">
+        <button type="button" id="call-speaker" class="call-round" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+          <span>Speaker</span>
+        </button>
+        <button type="button" id="call-end" class="call-round end">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M12 9.5c-2.6 0-5.1.6-7.3 1.8a1.6 1.6 0 0 0-.8 1.6l.3 2a1.2 1.2 0 0 0 1.5 1l2.8-.8a1.2 1.2 0 0 0 .9-1.1v-1.4a12 12 0 0 1 5.2 0V14a1.2 1.2 0 0 0 .9 1.1l2.8.8a1.2 1.2 0 0 0 1.5-1l.3-2a1.6 1.6 0 0 0-.8-1.6A15.3 15.3 0 0 0 12 9.5z"/></svg>
+          <span>End</span>
+        </button>
+        <button type="button" id="call-mute" class="call-round" aria-pressed="false">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zM18 11a6 6 0 0 1-12 0M12 17v4"/><path class="muted-line" d="M4 4l16 16"/></svg>
+          <span>Mute</span>
+        </button>
+      </div>
+    </section>
+    <!-- While a call goes on behind the chat: back to it. -->
+    <button type="button" id="call-return" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1z"/></svg>
+      <span>Call with PR3</span> <span id="call-return-time"></span>
+    </button>
+    <main id="log" aria-label="Conversation"></main>
+    <p id="announcer" class="visually-hidden" role="status" aria-atomic="true"></p>
     <form id="composer" autocomplete="off">
       <div id="attachments" class="file-chips" aria-live="polite"></div>
       <div id="attach-status" class="meta" role="status"></div>
@@ -146,8 +227,12 @@
           </div>
         </details>
         <input id="text" type="text" placeholder="Ask PR3…" aria-label="Message" />
-        <button id="talk" type="button" aria-label="Hold to talk" title="Hold to talk and let go to send, or tap to talk and tap again to send" hidden>
+        <button id="voice-language-switch" type="button" aria-label="Switch the language PR3 listens in" hidden></button>
+        <button id="talk" type="button" aria-label="Talk with PR3" title="Talk with PR3: it answers aloud and listens again, until you tap here" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/></svg>
+        </button>
+        <button id="call" type="button" aria-label="Call PR3" title="Call PR3: talk out loud, and PR3 answers in its own voice" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 10.8a15.1 15.1 0 0 0 6.6 6.6l2.2-2.2a1 1 0 0 1 1-.25 11.4 11.4 0 0 0 3.6.57 1 1 0 0 1 1 1V20a1 1 0 0 1-1 1A17 17 0 0 1 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.45.57 3.57a1 1 0 0 1-.25 1z"/></svg>
         </button>
         <button type="submit" aria-label="Send" title="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
         <button id="stop-task" type="button" class="secondary" hidden>Stop</button>

@@ -71,6 +71,10 @@ impl Channel {
 
     pub(crate) fn send<T: Serialize>(&self, message: &T) -> io::Result<()> {
         let bytes = encode(message);
+        // The other side would read all of it before refusing it.
+        if bytes.len() > MAX_MESSAGE_BYTES {
+            return Err(invalid("message too large"));
+        }
         let _whole = self
             .sending
             .lock()

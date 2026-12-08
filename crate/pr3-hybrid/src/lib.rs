@@ -14,6 +14,11 @@
 //! - **Roles.** The node only generates: the phone keeps the conversation, its memory,
 //!   its tools and the trusted side, so a node can propose an action but never approve
 //!   or run one. When the node cannot be reached, the phone answers on its own.
+//! - **Model servers.** A model server (`pr3-node`) is a node of another kind: phones and
+//!   computers connect to it to use its model, with a pairing of its own that a PR3
+//!   computer refuses and that it refuses from a phone pairing the old way. It completes
+//!   chats the device has already shaped, adds no instructions of its own, and never
+//!   takes continuity.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_macros))] // tests may assert (clippy.toml)
@@ -27,9 +32,10 @@ mod pairing;
 use std::fmt;
 use std::io;
 
-pub use client::{NodeClient, pair};
-pub use keys::{DeviceKey, Peer};
+pub use client::{NodeClient, NodeInfo, pair, pair_model};
+pub use keys::{DeviceKey, Peer, load_peers, save_peers};
 pub use node::{Continuity, Generator, Node, PairingCode};
+pub use pairing::PairingKind;
 
 /// The port a node listens on unless configured otherwise.
 pub const DEFAULT_PORT: u16 = 7313;
@@ -47,6 +53,8 @@ pub enum HybridError {
     NodeFailed(String),
     /// The request was cancelled.
     Cancelled,
+    /// The request is larger than one protocol message; it was not sent.
+    TooLarge,
 }
 
 impl fmt::Display for HybridError {
@@ -57,6 +65,7 @@ impl fmt::Display for HybridError {
             Self::Protocol(why) => write!(f, "protocol error: {why}"),
             Self::NodeFailed(why) => write!(f, "the node failed: {why}"),
             Self::Cancelled => f.write_str("cancelled"),
+            Self::TooLarge => f.write_str("the request is too large to send to the node"),
         }
     }
 }

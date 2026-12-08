@@ -20,7 +20,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; style-src 'self'; img-src 'self' data:"
+      "csp": "default-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; style-src 'self'; img-src 'self' data:; object-src 'none'; worker-src 'none'; frame-src pr3-canvas: http://pr3-canvas.localhost https://pr3-canvas.localhost; base-uri 'none'; form-action 'none'"
     }
   },
   "bundle": {

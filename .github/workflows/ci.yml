@@ -68,8 +68,30 @@ jobs:
       - if: runner.os == 'macOS'
         run: cargo fmt --all --check
       - if: runner.os == 'macOS'
+        name: Verify the native and browser tool asset against its Rust source
+        run: python3 script/build-wasm-tool.py --check
+      - if: runner.os == 'macOS'
         name: The trusted side does not depend on the agent side
         run: script/check-trusted-side.sh
+      - if: runner.os == 'macOS'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+      - if: runner.os == 'macOS'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'macOS'
+        uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - if: runner.os == 'macOS'
+        name: Build PR3 for the browser and exercise the app in Chrome
+        working-directory: app/pr3-web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm test
       - if: runner.os == 'macOS'
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
@@ -101,6 +123,10 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+      - name: Exercise the packaged Wasm tool in Chrome
+        run: |
+          npm run build
+          node --test ../../crate/pr3-tool/test/wasm-browser.mjs
 
   audit:
     runs-on: ubuntu-latest
@@ -154,8 +180,10 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: bench/agentdojo/requirements.txt
-      - run: python -m pip install -r bench/agentdojo/requirements.txt
+          cache-dependency-path: |
+            bench/agentdojo/requirements.txt
+            bench/documents/requirements-test.txt
+      - run: python -m pip install -r bench/agentdojo/requirements.txt -r bench/documents/requirements-test.txt
       - name: Approver, scoring and resume identity
         run: python -m unittest discover test
         working-directory: bench/agentdojo

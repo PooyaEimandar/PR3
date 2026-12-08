@@ -327,10 +327,6 @@ impl<'c> TraceView<'c> {
         self.trace.outcome
     }
 
-    pub fn step_count(&self) -> usize {
-        self.trace.steps.len()
-    }
-
     fn s(&self, span: Span) -> &'c str {
         self.trace.str(span)
     }

@@ -55,6 +55,7 @@ fuzz/coverage/
 # The app's webview scripts, compiled from app/pr3-app/src (npm run build), and their
 # compiler
 /app/pr3-app/ui/*.js
+/app/pr3-app/ui/key-maze.txt
 node_modules/
 
 bench/documents/result/

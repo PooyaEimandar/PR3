@@ -13,21 +13,48 @@ workspace = true
 
 [dependencies]
 pr3-memory.workspace = true
+pr3-prompt.workspace = true
 serde_json = { workspace = true, features = ["std"] }
-# Pinned exactly: upgrades are deliberate, with a conformance run (docs Sec. 4.3).
-llama-cpp-2 = { version = "=0.1.160", default-features = false }
+# Pinned exactly: upgrades are deliberate, with a conformance run (docs Sec. 4.3). The
+# commit (0.1.162, llama.cpp v0.9.0) is the first with LFM3-Omni's speech generation;
+# crates.io has no release with it yet.
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "d94c59486926bfbaa2e7ebfcf142fcfc3be24ede", default-features = false }
+
+# For `voice` only: llama.cpp's speech generation, which `llama-cpp-2` does not wrap yet.
+llama-cpp-sys-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "d94c59486926bfbaa2e7ebfcf142fcfc3be24ede", optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
-llama-cpp-2 = { version = "=0.1.160", default-features = false, features = ["metal"] }
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "d94c59486926bfbaa2e7ebfcf142fcfc3be24ede", default-features = false, features = ["metal"] }
 
 # Static libc++ on Android: nothing extra to package into the APK.
 [target.'cfg(target_os = "android")'.dependencies]
-llama-cpp-2 = { version = "=0.1.160", default-features = false, features = ["android-static-stdcxx"] }
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "d94c59486926bfbaa2e7ebfcf142fcfc3be24ede", default-features = false, features = ["android-static-stdcxx"] }
+
+[features]
+# Qwen3-ASR speech to text through llama.cpp's multimodal library (`Transcriber`).
+audio = ["llama-cpp-2/mtmd"]
+# Calls: voice to voice with LFM3-Omni (`voice::VoiceChat`).
+voice = ["audio", "dep:llama-cpp-sys-2", "llama-cpp-sys-2/mtmd"]
+# Calls on an Android phone's GPU, for timing trials only (example `call_timing`); the app
+# does not use them. Vulkan needs its C++ headers, glslc and SPIRV-Headers on the build
+# machine; OpenCL needs its headers and the phone's libOpenCL.so to link against.
+vulkan = ["voice", "llama-cpp-sys-2/vulkan"]
+opencl = ["voice", "llama-cpp-sys-2/opencl"]
 
 # Folders are named in the singular, so Cargo is told where the example and tests are.
 [[example]]
 name = "chat"
 path = "example/chat.rs"
+
+[[example]]
+name = "voice"
+path = "example/voice.rs"
+required-features = ["voice"]
+
+[[example]]
+name = "call_timing"
+path = "example/call_timing.rs"
+required-features = ["voice"]
 
 [[test]]
 name = "kv_reuse"
@@ -40,3 +67,13 @@ path = "test/qwen_tools.rs"
 [[test]]
 name = "answer_injection"
 path = "test/answer_injection.rs"
+
+[[test]]
+name = "asr"
+path = "test/asr.rs"
+required-features = ["audio"]
+
+[[test]]
+name = "voice"
+path = "test/voice.rs"
+required-features = ["voice"]

@@ -14,6 +14,11 @@
 
 #[cfg(target_vendor = "apple")]
 mod apple;
+mod call;
+mod pack;
+
+pub use call::{Call, CallEvent, OnCall, Reply, SPOKEN_RATE, Said, Speaker, Talker};
+pub use pack::{LONGEST, Microphone, PackRecognizer, SAMPLE_RATE, Transcribe};
 
 use std::fmt;
 
@@ -45,14 +50,31 @@ pub trait Recognizer: Send + Sync {
 
     /// The language it recognizes, as a BCP 47 tag such as `en-US`.
     fn locale(&self) -> &str;
+
+    /// Opens a call: until [`end_call`](Self::end_call), the microphone and the voice
+    /// share one audio path that cancels the voice's echo, so a listening session
+    /// started during the call hears the user while PR3 speaks. Returns whether it
+    /// does; where it cannot, the caller listens only while nothing is spoken.
+    fn begin_call(&self) -> bool {
+        false
+    }
+
+    /// Ends the call, releasing the microphone and the speaker.
+    fn end_call(&self) {}
 }
 
 pub trait Voice: Send + Sync {
-    /// Speaks `text` with an on-device voice, interrupting anything still being
-    /// spoken. Returns once speaking has started.
-    fn speak(&self, text: &str) -> Result<(), SpeechError>;
+    /// Speaks `text` with an on-device voice for `locale` (a BCP 47 tag; `None` for
+    /// this voice's own language): interrupting anything still being spoken, or with
+    /// `queue` after it, as the next sentence of a reply that is still being written.
+    /// Returns once speaking has started; fails where no on-device voice speaks that
+    /// language, rather than read it with another language's voice.
+    fn say(&self, text: &str, locale: Option<&str>, queue: bool) -> Result<(), SpeechError>;
 
-    /// Stops speaking at once.
+    /// Whether anything is still being spoken or waits to be.
+    fn speaking(&self) -> bool;
+
+    /// Stops speaking at once, dropping what waits to be spoken.
     fn stop(&self);
 }
 
@@ -129,6 +151,46 @@ pub fn platform_languages() -> Vec<String> {
     #[cfg(not(target_vendor = "apple"))]
     {
         Vec::new()
+    }
+}
+
+/// The languages this device has an on-device voice for, as BCP 47 tags such as
+/// `ar-001`, sorted. Empty where none can be listed here; Android's list comes from
+/// the app's plugin.
+pub fn platform_voices() -> Vec<String> {
+    #[cfg(target_vendor = "apple")]
+    {
+        apple::voices()
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        Vec::new()
+    }
+}
+
+/// This device's raw microphone, for the speech pack; `None` where it cannot be reached
+/// here (Android's comes from the app's plugin).
+pub fn platform_microphone() -> Option<std::sync::Arc<dyn Microphone>> {
+    #[cfg(target_vendor = "apple")]
+    {
+        Some(std::sync::Arc::new(apple::AppleMicrophone))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        None
+    }
+}
+
+/// This device's speaker for a call's own voice, played through the call's audio path
+/// so its echo is cancelled; `None` where it cannot be reached here.
+pub fn platform_speaker() -> Option<std::sync::Arc<dyn Speaker>> {
+    #[cfg(target_vendor = "apple")]
+    {
+        Some(std::sync::Arc::new(apple::AppleSpeaker))
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        None
     }
 }
 

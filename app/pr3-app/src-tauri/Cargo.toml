@@ -19,9 +19,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 research-audit = []
-# Explicit opt-in, debug builds only. Never part of a distributed app.
-legacy-email-bench = ["pr3-tool/legacy-email-bench"]
-e2e = ["dep:tauri-plugin-wdio-webdriver"]
+wasm-maze-test = ["pr3-tool/wasm-maze-test"]
+e2e = ["dep:tauri-plugin-wdio-webdriver", "wasm-maze-test"]
 
 [[bin]]
 name = "pr3-e2e"
@@ -38,7 +37,8 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2-z
 roxmltree = "0.20"
 base64 = "0.22"
 pr3-core = { workspace = true, features = ["std"] }
-pr3-llamacpp = { path = "../../../crate/pr3-llamacpp" }
+# `voice`: calls with LFM3-Omni (voice_call.rs); Android compiles it but offers no calls.
+pr3-llamacpp = { path = "../../../crate/pr3-llamacpp", features = ["audio", "voice"] }
 pr3-memory = { workspace = true, features = ["std"] }
 pr3-memory-sqlite = { path = "../../../crate/pr3-memory-sqlite" }
 pr3-tool = { path = "../../../crate/pr3-tool" }
@@ -46,7 +46,6 @@ pr3-vault = { path = "../../../crate/pr3-vault" }
 pr3-speech = { path = "../../../crate/pr3-speech" }
 pr3-hybrid = { path = "../../../crate/pr3-hybrid" }
 pr3-protocol = { workspace = true, features = ["std"] }
-getrandom = "0.3"
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 tauri = { version = "2", features = [] }

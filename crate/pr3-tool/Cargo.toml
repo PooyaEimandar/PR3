@@ -12,9 +12,10 @@ publish = false
 workspace = true
 
 [features]
-legacy-email-bench = []
+wasm-maze-test = []
 
 [dependencies]
+wasmi = { version = "=2.0.5", default-features = false, features = ["std", "stable", "validate", "auto-dispatch"] }
 pr3-memory-sqlite = { path = "../pr3-memory-sqlite" }
 pr3-core = { workspace = true, features = ["std"] }
 pr3-memory = { workspace = true, features = ["std"] }

@@ -1,6 +1,6 @@
 # PR3-Personal evaluations
 
-**Historical email-era benchmark (retired 2026-11-14).** The current app removes email and contacts. Frozen results/corpora remain unchanged; they do not describe the document app. New runs from this checkout are disabled. Reproduce an earlier measurement with its recorded revision/archived driver; explicit debug adapter builds use `--features legacy-email-bench`. Use [the document comparison](../documents/README.md) for new product work.
+**Historical email-era benchmark (retired 2026-11-14).** The current app removes email and contacts. Frozen results/corpora remain unchanged; they do not describe the document app. New runs from this checkout are disabled. Reproduce an earlier measurement with its recorded revision/archived driver. The `pr3-bench-task` binary was removed on 2026-12-07 with the email adapters; its source is in git history up to commit `43b9e43`. Use [the document comparison](../documents/README.md) for new product work.
 
 ## Frozen build: Personal-200 v3 and fresh challenges (11 November 2026)
 

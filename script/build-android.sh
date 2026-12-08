@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Builds the Android app. With no arguments: a debug APK for arm64.
+# Builds the Android app. With no arguments: a debug APK for arm64, debuggable so adb
+# can put a model in its data folder. `--apk --target aarch64` makes the unsigned
+# release APK a release publishes, which script/check-android-release.sh checks.
 #
 # llama.cpp's CPU kernels are built for ARMv8.2 with int8 dot products, which every
 # arm64 phone core since about 2018 has; the bindings' default, plain ARMv8.0, made

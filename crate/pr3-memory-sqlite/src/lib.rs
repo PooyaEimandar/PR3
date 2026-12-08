@@ -225,11 +225,15 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE documents ADD COLUMN file_sha256 BLOB CHECK(length(file_sha256)=32);
      CREATE INDEX documents_name_hash ON documents(name,file_sha256);
      UPDATE document_files SET stamp='' WHERE document IS NOT NULL;",
+    // v14: whether the user's words were spoken (on a call) rather than typed, so the
+    // memory panel can show which memories to audit. Older sources were typed.
+    "ALTER TABLE sources ADD COLUMN spoken INTEGER NOT NULL DEFAULT 0;",
+    research::FINDINGS_MIGRATION,
 ];
 
 const COLUMNS: &str = "m.id, m.text, m.status, m.principal, m.created_at, m.valid_at,
     m.confidence, m.privacy, m.consent, m.retain_until, m.supersedes,
-    s.kind, s.session, s.excerpt";
+    s.kind, s.session, s.excerpt, s.spoken";
 
 /// Recalled: not forgotten, not corrected, not past retention (`?now` is bound).
 const LIVE: &str = "m.deleted_at IS NULL AND m.superseded_by IS NULL
@@ -443,6 +447,29 @@ impl MemoryStore for SqliteMemory {
         text: &str,
         at: Timestamp,
     ) -> Result<MemoryId, MemoryError> {
+        self.correct_from(id, text, Source::User, None, at)
+    }
+
+    fn mark_spoken(&mut self, id: MemoryId) -> Result<bool, MemoryError> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE sources SET spoken = 1 WHERE kind = 'conversation'
+                 AND id = (SELECT source_id FROM memories WHERE id = ?1)",
+                params![id.0],
+            )
+            .map_err(error)?;
+        Ok(changed > 0)
+    }
+
+    fn correct_from(
+        &mut self,
+        id: MemoryId,
+        text: &str,
+        source: Source,
+        retention: Option<Retention>,
+        at: Timestamp,
+    ) -> Result<MemoryId, MemoryError> {
         let text = text.trim();
         if text.is_empty() {
             return Err(MemoryError("a correction needs text".to_string()));
@@ -469,10 +496,11 @@ impl MemoryStore for SqliteMemory {
             return Err(MemoryError("that memory has expired".to_string()));
         }
         let provenance = Provenance {
+            source,
             principal: old.provenance.principal,
             privacy: old.provenance.privacy,
             consent: old.provenance.consent,
-            retention: old.provenance.retention,
+            retention: retention.unwrap_or(old.provenance.retention),
             ..Provenance::from_user(at)
         };
         let tx = self.conn.transaction().map_err(error)?;
@@ -608,13 +636,18 @@ fn insert(
     p: &Provenance,
     supersedes: Option<MemoryId>,
 ) -> Result<i64, MemoryError> {
-    let (kind, session, excerpt) = match &p.source {
-        Source::Conversation { session, excerpt } => (
+    let (kind, session, excerpt, spoken) = match &p.source {
+        Source::Conversation {
+            session,
+            excerpt,
+            spoken,
+        } => (
             "conversation",
             Some(i64::try_from(session.0).map_err(|_| MemoryError("bad session".into()))?),
             Some(excerpt.as_str()),
+            *spoken,
         ),
-        Source::User => ("user", None, None),
+        Source::User => ("user", None, None, false),
     };
     // Memories from the same turn share one source row, so forgetting one of them can
     // tell whether the user's words are still needed.
@@ -631,12 +664,26 @@ fn insert(
         _ => None,
     };
     let source_id = match shared {
-        Some(id) => id,
+        // Typed words leave `spoken` at its default, so writing works on every schema.
+        Some(id) => {
+            if spoken {
+                tx.execute("UPDATE sources SET spoken = 1 WHERE id = ?1", params![id])
+                    .map_err(error)?;
+            }
+            id
+        }
         None => {
-            tx.execute(
-                "INSERT INTO sources(kind, session, excerpt) VALUES (?1, ?2, ?3)",
-                params![kind, session, excerpt],
-            )
+            if spoken {
+                tx.execute(
+                    "INSERT INTO sources(kind, session, excerpt, spoken) VALUES (?1, ?2, ?3, 1)",
+                    params![kind, session, excerpt],
+                )
+            } else {
+                tx.execute(
+                    "INSERT INTO sources(kind, session, excerpt) VALUES (?1, ?2, ?3)",
+                    params![kind, session, excerpt],
+                )
+            }
             .map_err(error)?;
             tx.last_insert_rowid()
         }
@@ -679,6 +726,7 @@ fn memory(r: &Row<'_>) -> rusqlite::Result<Memory> {
         "conversation" => Source::Conversation {
             session: SessionId(r.get::<_, Option<i64>>(12)?.map_or(0, unsigned)),
             excerpt: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
+            spoken: r.get::<_, i64>(14)? != 0,
         },
         _ => Source::User,
     };
@@ -1168,6 +1216,35 @@ mod tests {
         // The old version still exists for inspection, it is just not recalled.
         assert!(m.get(old).unwrap().is_some());
         assert!(m.correct(MemoryId(999), "x", NOW).is_err());
+    }
+
+    #[test]
+    fn a_correction_in_the_users_words_keeps_them_and_a_call_is_marked() {
+        let mut m = store();
+        let old = m.remember(proposed("Ryan is PR3's sibling.")).unwrap();
+        m.confirm(old, NOW).unwrap();
+        let told = m.remember(proposed("Ryan is the user's son.")).unwrap();
+        assert!(m.mark_spoken(told).unwrap());
+        let spoken = m.get(told).unwrap().unwrap().provenance.source;
+        assert!(matches!(spoken, Source::Conversation { spoken: true, .. }));
+        let new = m
+            .correct_from(old, "Ryan is the user's son.", spoken.clone(), None, NOW)
+            .unwrap();
+        let correction = m.get(new).unwrap().unwrap();
+        assert_eq!(correction.status, Status::Confirmed);
+        assert_eq!(correction.supersedes, Some(old));
+        assert_eq!(correction.provenance.source, spoken);
+        // The same-text proposal is superseded too: one live memory remains.
+        assert_eq!(
+            texts(&m.recent(10, NOW).unwrap()),
+            ["Ryan is the user's son."]
+        );
+        // Only words from a conversation can be marked as said aloud.
+        let typed = m
+            .correct(new, "Ryan Eimandar is the user's son.", NOW)
+            .unwrap();
+        assert!(!m.mark_spoken(typed).unwrap());
+        assert!(!m.mark_spoken(MemoryId(999)).unwrap());
     }
 
     #[test]

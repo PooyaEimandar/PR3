@@ -10,13 +10,16 @@
 #![cfg_attr(test, allow(clippy::disallowed_macros))] // tests may assert (clippy.toml)
 
 pub mod calculator;
+pub mod canvas;
 pub mod clock;
 pub mod documents;
-#[cfg(feature = "legacy-email-bench")]
-pub mod mail;
+#[cfg(all(feature = "wasm-maze-test", debug_assertions))]
+#[path = "../test/key-maze/tool.rs"]
+mod maze_test;
 pub mod memory;
 pub mod research;
 pub mod research_scope;
+mod wasm;
 pub mod web;
 
 use pr3_core::{SessionId, Timestamp, ToolSpec};
@@ -36,6 +39,10 @@ pub struct ToolContext {
     /// What the user wrote earlier in this task, oldest first, in their own words: never
     /// notes, replies or tool output.
     pub earlier: Vec<String>,
+    /// Whether what the model reads holds text from outside the user's control, such as
+    /// a web page (the core's `untrusted_calls`). A tool that records something on the
+    /// user's behalf must not then take the model's words for the user's.
+    pub read_untrusted: bool,
 }
 
 /// A tool's text and the origins supplied by its host, separately from that text.
@@ -70,7 +77,14 @@ pub trait Tool: Send + Sync {
 
 /// The tools every PR3 host offers.
 pub fn builtin() -> Vec<Box<dyn Tool>> {
-    vec![Box::new(Calculator), Box::new(Clock)]
+    vec![
+        Box::new(Calculator),
+        Box::new(Clock),
+        Box::new(ParticleSimulation),
+        Box::new(canvas::CanvasApp),
+        #[cfg(all(feature = "wasm-maze-test", debug_assertions))]
+        Box::new(maze_test::Maze),
+    ]
 }
 
 pub struct Calculator;
@@ -94,9 +108,46 @@ impl Tool for Calculator {
             .get("expression")
             .and_then(Value::as_str)
             .ok_or("missing 'expression'")?;
-        calculator::evaluate(expression)
-            .map(calculator::format_number)
-            .map_err(|e| e.to_string())
+        wasm::calculate(expression)
+    }
+}
+
+pub struct ParticleSimulation;
+
+impl ParticleSimulation {
+    pub const NAME: &str = "simulate_particles";
+
+    /// Two requests with the same effective seed describe the same scene.
+    pub fn seed(arguments: &Map<String, Value>) -> Result<u16, &'static str> {
+        if arguments.keys().any(|k| k != "seed" && k != "play")
+            || arguments.get("play").is_some_and(|v| !v.is_boolean())
+        {
+            return Err("expected an optional integer seed and boolean play");
+        }
+        match arguments.get("seed") {
+            None => Ok(42),
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or("seed must be an integer from 0 to 65535"),
+        }
+    }
+}
+
+impl Tool for ParticleSimulation {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: Self::NAME.into(),
+            description: "Show an interactive particle simulation in chat. On success PR3 displays the returned scene with Play and Full screen controls. The seed selects three fixed orbital vortices. Set play to true only when asked to animate. The guest supplies starting conditions only. It does not compute forces, collisions or elapsed outcomes.".into(),
+            parameters: r#"{"type":"object","properties":{"seed":{"type":"integer","description":"Scene seed from 0 to 65535 (default 42)"},"play":{"type":"boolean","description":"Start playback in the live chat card when requested"}}}"#.into(),
+            requires_confirmation: false,
+            untrusted_output: false,
+            required_capabilities: Vec::new(),
+        }
+    }
+
+    fn run(&self, arguments: &Map<String, Value>, _: &ToolContext) -> Result<String, String> {
+        wasm::particle_scene(Self::seed(arguments)?)
     }
 }
 
@@ -144,6 +195,7 @@ mod tests {
             session: SessionId(1),
             utterance: String::new(),
             earlier: Vec::new(),
+            read_untrusted: false,
         };
         assert_eq!(Calculator.run(&args, &ctx), Ok("7006652".to_string()));
     }

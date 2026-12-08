@@ -1,5 +1,4 @@
-//! Conservative full-name disambiguation for simple English "Who is ...?"
-//! requests. This is neither entity resolution nor proof that a page is truthful.
+//! Conservative full-name disambiguation for English and Persian identity lookups. This is neither entity resolution nor proof that a page is truthful.
 use pr3_memory_sqlite::research::Evidence;
 
 fn words(text: &str) -> Vec<String> {
@@ -36,6 +35,38 @@ pub(super) fn persian_name(text: &str) -> Option<String> {
             })
         }))
     .then(|| parts.join(" "))
+}
+
+/// Only a standalone full-name lookup qualifies for automatic web discovery.
+/// Personal-context questions and requests with additional instructions keep normal routing.
+pub fn lookup_name(text: &str) -> Option<String> {
+    let question = super::command(text).map_or(text, |(topic, _)| topic).trim();
+    if let Some(name) = persian_name(question) {
+        return Some(name);
+    }
+    let words = question
+        .trim_end_matches('?')
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let [who, is, name @ ..] = words.as_slice() else {
+        return None;
+    };
+    if !who.eq_ignore_ascii_case("who")
+        || !is.eq_ignore_ascii_case("is")
+        || !name.iter().all(|word| {
+            word.starts_with(char::is_uppercase)
+                && word
+                    .chars()
+                    .all(|c| c.is_alphabetic() || matches!(c, '-' | '\'' | '’'))
+                && !matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "my" | "our" | "your" | "his" | "her" | "their"
+                )
+        })
+    {
+        return None;
+    }
+    subject(question)
 }
 
 pub(super) fn subject(request: &str) -> Option<String> {

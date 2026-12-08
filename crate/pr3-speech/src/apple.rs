@@ -13,19 +13,29 @@ use std::thread::JoinHandle;
 
 use serde_json::Value;
 
-use crate::{Heard, OnHeard, Recognizer, SpeechError, Voice};
+use crate::{Heard, Microphone, OnHeard, Recognizer, SAMPLE_RATE, Speaker, SpeechError, Voice};
 
 unsafe extern "C" {
     fn pr3_speech_free(text: *mut c_char);
     fn pr3_speech_open(locale: *const c_char) -> *mut c_char;
     fn pr3_speech_languages() -> *mut c_char;
+    fn pr3_speech_voices() -> *mut c_char;
     fn pr3_speech_authorize() -> *mut c_char;
     fn pr3_speech_start() -> *mut c_char;
     fn pr3_speech_next(timeout_ms: isize) -> *mut c_char;
     fn pr3_speech_stop();
     fn pr3_speech_cancel();
-    fn pr3_speech_speak(text: *const c_char, locale: *const c_char) -> *mut c_char;
+    fn pr3_speech_speak(text: *const c_char, locale: *const c_char, queue: i32) -> *mut c_char;
+    fn pr3_speech_speaking() -> i32;
     fn pr3_speech_stop_speaking();
+    fn pr3_speech_call_begin() -> *mut c_char;
+    fn pr3_speech_call_end();
+    fn pr3_speech_microphone() -> *mut c_char;
+    fn pr3_speech_capture_start() -> *mut c_char;
+    fn pr3_speech_capture_read(timeout_ms: isize, into: *mut f32, capacity: isize) -> isize;
+    fn pr3_speech_capture_stop();
+    fn pr3_speech_call_play(samples: *const f32, count: isize) -> i32;
+    fn pr3_speech_call_loudspeaker(on: i32) -> i32;
 }
 
 /// How long one wait for the next event lasts.
@@ -72,7 +82,17 @@ fn c_string(text: &str) -> CString {
 /// The languages with an on-device model here, as BCP 47 tags.
 pub(crate) fn languages() -> Vec<String> {
     // SAFETY: takes nothing and returns a reply that `take` frees.
-    let reply = take(unsafe { pr3_speech_languages() });
+    tags(&take(unsafe { pr3_speech_languages() }))
+}
+
+/// The languages of the on-device voices, as BCP 47 tags; needs no permission.
+pub(crate) fn voices() -> Vec<String> {
+    // SAFETY: takes nothing and returns a reply that `take` frees.
+    tags(&take(unsafe { pr3_speech_voices() }))
+}
+
+/// The `ok` list of tags in a reply.
+fn tags(reply: &Value) -> Vec<String> {
     reply
         .get("ok")
         .and_then(Value::as_array)
@@ -83,6 +103,23 @@ pub(crate) fn languages() -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Opens a call's shared engine: true where the system takes PR3's voice out of what the
+/// microphone hears. Without it a call still runs, listening only while nothing is said,
+/// so why is logged: the user sees only that talking over PR3 does nothing.
+fn call_begin() -> bool {
+    // SAFETY: takes nothing and returns a reply that `take` frees.
+    let reply = take(unsafe { pr3_speech_call_begin() });
+    let cancels = reply.get("ok").and_then(Value::as_bool);
+    if cancels != Some(true) {
+        let why = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("the system offers no voice processing here");
+        eprintln!("PR3: a call without echo cancellation: {why}");
+    }
+    cancels.unwrap_or(false)
 }
 
 pub(crate) struct AppleRecognizer {
@@ -173,6 +210,94 @@ impl Recognizer for AppleRecognizer {
     fn locale(&self) -> &str {
         &self.locale
     }
+
+    fn begin_call(&self) -> bool {
+        // SAFETY: takes nothing; blocks on the system's prompts, never on this thread's
+        // own work.
+        if ok(unsafe { pr3_speech_authorize() }).is_err() {
+            return false;
+        }
+        call_begin()
+    }
+
+    fn end_call(&self) {
+        // SAFETY: takes nothing.
+        unsafe { pr3_speech_call_end() };
+    }
+}
+
+/// The microphone, raw, for the speech pack.
+pub(crate) struct AppleMicrophone;
+
+impl Microphone for AppleMicrophone {
+    fn start(&self) -> Result<(), SpeechError> {
+        // SAFETY: takes nothing; blocks on the system's prompt, never on this thread's
+        // own work, and returns a reply that `ok` frees.
+        ok(unsafe { pr3_speech_capture_start() }).map(drop)
+    }
+
+    fn read(&self, timeout: std::time::Duration) -> Result<Vec<f32>, SpeechError> {
+        // A second at most per read.
+        let mut samples = vec![0.0_f32; SAMPLE_RATE];
+        let wait = isize::try_from(timeout.as_millis()).unwrap_or(isize::MAX);
+        let capacity = isize::try_from(samples.len()).unwrap_or(0);
+        // SAFETY: `samples` has room for `capacity` floats, and Swift writes at most that
+        // many before it returns; nothing keeps the pointer.
+        let read = unsafe { pr3_speech_capture_read(wait, samples.as_mut_ptr(), capacity) };
+        let Ok(read) = usize::try_from(read) else {
+            return Err(SpeechError::Platform("the microphone stopped".to_string()));
+        };
+        samples.truncate(read);
+        Ok(samples)
+    }
+
+    fn stop(&self) {
+        // SAFETY: takes nothing.
+        unsafe { pr3_speech_capture_stop() };
+    }
+
+    fn begin_call(&self) -> bool {
+        // SAFETY: takes nothing; blocks on the system's prompt as `start` does.
+        if ok(unsafe { pr3_speech_microphone() }).is_err() {
+            return false;
+        }
+        call_begin()
+    }
+
+    fn end_call(&self) {
+        // SAFETY: takes nothing.
+        unsafe { pr3_speech_call_end() };
+    }
+}
+
+/// A call's own voice, played by the call's engine so its echo is cancelled.
+pub(crate) struct AppleSpeaker;
+
+impl Speaker for AppleSpeaker {
+    fn play(&self, samples: &[f32]) -> Result<(), SpeechError> {
+        let count = isize::try_from(samples.len()).unwrap_or(0);
+        // SAFETY: Swift copies `count` floats from `samples` before it returns and keeps
+        // no pointer.
+        if unsafe { pr3_speech_call_play(samples.as_ptr(), count) } == 0 {
+            return Err(SpeechError::Unavailable("no call is under way".to_string()));
+        }
+        Ok(())
+    }
+
+    fn playing(&self) -> bool {
+        // SAFETY: takes nothing.
+        unsafe { pr3_speech_speaking() != 0 }
+    }
+
+    fn stop(&self) {
+        // SAFETY: takes nothing.
+        unsafe { pr3_speech_stop_speaking() };
+    }
+
+    fn loudspeaker(&self, on: bool) -> bool {
+        // SAFETY: takes a plain integer.
+        unsafe { pr3_speech_call_loudspeaker(i32::from(on)) != 0 }
+    }
 }
 
 pub(crate) struct AppleVoice {
@@ -188,10 +313,17 @@ impl AppleVoice {
 }
 
 impl Voice for AppleVoice {
-    fn speak(&self, text: &str) -> Result<(), SpeechError> {
+    fn say(&self, text: &str, locale: Option<&str>, queue: bool) -> Result<(), SpeechError> {
         let text = c_string(text);
+        let other = locale.map(c_string);
+        let locale = other.as_deref().unwrap_or(self.locale.as_c_str());
         // SAFETY: both strings stay alive for the call; Swift copies them.
-        ok(unsafe { pr3_speech_speak(text.as_ptr(), self.locale.as_ptr()) }).map(drop)
+        ok(unsafe { pr3_speech_speak(text.as_ptr(), locale.as_ptr(), i32::from(queue)) }).map(drop)
+    }
+
+    fn speaking(&self) -> bool {
+        // SAFETY: takes nothing.
+        unsafe { pr3_speech_speaking() != 0 }
     }
 
     fn stop(&self) {

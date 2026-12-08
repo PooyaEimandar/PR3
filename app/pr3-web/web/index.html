@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; connect-src 'self' blob: https://api.tavily.com/search; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <link rel="icon" href="./pr3.png">
+  <link rel="stylesheet" href="./native.css">
+  <link rel="stylesheet" href="./style.css">
+  <title>PR3</title>
+</head>
+<body>
+  <header>
+    <h1>PR3</h1>
+    <nav aria-label="Conversation navigation">
+      <button type="button" id="tasks-button" aria-controls="tasks" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2"/></svg>History
+      </button>
+      <button type="button" id="settings-button" aria-label="Settings" title="Settings" aria-controls="settings" aria-expanded="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="12" r="1.65"/><circle cx="12" cy="12" r="1.65"/><circle cx="19" cy="12" r="1.65"/></svg>
+      </button>
+    </nav>
+  </header>
+  <section id="settings" aria-label="Settings" hidden>
+    <div class="top">
+      <button id="settings-back" type="button" class="quiet" aria-label="Back to Settings" hidden>‹ Settings</button>
+      <h2 id="settings-heading">Settings</h2>
+      <button id="settings-close" type="button" aria-label="Close settings" title="Close">×</button>
+    </div>
+    <div id="settings-home">
+      <button type="button" data-tab="theme" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 1 0 18z"/></svg>Theme <span aria-hidden="true">›</span></button>
+      <button type="button" data-tab="models" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4" rx=".5"/><path d="M10 3v3m4-3v3m-4 12v3m4-3v3M3 10h3m-3 4h3m12-4h3m-3 4h3"/></svg>Models <span aria-hidden="true">›</span></button>
+      <button type="button" data-tab="web" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>Web <span aria-hidden="true">›</span></button>
+    </div>
+    <div id="theme" class="pane" hidden>
+      <fieldset id="theme-picker">
+        <legend>Theme</legend>
+        <label><input type="radio" name="theme" value="system" checked><span>System</span></label>
+        <label><input type="radio" name="theme" value="white"><span>White</span></label>
+        <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+      </fieldset>
+    </div>
+    <div id="models" class="pane" hidden>
+      <h2>Models</h2>
+      <div class="item active"><strong class="name" id="mode">No model loaded</strong>
+        <p class="meta" id="model-help">Download a model or choose a GGUF file to chat on this device.</p></div>
+      <div class="item">
+        <label class="field">Available models<select id="model-catalog" disabled></select></label>
+        <p class="meta" id="cache-state" role="status"></p>
+        <progress id="download-progress" aria-label="Model download progress" hidden></progress>
+        <div class="choices">
+          <button type="button" id="download-model" class="small" hidden>Download</button>
+          <button type="button" id="pause-download" class="small secondary" hidden>Pause</button>
+          <button type="button" id="use-model" class="small" hidden>Use</button>
+          <button type="button" id="delete-model" class="small secondary" hidden>Delete</button>
+        </div>
+      </div>
+      <button type="button" id="choose-model" class="secondary" disabled>Choose GGUF file</button>
+      <input id="model-file" type="file" accept=".gguf" aria-label="GGUF model" hidden>
+      <button type="button" id="unload" class="secondary" hidden>Unload model</button>
+      <p id="model-status" class="meta" role="status"></p>
+    </div>
+    <div id="web" class="pane" hidden>
+      <h2>Web search</h2>
+      <p class="meta">When Web is on, Tavily receives your search question and any websites you select. Your API key stays in this tab until reload.</p>
+      <form id="search-key-form" class="document-search"><input id="search-key" type="password" aria-label="Tavily API key" placeholder="Tavily API key" autocomplete="off" maxlength="512" required><button type="submit">Set key</button></form>
+      <p id="search-key-status" class="meta" role="status">No Tavily key set.</p>
+      <button type="button" id="forget-key" class="secondary small" hidden>Remove key</button>
+    </div>
+  </section>
+  <section id="tasks" aria-label="Chat history" hidden>
+    <div id="task-list">
+      <div class="history-heading"><h2>History</h2><button id="clear" class="quiet" type="button" disabled>Clear chat</button></div>
+      <div id="history-list"></div>
+    </div>
+  </section>
+  <main id="log" role="log" aria-label="Conversation" aria-live="polite"></main>
+  <aside id="privacy-note" aria-labelledby="privacy-title" hidden>
+    <div><strong id="privacy-title">Privacy note</strong>
+      <p>Your messages and tool traces live in this tab until you clear it or reload.</p></div>
+    <button id="privacy-close" type="button" class="quiet" aria-label="Close privacy note" title="Close">×</button>
+  </aside>
+  <form id="composer" autocomplete="off">
+    <div id="status" class="meta" role="status">Starting PR3…</div>
+    <div class="composer-line">
+      <button id="attach-file" type="button" aria-label="Local model" title="Local model" aria-controls="models">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 14 7-7a2.5 2.5 0 0 1 3.5 3.5l-9 9A4.5 4.5 0 0 1 3 13L13 3a3.8 3.8 0 0 1 5.5 5.4l-8.3 8.3"/></svg>
+      </button>
+      <details id="message-sources">
+        <summary aria-label="Web sources" title="Web sources"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg></summary>
+        <div class="composer-options">
+          <label class="chat-web"><input id="research-online" type="checkbox" role="switch"><span>Web</span></label>
+          <details id="chat-sources" hidden>
+            <summary>Sources</summary>
+            <div class="source-options">
+              <label for="research-websites">Only these websites (optional)</label>
+              <input id="research-websites" type="text" maxlength="200" autocomplete="off" placeholder="sqlite.org, docs.example.org" aria-describedby="research-websites-help">
+              <p id="research-websites-help" class="meta">Up to four domains, including subdomains. Clear the chat to broaden a website restriction.</p>
+            </div>
+          </details>
+          <span id="research-scope" class="meta" role="status">On-device chat</span>
+        </div>
+      </details>
+      <input id="text" type="text" placeholder="Ask PR3…" aria-label="Message" maxlength="16384" required disabled>
+      <button id="send" type="submit" aria-label="Send" title="Send" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
+      <button id="stop" type="button" class="secondary" hidden>Stop</button>
+    </div>
+  </form>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Push-to-talk voice notes, recognized on the phone (SpeechPlugin.kt). -->
+    <!-- Talking with PR3, recognized on the phone (SpeechPlugin.kt). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- A call sets the communication mode and sends its sound to the earpiece or loudspeaker. -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Whether the phone is on mobile data, before downloading a model (NetworkPlugin.kt). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 

@@ -6,7 +6,8 @@
 #   push to main             -> the same, with the APK signed with the fixed dev key
 #     so each build installs over the last, and every file attested
 #   release.yml (Actions, Release, Run workflow) -> the same for main's newest
-#     commit, published as a permanent GitHub release under the tag release.yml made
+#     commit, with the APK a release build rather than a debug one, published as a
+#     permanent GitHub release under the tag release.yml made
 #
 # Every version comes from the commit's time (script/version.py): a build of
 # 2026-10-27 08:23:04 UTC is 2026.10.27.30184-dev+<commit>, and its release is
@@ -153,8 +154,10 @@ jobs:
           retention-days: 7
 
   android:
-    # arm64, as a debug build (script/build-android.sh): debuggable, so adb can put a
-    # model in its data folder. The build signs it with the runner's own debug key.
+    # arm64. A release is a release build: not debuggable, no plain HTTP, shrunk by R8,
+    # and unsigned until android-sign. Every other run is a debug build
+    # (script/build-android.sh), debuggable so adb can put a model in its data folder,
+    # which the build signs with the runner's own debug key.
     needs: meta
     runs-on: ubuntu-latest
     env:
@@ -162,9 +165,11 @@ jobs:
       # Read by the Gradle build (gen/android/app/build.gradle.kts).
       PR3_ANDROID_VERSION_NAME: ${{ needs.meta.outputs.name }}
       PR3_ANDROID_VERSION_CODE: ${{ needs.meta.outputs.code }}
-      FILE: pr3-${{ needs.meta.outputs.name }}-aarch64-debug-key.apk
+      BUILD: ${{ inputs.release && 'release' || 'debug' }}
+      FILE: pr3-${{ needs.meta.outputs.name }}-aarch64-${{ inputs.release && 'unsigned' || 'debug-key' }}.apk
     outputs:
       digests: ${{ steps.dist.outputs.digests }}
+      file: ${{ steps.dist.outputs.file }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,12 +197,25 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: script/build-android.sh
+      - name: Build
+        run: |
+          out=app/pr3-app/src-tauri/gen/android/app/build/outputs/apk/universal
+          if [ "$BUILD" = release ]; then
+            script/build-android.sh --apk --target aarch64
+            echo "APK=$out/release/app-universal-release-unsigned.apk" >> "$GITHUB_ENV"
+          else
+            script/build-android.sh
+            echo "APK=$out/debug/app-universal-debug.apk" >> "$GITHUB_ENV"
+          fi
+      # A release never reaches a phone debuggable or allowed plain HTTP.
+      - name: Release manifest
+        if: env.BUILD == 'release'
+        run: script/check-android-release.sh "$APK"
       # Every native library aligned for 16 KB memory pages (src-tauri/build.rs): each
       # LOAD segment, and its place in the APK, from which Android maps it unpacked.
       - name: 16 KB page alignment
         run: |
-          apk=app/pr3-app/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+          apk="$APK"
           tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           "$tools/zipalign" -c -P 16 4 "$apk"
           unzip -q "$apk" 'lib/*' -d "$RUNNER_TEMP/apk"
@@ -218,7 +236,8 @@ jobs:
       - id: dist
         run: |
           mkdir dist
-          cp app/pr3-app/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk "dist/$FILE"
+          cp "$APK" "dist/$FILE"
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
           { echo 'digests<<EOF'; (cd dist && sha256sum "$FILE"); echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -237,7 +256,8 @@ jobs:
     environment: app-dev
     runs-on: ubuntu-latest
     env:
-      UNSIGNED: pr3-${{ needs.meta.outputs.name }}-aarch64-debug-key.apk
+      # A release's unsigned build, or a debug build with the runner's key.
+      UNSIGNED: ${{ needs.android.outputs.file }}
       FILE: pr3-${{ needs.meta.outputs.name }}-aarch64.apk
     outputs:
       digests: ${{ steps.dist.outputs.digests }}

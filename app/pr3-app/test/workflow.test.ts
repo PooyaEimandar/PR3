@@ -78,6 +78,9 @@ async function stop() {
 }
 
 beforeEach(async () => {
+  // node:test runs no afterEach for a test that skips itself, and the app it left
+  // running would keep the suite from ever exiting.
+  await stop();
   scenario++;
   await mkdir(artifacts, { recursive: true });
   dir = await mkdtemp(resolve(tmpdir(), 'pr3-native-e2e-'));
@@ -126,8 +129,30 @@ async function click(selector: string) {
   await element.click();
   await settingsAnimationDone();
 }
-async function textIncludes(selector: string, value: string) {
-  await browser().waitUntil(async () => (await browser().$(selector).getText()).includes(value), { timeout: 10000, timeoutMsg: `Expected ${selector} to include ${value}` });
+// As a keyboard user activates a button: it has the focus when it is clicked. A
+// WebDriver click focuses it only after its handler has run.
+async function press(selector: string, text: string) {
+  await browser().waitUntil(() => browser().execute((selector, text) => {
+    const button = Array.from(document.querySelectorAll<HTMLButtonElement>(selector)).find(b => b.textContent === text);
+    if (!button || button.disabled) return false;
+    button.focus();
+    button.click();
+    return true;
+  }, selector, text), { timeout: 10000, timeoutMsg: `Expected an enabled ${selector} button "${text}"` });
+  await settingsAnimationDone();
+}
+async function focusIs(selector: string, text = '') {
+  await browser().waitUntil(() => browser().execute((selector, text) => {
+    const focused = document.activeElement;
+    return focused !== null && focused.matches(selector) && (focused.textContent ?? '').includes(text);
+  }, selector, text), { timeout: 10000, timeoutMsg: `Expected the focus on ${selector} ${text}` });
+}
+// The live region is visually hidden, so WebDriver reads none of its text.
+async function announced(value: string) {
+  await browser().waitUntil(async () => (await browser().execute(() => document.querySelector('#announcer')?.textContent ?? '')).includes(value), { timeout: 10000, timeoutMsg: `Expected a screen reader to hear ${value}` });
+}
+async function textIncludes(selector: string, value: string, timeout = 10000) {
+  await browser().waitUntil(async () => (await browser().$(selector).getText()).includes(value), { timeout, timeoutMsg: `Expected ${selector} to include ${value}` });
 }
 async function idle() {
   await browser().waitUntil(async () => (await browser().$('#composer button[type=submit]').isEnabled()), { timeout: 15000, timeoutMsg: 'Composer did not return to idle' });
@@ -340,12 +365,21 @@ for (const existing of [false, true]) {
 test('corrected memory survives restart; Forget requires confirmation and stays forgotten', { timeout: 60000 }, async () => {
   await settings('memory');
   await browser().$('[aria-label="New memory"]').setValue('I live in Oslo.');
-  await click('#memory button=Add');
+  await press('#memory form button', 'Add');
   await textIncludes('#memory', 'I live in Oslo.');
+  // Each change draws the panel anew; the focus goes back where it was.
+  await focusIs('[aria-label="New memory"]');
+  await click('#memory .item button=Edit');
+  // A refused correction is said aloud, and the memory keeps the focus.
+  await browser().$('[aria-label=Memory]').setValue('   ');
+  await press('#memory .item button', 'Save');
+  await announced('write something to remember');
+  await focusIs('#memory .item', 'I live in Oslo.');
   await click('#memory .item button=Edit');
   await browser().$('[aria-label=Memory]').setValue('I live in Lisbon.');
-  await click('#memory .item button=Save');
+  await press('#memory .item button', 'Save');
   await textIncludes('#memory', 'I live in Lisbon.');
+  await focusIs('#memory .item', 'I live in Lisbon.');
   await stop(); await launch();
   await settings('memory');
   await textIncludes('#memory', 'I live in Lisbon.');
@@ -353,11 +387,13 @@ test('corrected memory survives restart; Forget requires confirmation and stays 
   await click('#memory .item button=Forget');
   await click('#remove-item-dialog button[value=cancel]');
   assert.equal((await invoke('list_memories')).length, 1);
-  await click('#memory .item button=Forget');
+  await press('#memory .item button', 'Forget');
   assert.equal(await browser().$('#remove-item-action').getText(), 'Forget');
   assert.match(await browser().$('#remove-item-action').getAttribute('class') ?? '', /danger/);
-  await click('#remove-item-action');
+  await press('#remove-item-dialog button', 'Forget');
   await browser().waitUntil(async () => (await invoke('list_memories')).length === 0);
+  // Nothing is left in its place: the panel's heading has the focus.
+  await focusIs('#memory h2');
   await stop(); await launch();
   assert.deepEqual(await invoke('list_memories'), []);
 });
@@ -482,6 +518,17 @@ test('research compares sources, restores the report and removes dependent tasks
   assert.deepEqual(await invoke('list_tasks'), []);
   await stop(); await launch();
   assert.doesNotMatch(await browser().$('#log').getText(), /Alpha price|Beta price/);
+});
+
+test('the webview cannot call a command no screen uses', { timeout: 30000 }, async () => {
+  const refusal: unknown = await browser().execute(async () => {
+    try {
+      await window.__TAURI__.core.invoke('answer_approval', { request: 'e2e', approve: true });
+      return 'allowed';
+    } catch (error) { return String(error); }
+  });
+  assert.match(String(refusal), /answer_approval not allowed/);
+  assert.ok(Array.isArray(await invoke('list_tasks')), 'a command the UI uses still answers');
 });
 
 test('inline source controls reject invalid domains without opening a task', { timeout: 30000 }, async () => {
@@ -651,3 +698,454 @@ for (const [ext, other, track, reply, day] of [
     assert.ok(!answer.includes('district.' + other), answer);
   });
 }
+
+test('Wasm tool results render in chat and remount from saved history', { timeout: 70000 }, async () => {
+  await send('Show the six-key maze');
+  const card = 'pr3-tool-visual';
+  const scrub = await browser().$(card + ' input[type=range]');
+  await scrub.waitForEnabled({ timeout: 10000 });
+  await browser().execute(() => {
+    const slider = document.querySelector<HTMLInputElement>('pr3-tool-visual input')!;
+    slider.value = slider.max;
+    slider.dispatchEvent(new Event('input', {bubbles: true}));
+  });
+  await textIncludes(card, 'Step 121 of 121');
+  await browser().saveScreenshot(resolve(artifacts, 'maze-render.png'));
+
+  await stop(); await launch();
+  await browser().$(card + ' input[type=range]').waitForEnabled({ timeout: 10000 });
+  await textIncludes(card, 'Step 0 of 121');
+  await send('OK make something from particles');
+  const field = card + ':has(.particle-canvas)';
+  await textIncludes('#log', 'The particle field is ready.');
+  assert.equal((await browser().$$('#log ' + field)).length, 1);
+  assert.equal((await browser().$$('#log .msg.error')).length, 0);
+  const playback = field + ' .visual-controls > button:first-child';
+  await click(playback);
+  await browser().waitUntil(async () => /WebGPU|Canvas 2D/.test(await browser().$(field + ' .visual-heading span').getText()), { timeout: 15000 });
+  const mode = await browser().$(field).getAttribute('data-renderer');
+  assert.ok(mode === 'webgpu' || mode === 'canvas2d');
+  if (await browser().execute(async () => Boolean(await navigator.gpu?.requestAdapter()))) assert.equal(mode, 'webgpu');
+  console.log('Tauri particle renderer:', mode);
+  const inlineSize = await browser().execute(() => {
+    const log = document.querySelector<HTMLElement>('#log')!;
+    const card = log.querySelector('pr3-tool-visual:has(.particle-canvas)')!;
+    const style = getComputedStyle(log);
+    return {
+      available: log.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+      card: card.getBoundingClientRect().width,
+      canvas: card.querySelector('canvas')!.getBoundingClientRect().width,
+    };
+  });
+  assert.ok(Math.abs(inlineSize.card - inlineSize.available) <= 1);
+  assert.ok(Math.abs(inlineSize.canvas - inlineSize.card) <= 2);
+  await browser().$(field).scrollIntoView({block: 'start'});
+  await browser().saveScreenshot(resolve(artifacts, 'particle-render.png'));
+  const toggle = field + ' .visual-fullscreen';
+  await click(toggle);
+  await textIncludes(toggle, 'Exit full screen');
+  await browser().waitUntil(() => browser().execute(() => {
+    const rect = document.querySelector('.visual-surface[data-expanded]')!.getBoundingClientRect();
+    return Math.abs(rect.width - innerWidth) <= 1 && Math.abs(rect.height - innerHeight) <= 1;
+  }));
+  await browser().saveScreenshot(resolve(artifacts, 'particle-fullscreen.png'));
+  await click(toggle);
+  await textIncludes(toggle, 'Full screen');
+  assert.equal(await browser().$(playback).getText(), 'Pause');
+  await click(playback);
+  assert.equal(await browser().$(playback).getText(), 'Play');
+
+  await send('Create new particles');
+  await textIncludes('#log', 'Field 43 is ready.');
+  await stop(); await launch();
+  await send('Yes');
+  const fields = await browser().$$('#log ' + field);
+  assert.equal(fields.length, 3);
+  assert.equal(await fields[2]!.$('.visual-controls button:first-child').getText(), 'Pause');
+  await send('Measure their repulsion after ten seconds');
+  await textIncludes('#log', 'does not calculate collisions');
+  assert.equal((await browser().$$('#log ' + field)).length, 3);
+  assert.equal((await browser().$$('#log .runtime-result')).length, 0);
+  await stop(); await launch();
+  const restored = await browser().$$('#log ' + field);
+  assert.equal(await restored[2]!.$('.visual-controls button:first-child').getText(), 'Play');
+});
+
+// Canvas programs: the cards in the chat, newest last.
+interface CanvasCard { state: string; status: string }
+function canvasCards(): Promise<CanvasCard[]> {
+  return browser().execute(() => [...document.querySelectorAll<HTMLElement>('#log pr3-tool-visual[data-state]')].map(card => ({
+    state: card.dataset.state ?? '',
+    status: card.querySelector('.visual-heading span')?.textContent ?? '',
+  })));
+}
+async function canvasStatus(index: number, expected: RegExp, timeout = 10000) {
+  await browser().waitUntil(async () => expected.test((await canvasCards())[index]?.status ?? ''), {
+    timeout, timeoutMsg: `Expected canvas program ${index} to show ${expected}; it shows ${JSON.stringify((await canvasCards())[index])}`,
+  });
+}
+// A touch at a fraction of the canvas: pointer events, as a finger gives.
+async function tapCanvas(index: number, x: number, y: number) {
+  await browser().execute((index, x, y) => {
+    const canvas = document.querySelectorAll('#log pr3-tool-visual[data-state] canvas')[index]!;
+    const box = canvas.getBoundingClientRect();
+    const init = { bubbles: true, clientX: box.left + box.width * x, clientY: box.top + box.height * y, pointerId: 1, pointerType: 'touch', isPrimary: true };
+    canvas.dispatchEvent(new PointerEvent('pointerdown', init));
+    canvas.dispatchEvent(new PointerEvent('pointerup', init));
+  }, index, x, y);
+}
+
+test('a canvas program runs sealed, changes on request and waits for Run after restart', { timeout: 120000 }, async () => {
+  await send('Make a 2D tic-tac-toe');
+  await textIncludes('#log', 'Tic-tac-toe is ready and running in the chat.');
+  await canvasStatus(0, /^green board ready$/);
+  await tapCanvas(0, 0.5, 0.5);
+  await canvasStatus(0, /^X at 4$/);
+  await tapCanvas(0, 0.1, 0.9);
+  await canvasStatus(0, /^O at 6$/);
+  const code = await browser().execute(() => document.querySelector('#log .canvas-code')?.textContent ?? '');
+  assert.match(code, /^const ctx = canvas\.getContext/);
+  assert.doesNotMatch(code, /```|Here is/);
+  await browser().$('#log pr3-tool-visual[data-state]').scrollIntoView({ block: 'start' });
+  await browser().saveScreenshot(resolve(artifacts, 'canvas-tic-tac-toe.png'));
+
+  // A change is written from the program the task already has; one program runs at a time.
+  await send('Make the board blue');
+  await canvasStatus(1, /^blue board ready$/);
+  assert.deepEqual((await canvasCards())[0], { state: 'stopped', status: 'Stopped: another program started.' });
+
+  await send('Try to escape the sandbox');
+  await canvasStatus(2, /^(sealed|OPEN: .*)$/);
+  assert.equal((await canvasCards())[2]!.status, 'sealed');
+
+  // A program that fails before it gets going is written again once, with its error;
+  // the repair that fails the same way is kept, with its error and Fix.
+  await send('Make a program that freezes');
+  await canvasStatus(3, /stopped responding/, 20000);
+  await textIncludes('#log', 'Frozen is ready and running in the chat.', 20000);
+  assert.equal((await canvasCards()).length, 4);
+  assert.equal((await canvasCards())[3]!.state, 'stopped');
+
+  await send('Make a broken program');
+  await canvasStatus(4, /^Error: .*\(line 1\)$/);
+  await textIncludes('#log', 'Broken is ready and running in the chat.');
+  assert.equal((await canvasCards()).length, 5);
+  assert.equal((await canvasCards())[4]!.state, 'error');
+  await click('#log pr3-tool-visual[data-state=error] .visual-controls button:nth-child(2)');
+  assert.match(await browser().$('#text').getValue(), /^Fix Broken\. It fails with: /);
+  await browser().$('#text').setValue('');
+
+  // One that is fixed shows only the fixed program, running.
+  await send('Make a program that fails at start');
+  await textIncludes('#log', 'Startup is ready and running in the chat.', 20000);
+  await canvasStatus(5, /^fixed board ready$/);
+  assert.equal((await canvasCards()).length, 6);
+  assert.equal((await canvasCards())[5]!.state, 'running');
+
+  // History shows the programs without running any of them, once it has loaded.
+  await stop(); await launch();
+  await browser().waitUntil(async () => (await canvasCards()).length === 6, { timeout: 10000, timeoutMsg: 'Expected the 6 programs back from history' });
+  const restored = await canvasCards();
+  assert.equal(restored.length, 6);
+  for (const card of restored) assert.deepEqual(card, { state: 'stopped', status: 'Press Run to start' });
+  const [run] = await browser().$$('#log pr3-tool-visual[data-state] .visual-controls button:first-child');
+  assert.equal(await run!.getText(), 'Run');
+  await run!.click();
+  await canvasStatus(0, /^green board ready$/);
+  await tapCanvas(0, 0.9, 0.1);
+  await canvasStatus(0, /^X at 2$/);
+});
+
+// Talking with PR3, with the e2e build's scripted speech: the recognizer hears what is written to
+// heard.txt, and the voice writes each line it is given to spoken.txt.
+async function spokenLines(): Promise<string[]> {
+  try { return (await readFile(resolve(dir, 'spoken.txt'), 'utf8')).split('\n').filter(Boolean); }
+  catch (e) { if (e instanceof Error && 'code' in e && e.code === 'ENOENT') return []; throw e; }
+}
+async function spokenIncludes(line: string, times = 1, timeout = 10000) {
+  await browser().waitUntil(async () => (await spokenLines()).filter(l => l === line).length >= times, {
+    timeout, interval: 50, timeoutMsg: `Expected "${line}" ${times}× in spoken.txt; it holds ${JSON.stringify(await spokenLines())}`,
+  });
+}
+const say = (words: string) => writeFile(resolve(dir, 'heard.txt'), words);
+async function callState(): Promise<{ inCall: boolean; hearing: boolean }> {
+  return browser().execute(() => {
+    const talk = document.querySelector('#talk')!;
+    return { inCall: talk.classList.contains('in-call'), hearing: talk.classList.contains('hearing') };
+  });
+}
+
+test('talking with PR3: the microphone button starts it, PR3 says the answer a sentence at a time, hears the user over it, and listens again', { timeout: 60000 }, async () => {
+  await click('#talk');
+  await spokenIncludes('[call]');
+  await spokenIncludes('[listening]');
+  assert.deepEqual(await callState(), { inCall: true, hearing: true });
+
+  // What was heard is sent once the user pauses; the answer is said a sentence at a time.
+  await say('Tell me three things');
+  await textIncludes('#log', 'Say goodbye when you are done.');
+  await spokenIncludes('said: Say goodbye when you are done.');
+  assert.deepEqual((await spokenLines()).filter(l => l.startsWith('said:')),
+    ['said: Calls work both ways.', 'said: You can talk while I answer.', 'said: Say goodbye when you are done.']);
+  // Then PR3 listens afresh.
+  await browser().waitUntil(async () => (await callState()).hearing, { timeout: 10000, interval: 50, timeoutMsg: 'The call did not listen again' });
+  await spokenIncludes('[listening]', 3);
+
+  // Talking over the answer stops what is left of it; what the user said is sent.
+  await say('Tell me three things');
+  await spokenIncludes('said: Calls work both ways.', 2);
+  await say('wait a second');
+  await spokenIncludes('[stopped]');
+  await textIncludes('#log', 'We can continue with: wait a second', 15000);
+  await spokenIncludes('said: We can continue with: wait a second');
+  assert.equal((await spokenLines()).filter(l => l === 'said: You can talk while I answer.').length, 1);
+
+  // Talking while PR3 is still writing the answer stops the turn.
+  await browser().waitUntil(async () => (await callState()).hearing, { timeout: 10000, interval: 50, timeoutMsg: 'The call did not listen again' });
+  await say('Tell me three things');
+  await browser().waitUntil(async () => !(await callState()).hearing, { timeout: 10000, interval: 50, timeoutMsg: 'The third request was not sent' });
+  await say('never mind');
+  await textIncludes('#log', 'We can continue with: never mind', 15000);
+  assert.equal((await spokenLines()).filter(l => l === 'said: Calls work both ways.').length, 2);
+
+  // A second tap ends it and lets go of the microphone; a third starts afresh.
+  assert.equal(await browser().$('#talk').getAttribute('aria-label'), 'Stop talking with PR3');
+  await click('#talk');
+  await spokenIncludes('[end call]');
+  assert.deepEqual(await callState(), { inCall: false, hearing: false });
+  assert.equal(await browser().$('#talk').getAttribute('aria-label'), 'Talk with PR3');
+  await click('#talk');
+  await spokenIncludes('[call]', 2);
+  await browser().waitUntil(async () => (await callState()).hearing, { timeout: 10000, interval: 50, timeoutMsg: 'PR3 did not listen afresh' });
+  await click('#talk');
+  await spokenIncludes('[end call]', 2);
+});
+
+// Picks `value` in a select as a user does: the change event follows.
+async function choose(selector: string, value: string) {
+  await browser().execute((selector, value) => {
+    const select = document.querySelector<HTMLSelectElement>(selector)!;
+    select.value = value;
+    select.dispatchEvent(new Event('change'));
+  }, selector, value);
+}
+// Turns one of the user's voice languages on or off by its name in Settings.
+async function turnLanguage(name: string, on: boolean) {
+  await browser().waitUntil(() => browser().execute((name, on) => {
+    const row = Array.from(document.querySelectorAll('#voice-language-list .item')).find(r => r.textContent?.includes(name));
+    const box = row?.querySelector<HTMLInputElement>('input[type=checkbox]');
+    if (!box) return false;
+    if (box.checked !== on) box.click();
+    return true;
+  }, name, on), { timeout: 10000, timeoutMsg: `Expected ${name} among the voice languages` });
+}
+// Keeps English alone among the voice languages, listening in it, as a user would with
+// each row's Remove; WebKit keeps the e2e app's storage from one run to the next.
+async function onlyEnglish() {
+  await browser().execute(() => {
+    for (const button of document.querySelectorAll<HTMLButtonElement>('#voice-language-list button')) {
+      if (!(button.getAttribute('aria-label') ?? '').includes('English')) button.click();
+    }
+  });
+  await turnLanguage('English', true);
+  await browser().waitUntil(async () => (await browser().$$('#voice-language-list .item')).length === 1, { timeout: 10000, timeoutMsg: 'Expected English alone among the voice languages' });
+  await choose('#voice-language select', 'en-US');
+  await textIncludes('#voice-language-list', 'listening in it now');
+}
+async function switchLabel(): Promise<{ hidden: boolean; text: string }> {
+  return browser().execute(() => {
+    const button = document.querySelector<HTMLButtonElement>('#voice-language-switch')!;
+    return { hidden: button.hasAttribute('hidden'), text: button.textContent ?? '' };
+  });
+}
+
+// The text of the voice language row named `name`, in Settings.
+async function languageRow(name: string): Promise<string> {
+  return browser().execute((name) => {
+    const row = Array.from(document.querySelectorAll('#voice-language-list .item')).find(r => r.textContent?.includes(name));
+    return row?.textContent ?? '';
+  }, name);
+}
+
+test('the speech pack: downloaded when asked, it hears Persian, which this device does not, until removed', { timeout: 60000 }, async () => {
+  await settings('voice');
+  await textIncludes('#voice-language-list', 'English');
+  await onlyEnglish();
+
+  // Persian is spoken here but not heard; the pack, not here yet, would hear it.
+  await choose('#voice-language-add', 'fa-IR');
+  await textIncludes('#voice-language-list', 'Speaks it; this device cannot hear it yet; PR3\'s speech pack, below, hears it');
+  await textIncludes('#speech-pack', '700 MB, downloaded only when you ask');
+  const listenable = () => browser().execute(() => Array.from(document.querySelectorAll<HTMLOptionElement>('#voice-language select option')).map(o => o.value));
+  assert.deepEqual(await listenable(), ['en-US']);
+
+  // Once downloaded, it hears Persian, and PR3 can listen in it.
+  // Stop after the first bytes arrive and reclaim them without finishing the pack.
+  await browser().execute(() => {
+    const section = document.querySelector('#speech-pack')!;
+    const watcher = new MutationObserver(() => {
+      const cancel = Array.from(section.querySelectorAll('button')).find(button => button.textContent === 'Cancel');
+      const progress = section.querySelector('progress');
+      if (cancel && progress && progress.value > 0) { watcher.disconnect(); cancel.click(); }
+    });
+    watcher.observe(section, { attributes: true, subtree: true, childList: true });
+  });
+  await click('#speech-pack button=Download');
+  await click('#speech-pack button=Discard download');
+  await textIncludes('#remove-item-dialog', 'Discard the partial download?');
+  await click('#remove-item-action');
+  await textIncludes('#speech-pack', '700 MB, downloaded only when you ask');
+  await click('#speech-pack button=Download');
+  await textIncludes('#speech-pack', 'On this device · 700 MB');
+  await textIncludes('#voice-language-list', 'Hears it with PR3\'s speech pack and speaks it on this device');
+  assert.deepEqual(await listenable(), ['en-US', 'fa-IR']);
+  await choose('#voice-language select', 'fa-IR');
+  await browser().waitUntil(async () => (await languageRow('Persian')).includes('listening in it now'), { timeout: 10000, timeoutMsg: 'PR3 did not listen in Persian' });
+
+  // Talking in Persian: the pack hears what the e2e microphone plays, sent at the pause;
+  // PR3 then listens again, hears quiet, and the second tap ends it.
+  await click('#settings-close');
+  await click('#talk');
+  await textIncludes('#log', 'سلام، امروز هوا چطوره؟', 15000);
+  await idle();
+  await browser().waitUntil(async () => (await callState()).hearing, { timeout: 10000, interval: 50, timeoutMsg: 'PR3 did not listen again in Persian' });
+  await click('#talk');
+  assert.deepEqual(await callState(), { inCall: false, hearing: false });
+
+  // Removed, Persian is heard no more.
+  await settings('voice');
+  await click('#speech-pack button=Remove');
+  await textIncludes('#remove-item-dialog', 'Remove the speech pack?');
+  await click('#remove-item-action');
+  await textIncludes('#speech-pack', '700 MB, downloaded only when you ask');
+  await textIncludes('#voice-unavailable', 'PR3\'s speech pack, below, hears it.');
+  await onlyEnglish();
+  await textIncludes('#voice-language-list', 'Hears and speaks it on this device');
+  await click('#settings-close');
+});
+
+// The call's language and voice are kept in the e2e build's WebKit storage, which
+// outlives a run: each run starts and ends on the defaults.
+async function forgetCallChoices() {
+  await browser().execute(() => {
+    localStorage.removeItem('pr3.callLanguage');
+    localStorage.removeItem('pr3.callVoice');
+  });
+}
+
+test('a call: the model downloaded in Settings, the call screen hears the user, answers in the chosen language and voice, and keeps the exchange in the chat', { timeout: 90000 }, async () => {
+  await forgetCallChoices();
+  try {
+    // Before the model is here, the call button leads to it.
+    await click('#call');
+    assert.ok(await browser().$('#calls').isDisplayed(), 'the call button opens Calls in Settings');
+    await textIncludes('#calls', '1.6 GB, downloaded only when you ask');
+    await textIncludes('#calls', 'LFM Open License v1.0');
+    await click('#calls-licence');
+    await textIncludes('#licence-dialog', 'Commercial Use Limitation');
+    await click('#licence-dialog button=Close');
+    await click('#calls button=Download');
+    await textIncludes('#calls', 'On this device · 1.6 GB');
+    assert.equal((await browser().$$('#call-language option')).length, 19);
+    await choose('#call-language', 'de');
+    await choose('#call-voice', 'male');
+    await click('#settings-close');
+
+    // The call screen: PR3, the time, and the user's turn heard and answered.
+    await click('#call');
+    assert.ok(await browser().$('#call-screen').isDisplayed());
+    await textIncludes('#call-name', 'PR3');
+    await browser().waitUntil(async () => /^\d+:\d\d$/.test(await browser().$('#call-time').getText()), { timeout: 10000, timeoutMsg: 'The call did not connect' });
+    await textIncludes('#log', 'What should I cook tonight?', 15000);
+    await textIncludes('#log', 'Try a quick vegetable pasta. Said in de, male.');
+    await textIncludes('#call-caption', 'Said in de, male.');
+    await textIncludes('#call-state', 'Listening');
+    // Typing waits until the call ends.
+    assert.equal(await browser().$('#composer button[type=submit]').isEnabled(), false);
+
+    // Muted, PR3 hears nothing; the chat stays reachable while the call goes on.
+    await click('#call-mute');
+    assert.equal(await browser().$('#call-mute').getAttribute('aria-pressed'), 'true');
+    await textIncludes('#call-state', 'Muted');
+    await click('#call-minimize');
+    assert.equal(await browser().$('#call-screen').isDisplayed(), false);
+    await textIncludes('#call-return', 'Call with PR3');
+    assert.equal(await browser().$('#new-thread').isEnabled(), false);
+    await click('#call-return');
+    assert.ok(await browser().$('#call-screen').isDisplayed());
+    await click('#call-end');
+    assert.equal(await browser().$('#call-screen').isDisplayed(), false);
+    assert.equal(await browser().$('#call-return').isDisplayed(), false);
+    await idle();
+
+    // Removed, the call button leads to Settings again.
+    await settings('voice');
+    await click('#calls button=Remove');
+    await textIncludes('#remove-item-dialog', 'Remove the call model?');
+    await click('#remove-item-action');
+    await textIncludes('#calls', '1.6 GB, downloaded only when you ask');
+    await click('#settings-close');
+
+    // The exchange is the conversation's, after a restart too.
+    const kept = JSON.stringify(await currentTask());
+    assert.ok(kept.includes('What should I cook tonight?') && kept.includes('Said in de, male.'), kept);
+    await stop();
+    await launch();
+    await textIncludes('#log', 'Try a quick vegetable pasta. Said in de, male.', 15000);
+  } finally {
+    await forgetCallChoices();
+  }
+});
+
+test('the user\'s languages: the switch listens in the next one on, and each language of a reply has its own voice', { timeout: 60000 }, async () => {
+  await settings('voice');
+  // The list starts with the language in use.
+  await textIncludes('#voice-language-list', 'English');
+  await onlyEnglish();
+  await textIncludes('#voice-language-list', 'Hears and speaks it on this device');
+  assert.deepEqual(await switchLabel(), { hidden: true, text: 'EN' });
+
+  // Persian is spoken here but not heard, so it is no language to listen in.
+  await choose('#voice-language-add', 'fa-IR');
+  await textIncludes('#voice-language-list', 'Speaks it; this device cannot hear it yet');
+  assert.equal((await switchLabel()).hidden, true);
+  // Arabic is offered although this device has neither a recognizer nor a voice for it.
+  assert.ok(await browser().execute(() => Array.from(document.querySelectorAll<HTMLOptionElement>('#voice-language-add option')).some(o => o.value === 'ar')));
+
+  // With a second language to listen in, the switch goes from one to the other.
+  await choose('#voice-language-add', 'de-DE');
+  await browser().waitUntil(async () => !(await switchLabel()).hidden, { timeout: 10000, timeoutMsg: 'The language switch did not appear' });
+  await click('#settings-close');
+  await click('#voice-language-switch');
+  await browser().waitUntil(async () => (await switchLabel()).text === 'DE', { timeout: 10000, timeoutMsg: 'The switch did not listen in German' });
+  await click('#voice-language-switch');
+  await browser().waitUntil(async () => (await switchLabel()).text === 'EN', { timeout: 10000, timeoutMsg: 'The switch did not go back to English' });
+
+  // A reply in English and Persian is said by each language's voice.
+  await settings('voice');
+  const speaking = await browser().$('#voice-switch').getAttribute('aria-pressed') === 'true';
+  if (!speaking) await click('#voice-switch');
+  await click('#settings-close');
+  await send('Say hello in Persian');
+  await spokenIncludes('said: Here it is in Persian.');
+  await spokenIncludes('said in fa-IR: سلام دوست من.');
+
+  // Off, Persian has no voice of its own: the reply is said by the listening language's.
+  await settings('voice');
+  await turnLanguage('Persian', false);
+  await click('#settings-close');
+  await send('Say hello in Persian');
+  await spokenIncludes('said: Here it is in Persian. سلام دوست من.');
+
+  // Turning off the language PR3 listens in moves it to the next one on.
+  await settings('voice');
+  await turnLanguage('English', false);
+  await browser().waitUntil(async () => (await browser().$('#voice-language select').getValue()) === 'de-DE', { timeout: 10000, timeoutMsg: 'PR3 did not listen in German' });
+  assert.equal((await switchLabel()).hidden, true);
+  await turnLanguage('English', true);
+  await choose('#voice-language select', 'en-US');
+  await browser().waitUntil(async () => (await switchLabel()).text === 'EN', { timeout: 10000, timeoutMsg: 'PR3 did not listen in English again' });
+  if (!speaking) await click('#voice-switch');
+  await onlyEnglish();
+  await click('#settings-close');
+});

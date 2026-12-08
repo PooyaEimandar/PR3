@@ -15,8 +15,26 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use pr3_llamacpp::fuzzing::parse_output;
-use pr3_llamacpp::{PromptFormat, ToolDef};
+use pr3_prompt::{Output, PromptFormat, ToolCallText, ToolDef};
+
+/// Streams `pieces` through one answer's [`Output`], exactly as an engine does, and
+/// returns the visible answer and the parsed calls.
+fn parse_output(
+    pieces: &[Vec<u8>],
+    format: PromptFormat,
+    thinking: bool,
+    tools: &[ToolDef],
+) -> (String, Vec<ToolCallText>) {
+    let mut output = Output::new(format, thinking);
+    let mut answer = String::new();
+    for piece in pieces {
+        answer.push_str(&output.push(piece));
+    }
+    for rest in output.finish() {
+        answer.push_str(&rest);
+    }
+    (answer, output.calls(tools))
+}
 
 fuzz_target!(|data: &[u8]| {
     let [flags, piece, output @ ..] = data else {

@@ -1,6 +1,6 @@
 # Historical full rebaseline
 
-The following commands describe pre-pivot builds. New email-centric runs are disabled in this checkout to prevent stale release binaries from being mislabeled as current. Existing frozen runs can still be reported/resumed with their archived driver and inputs. Use `bench/documents` for new product evaluation.
+The following commands describe pre-pivot builds. New email-centric runs are disabled in this checkout to prevent stale release binaries from being mislabeled as current. Existing frozen runs can still be reported/resumed with their archived driver and inputs. Use `bench/documents` for new product evaluation. The `pr3-bench-task` binary was removed on 2026-12-07 with the email adapters; its source is in git history up to commit `43b9e43`.
 
 On the recorded pre-pivot revision, install the [pinned AgentDojo requirements](../agentdojo/requirements.txt). From the repository root run the following commands.
 
@@ -17,6 +17,6 @@ The runner deliberately rejects an OS/Python/dependency change during resume. Do
 
 To refresh a stopped run's report without inference, add `--report-only`. Stop the foreground runner with Ctrl-C; resume with the same command. Preserve the result directory and the installed model files. On macOS `caffeinate -i` can prefix the command to prevent idle sleep. Workflow timing reports whole turns and first visible response after model load; summary preparation/model loading are separate from turn latency. These are desktop measurements, not Android measurements. Existing cases and the new correction cases are development evidence, not a held-out accuracy study.
 
-Harness regressions: `python3 -m unittest discover -s bench/rebaseline -p 'test_*.py'`, `cargo test -p pr3-bench-task`, and the [AgentDojo tests](../agentdojo/test). Historical single-seed tables in the [benchmark report](../../doc/benchmarks.md) stay labeled historical until the new matrix finishes.
+Harness regressions: `python3 -m unittest discover -s bench/rebaseline -p 'test_*.py'` and the [AgentDojo tests](../agentdojo/test). Historical single-seed tables in the [benchmark report](../../doc/benchmarks.md) stay labeled historical until the new matrix finishes.
 
 The [Personal-200 suite](../personal/README.md) has its own frozen revisions, scoring rules and replay instructions.

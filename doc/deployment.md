@@ -18,6 +18,8 @@ The Tauri app runs the bundled inference backend in-process. On macOS the same a
 
 The phone and computer pair with a one-time code and establish authenticated Noise sessions. During delegated inference the computer can read the context it receives and returns generated text. The phone retains its task, tools and approval authority. A phone with a local model can answer when the node is unreachable. [Pairing setup](development.md#pairing-a-phone-with-a-computer)
 
+A request that carries what the phone's memory holds - the memory notes PR3 gives with a message while that message is in the task's history, or what `recall` found - is answered on the phone, and comparing a new fact with saved ones stays there too: a memory leaves the phone only when the user shares or moves it ([Sec. 4.4](architecture.md#44-memory-and-knowledge-architecture)). A reply that repeats a memory is part of the task's chat, and the chat is sent.
+
 Sharing a memory or moving a task is a separate user choice. The current protocol supports one peer and foreground sync. A task has one editable owner. Document and research snapshots stay on the device that imported or collected them. [Continuity acceptance](continuity-checklist.md)
 
 Any future provider action must bind approval to the exact validated request and keep the provider credential under the same authority. A node holding its own unrestricted provider credential could bypass the phone’s decision. Scheduled background work and sealed push notifications are roadmap items. [Trust model](security.md#71-threat-model) · [Milestone M2](roadmap.md#milestone-m2---android--desktop-hybrid-weeks-914)
@@ -34,6 +36,7 @@ The core’s embedded-target checks cover compilation. An OEM deployment would a
 | iOS / iPadOS | Tauri app and simulator build | Physical-device release validation |
 | macOS | Tauri app, local GGUF inference and serving paired devices | Controlled-power benchmarks and recovery testing |
 | Windows / Linux | Desktop packages | Secure database-key adapters are required for persistent tasks. See [storage recovery](storage-recovery.md). |
+| Browser | Standalone Wasm core, verified GGUF downloads, on-device chat, opt-in Tavily search, calculator and approval previews | Downloaded weights are cached per site. Reload clears messages, tool traces and the search credential. Native approvals and device pairing require additional host integrations. See [browser workspace](development.md#browser-workspace). |
 | Embedded hosts | Core portability checks | Host bindings, C client and platform integration are roadmap work. See the [milestones](roadmap.md). |
 
 ### 6.6 Core portability checks

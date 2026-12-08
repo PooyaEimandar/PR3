@@ -47,7 +47,14 @@ impl fmt::Display for MemoryId {
 pub enum Source {
     /// Said in a conversation. `excerpt` is what the user said in that turn, so every
     /// memory can be traced back to the user's own words.
-    Conversation { session: SessionId, excerpt: String },
+    Conversation {
+        session: SessionId,
+        excerpt: String,
+        /// Said aloud, as on a call, rather than typed. Speech recognition can mishear
+        /// a name, and anyone near the device can speak, so the user can audit these.
+        #[serde(default)]
+        spoken: bool,
+    },
     /// Entered or corrected by the user directly.
     User,
 }
@@ -103,7 +110,11 @@ impl Provenance {
     /// A memory the model proposes from what the user said this turn.
     pub fn proposed(session: SessionId, excerpt: String, at: Timestamp) -> Self {
         Self {
-            source: Source::Conversation { session, excerpt },
+            source: Source::Conversation {
+                session,
+                excerpt,
+                spoken: false,
+            },
             principal: String::from(USER),
             created_at: at,
             valid_at: at,
@@ -183,6 +194,29 @@ pub trait MemoryStore {
     /// refused: correct its newest version instead.
     fn correct(&mut self, id: MemoryId, text: &str, at: Timestamp)
     -> Result<MemoryId, MemoryError>;
+
+    /// Like [`correct`](Self::correct), for a correction the user stated in a
+    /// conversation: it keeps `source`, the user's words it came from, and `retention`,
+    /// how long the new statement lasts (`None` keeps the old memory's). A store that
+    /// keeps no sources records it as the user's own entry.
+    fn correct_from(
+        &mut self,
+        id: MemoryId,
+        text: &str,
+        source: Source,
+        retention: Option<Retention>,
+        at: Timestamp,
+    ) -> Result<MemoryId, MemoryError> {
+        let _ = (source, retention);
+        self.correct(id, text, at)
+    }
+
+    /// Records that the words memory `id` came from were spoken, not typed. Returns
+    /// false if it came from no conversation, or the store keeps no sources.
+    fn mark_spoken(&mut self, id: MemoryId) -> Result<bool, MemoryError> {
+        let _ = id;
+        Ok(false)
+    }
 
     /// Erases a memory's text, the earlier versions it corrected, and its source's
     /// words if no other memory still needs them, leaving only a record that something

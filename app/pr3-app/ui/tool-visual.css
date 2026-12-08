@@ -1,0 +1,41 @@
+pr3-tool-visual.tool-visual {
+  display: block; box-sizing: border-box; align-self: flex-start; flex: none;
+  width: 100%; min-width: 0; max-width: 100%; margin: 0; padding: 0; overflow: hidden;
+  border: 1px solid var(--line, #c8d8d2); border-radius: 14px;
+  background: var(--panel, #f9fcfa); color: var(--text, #1d3026);
+  white-space: normal; font: 15px/1.4 system-ui, sans-serif;
+}
+.tool-visual .visual-heading, .tool-visual .visual-controls {
+  display: flex; align-items: center; gap: 12px; padding: 10px 14px;
+}
+.tool-visual .visual-heading { justify-content: space-between; flex-wrap: wrap; }
+.tool-visual .visual-heading span { color: var(--muted, #52635a); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tool-visual canvas { display: block; width: 100%; height: auto; }
+.tool-visual .maze-canvas { aspect-ratio: 1.35; background: #102627; }
+.tool-visual .particle-canvas { aspect-ratio: 1.8; background: #070b12; }
+.tool-visual .visual-controls input { flex: 1; min-width: 0; accent-color: var(--accent, #157553); }
+.tool-visual .visual-controls button { min-width: 5em; cursor: pointer; }
+.tool-visual .visual-fullscreen { margin-inline-start: auto; }
+.tool-visual details { padding: 0 14px 10px; font-size: 13px; }
+.tool-visual summary { width: fit-content; cursor: pointer; }
+.tool-visual code { display: block; padding: 12px; overflow-wrap: anywhere; }
+.tool-visual .visual-dialog {
+  inset: 0; margin: 0; padding: 0; border: 0; width: 100%; height: 100%;
+  max-width: none; max-height: none; background: var(--panel, #f9fcfa); color: inherit;
+}
+.tool-visual .visual-surface[data-expanded] {
+  display: flex; flex-direction: column; width: 100%; height: 100%; box-sizing: border-box;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  background: var(--panel, #f9fcfa);
+}
+.tool-visual .visual-surface[data-expanded] canvas {
+  flex: 1 1 0; width: 100%; min-height: 0; height: 0; aspect-ratio: auto;
+}
+.tool-visual .visual-surface[data-expanded] details { max-height: 20%; overflow: auto; }
+.tool-visual .canvas-app {
+  width: min(100%, 480px); margin: 0 auto; aspect-ratio: 1; object-fit: contain;
+  /* White, as a page shows through a web canvas: programs draw in black by default. */
+  background: #fff; touch-action: manipulation; outline-offset: -3px;
+}
+.tool-visual .visual-surface[data-expanded] .canvas-app { touch-action: none; }
+.tool-visual .canvas-code { max-height: 16em; overflow: auto; white-space: pre; overflow-wrap: normal; font-size: 12px; }

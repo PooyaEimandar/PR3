@@ -17,9 +17,9 @@ arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 pr3-core = { path = "../crate/pr3-core", features = ["std"] }
-pr3-llamacpp = { path = "../crate/pr3-llamacpp" }
 pr3-memory = { path = "../crate/pr3-memory" }
 pr3-memory-sqlite = { path = "../crate/pr3-memory-sqlite" }
+pr3-prompt = { path = "../crate/pr3-prompt" }
 pr3-protocol = { path = "../crate/pr3-protocol", features = ["std"] }
 pr3-tool = { path = "../crate/pr3-tool" }
 serde = "1"

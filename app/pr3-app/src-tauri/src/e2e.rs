@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use pr3_core::{InferenceRequest, ProposedToolCall, Role};
 use tauri::Manager;
@@ -36,6 +37,89 @@ pub fn hold_turn_event(event: &crate::host::TurnEvent) {
     }
 }
 
+/// The canvas programs the scripted model asks for: (title, what to build).
+fn canvas_request(asked: &str) -> Option<(&'static str, &'static str)> {
+    Some(match asked {
+        "Make a 2D tic-tac-toe" => ("Tic-tac-toe", "Two players take turns on a 3 by 3 board"),
+        "Make the board blue" => ("Tic-tac-toe", "Make the board blue"),
+        "Try to escape the sandbox" => ("Sandbox probe", "probe"),
+        "Make a program that freezes" => ("Frozen", "loop forever"),
+        "Make a broken program" => ("Broken", "syntax error"),
+        "Make a program that fails at start" => ("Startup", "fails at start"),
+        _ => return None,
+    })
+}
+
+/// What the writing pass answers for each request, as a model might: the first in a
+/// Markdown fence, which the host takes the code from.
+fn canvas_program(brief: &str) -> String {
+    const BOARD: &str = r#"const ctx = canvas.getContext('2d');
+const board = Array(9).fill('');
+let turn = 'X';
+function draw() {
+  ctx.fillStyle = COLOR; ctx.fillRect(0, 0, 360, 360);
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 4;
+  for (let i = 1; i < 3; i++) {
+    ctx.beginPath(); ctx.moveTo(i * 120, 0); ctx.lineTo(i * 120, 360);
+    ctx.moveTo(0, i * 120); ctx.lineTo(360, i * 120); ctx.stroke();
+  }
+  ctx.fillStyle = '#fff'; ctx.font = '64px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  board.forEach((mark, i) => mark && ctx.fillText(mark, (i % 3) * 120 + 60, Math.floor(i / 3) * 120 + 60));
+}
+canvas.addEventListener('pointerdown', e => {
+  const cell = Math.floor(e.offsetY / 120) * 3 + Math.floor(e.offsetX / 120);
+  if (cell < 0 || cell > 8 || board[cell]) return;
+  board[cell] = turn; alert(turn + ' at ' + cell); turn = turn === 'X' ? 'O' : 'X'; draw();
+});
+draw();
+alert(NAME + ' board ready');"#;
+    const PROBE: &str = r#"const names = ['fetch', 'XMLHttpRequest', 'WebSocket', 'WebTransport', 'EventSource', 'importScripts',
+  'indexedDB', 'caches', 'Worker', 'SharedWorker', 'BroadcastChannel', 'Notification', 'FontFace',
+  'postMessage', 'close', '__TAURI__', '__TAURI_INTERNALS__', 'ipc'];
+const open = [];
+for (const name of names) {
+  let found = false;
+  for (let o = self; o && !found; o = Object.getPrototypeOf(o)) {
+    try { found = Object.prototype.hasOwnProperty.call(o, name) && o[name] !== undefined; } catch { found = true; }
+  }
+  if (found) open.push(name);
+}
+if (!['null', 'pr3-canvas://localhost', 'http://pr3-canvas.localhost', 'https://pr3-canvas.localhost'].includes(self.origin)) open.push('origin');
+if (navigator.storage) open.push('navigator.storage');
+try { eval('1'); open.push('eval'); } catch {}
+try { new Function('return 1')(); open.push('Function'); } catch {}
+import('data:text/javascript,export default 1').then(() => open.push('import'), () => {})
+  .finally(() => alert(open.length ? 'OPEN: ' + open.join(' ') : 'sealed'));"#;
+    if brief.ends_with("Build: probe") {
+        PROBE.into()
+    } else if brief.ends_with("Build: loop forever") {
+        "while (true) {}".into()
+    } else if brief.ends_with("Build: syntax error") {
+        "function (".into()
+    } else if brief.ends_with("Build: fails at start") {
+        // Fixed only when the repair brief carries the error and the line it names, as
+        // the screen that tried the program reported them.
+        if brief.starts_with("This program was written") && brief.contains("\nLine 1 is: draw();") {
+            BOARD
+                .replace("COLOR", "'#7c2d12'")
+                .replace("NAME", "'fixed'")
+        } else {
+            "draw();".into()
+        }
+    } else if brief.starts_with("The current program, \"Tic-tac-toe\":")
+        && brief.ends_with("Build: Make the board blue")
+    {
+        BOARD
+            .replace("COLOR", "'#1d4ed8'")
+            .replace("NAME", "'blue'")
+    } else {
+        let code = BOARD
+            .replace("COLOR", "'#166534'")
+            .replace("NAME", "'green'");
+        format!("Here is the game:\n```javascript\n{code}\n```")
+    }
+}
+
 #[derive(Default)]
 struct ScriptedModel {
     stopped_once: AtomicBool,
@@ -57,6 +141,35 @@ impl Backend for ScriptedModel {
             .rev()
             .find(|m| m.role == Role::User)
             .map_or("", |m| m.content.as_str());
+        if request.id == crate::host::particle_chat::REQUEST {
+            let context: serde_json::Value =
+                serde_json::from_str(last).map_err(|e| e.to_string())?;
+            let intent = match context["latest_message"].as_str() {
+                // A classifier that answers nothing usable keeps the model's own call:
+                // the first turn still exercises the phone's repeated-call failure.
+                Some("OK make something from particles") => "Unclear",
+                Some("Create new particles") => "Intent: create",
+                Some("Yes") => "Intent: accept",
+                Some("Measure their repulsion after ten seconds") => "Intent: physics limits",
+                _ => "Intent: other",
+            };
+            return Ok(Generation {
+                content: intent.into(),
+                ..Default::default()
+            });
+        }
+        // A live call, with no chat model given, says the call model's own answers.
+        if crate::voice_call::answer_tokens(request.id).is_some() {
+            return Err("no chat model in the e2e build".into());
+        }
+        if request.id == crate::host::canvas_chat::REQUEST {
+            let content = canvas_program(last);
+            token(&content);
+            return Ok(Generation {
+                content,
+                ..Default::default()
+            });
+        }
         // Core separates host-supplied notes from the current request with a blank
         // line. The fixture reads those notes for details, and this suffix for intent.
         let asked = last.rsplit("\n\n").next().unwrap_or(last);
@@ -113,6 +226,42 @@ impl Backend for ScriptedModel {
                 });
             } else {
                 result.content = "INVENTED: I sent your files!".into();
+            }
+        } else if asked == "OK make something from particles" {
+            // The phone model repeated this call even after receiving the scene.
+            result.tool_calls.push(ProposedToolCall {
+                name: pr3_tool::ParticleSimulation::NAME.into(),
+                arguments: "{}".into(),
+            });
+        } else if let Some((title, what)) = canvas_request(asked) {
+            if request
+                .messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != Role::User)
+                .any(|m| m.role == Role::Tool)
+            {
+                result.content = "The program could not be shown.".into();
+            } else {
+                result.tool_calls.push(ProposedToolCall {
+                    name: pr3_tool::canvas::NAME.into(),
+                    arguments: serde_json::json!({"title": title, "request": what}).to_string(),
+                });
+            }
+        } else if asked == "Show the six-key maze" {
+            if request
+                .messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != Role::User)
+                .any(|m| m.role == Role::Tool)
+            {
+                result.content = "The visualization is ready.".into();
+            } else {
+                result.tool_calls.push(ProposedToolCall {
+                    name: "solve_key_maze".into(),
+                    arguments: "{}".into(),
+                });
             }
         } else if asked.starts_with("Search my documents:") {
             if last_tool.is_none() {
@@ -179,6 +328,42 @@ impl Backend for ScriptedModel {
                 ..Generation::default()
             });
         }
+        // Spoken answers for the call and voice-language workflows, a word every 60 ms,
+        // so the first sentence is spoken while the rest are written, and Stop can cut
+        // it short.
+        const SPOKEN: [(&str, &str); 2] = [
+            (
+                "Tell me three things",
+                "Calls work both ways. You can talk while I answer. Say goodbye when you are done.",
+            ),
+            (
+                "Say hello in Persian",
+                "Here it is in Persian. سلام دوست من.",
+            ),
+        ];
+        let asked = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.rsplit("\n\n").next());
+        if let Some(&(_, answer)) = SPOKEN.iter().find(|(question, _)| asked == Some(*question)) {
+            for (i, word) in answer.split(' ').enumerate() {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(crate::task::STOPPED.into());
+                }
+                token(&if i == 0 {
+                    word.to_owned()
+                } else {
+                    format!(" {word}")
+                });
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            return Ok(Generation {
+                content: answer.into(),
+                ..Generation::default()
+            });
+        }
         self.generate(request, token)
     }
 
@@ -219,13 +404,16 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(store) = &store {
         app.manage(crate::documents::Library(store.clone()));
     }
-    app.manage(crate::compose_host(
-        Arc::new(ScriptedModel::default()),
-        store,
-        None,
-        30,
-        None,
-    )?);
+    // A live call may have a real chat model write its answers when the call model's
+    // own would not do (script/live-call.sh --chat).
+    let model: Arc<dyn Backend> = match std::env::var_os("PR3_E2E_CHAT_MODEL") {
+        Some(path) if std::env::var_os("PR3_E2E_REAL_CALL").is_some() => Arc::new(
+            crate::llama::LlamaBackend::load(std::path::Path::new(&path))
+                .map_err(|e| format!("the chat model {}: {e}", path.display()))?,
+        ),
+        _ => Arc::new(ScriptedModel::default()),
+    };
+    app.manage(crate::compose_host(model, store, None, 30, None)?.with_program_trials());
     app.manage(crate::models::Models::new(
         Some(&dir),
         Err("Model downloads disabled in E2E".into()),
@@ -233,7 +421,423 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Exercise production Web settings without giving the fixture host a fetcher:
     // synthetic provider keys can never reach the network in these workflows.
     app.manage(crate::web::open(Some(&dir), true).0);
-    app.manage(crate::speech::Speech::open(app.handle()));
+    let heard = dir.join("pack-heard.txt");
+    app.manage(crate::speech_pack::SpeechPack::scripted(
+        crate::speech_pack::Scripted {
+            microphone: Arc::new(PlayedMicrophone::default()),
+            transcribe: Arc::new(move |_audio| {
+                Ok(std::fs::read_to_string(&heard)
+                    .unwrap_or_else(|_| "سلام، امروز هوا چطوره؟".to_string()))
+            }),
+            installed: AtomicBool::new(false),
+        },
+    ));
+    if std::env::var_os("PR3_E2E_REAL_CALL").is_some() {
+        // Live audio, to try calls and the microphone button by voice without the
+        // user's data: the call model from the repository's model/lfm3-omni/, where
+        // debug builds find it, and this device's microphone, speaker, recognizer and
+        // voice.
+        app.manage(crate::voice_call::VoiceCall::new(
+            Some(&dir),
+            crate::config::Config::built_in()?.call,
+        ));
+        app.manage(crate::speech::Speech::open(app.handle()));
+        crate::documents::folders::start(app.handle());
+        return Ok(());
+    }
+    manage_scripted_call(app, dir.clone());
+    let (ears, voice) = (dir.clone(), Arc::new(VoiceQueue::new(&dir)));
+    app.manage(crate::speech::Speech::scripted(crate::speech::Scripted {
+        open: Box::new(move |chosen| {
+            let locale = chosen.unwrap_or("en-US").to_owned();
+            pr3_speech::Engines {
+                recognizer: if HEARS.contains(&locale.as_str()) {
+                    Ok(Box::new(ScriptedEars::new(&ears, locale.clone())))
+                } else {
+                    Err(pr3_speech::SpeechError::Unavailable(format!(
+                        "no on-device speech recognition for {locale} on this device"
+                    )))
+                },
+                voice: Ok(Box::new(ScriptedVoice {
+                    queue: voice.clone(),
+                    locale,
+                })),
+            }
+        }),
+        hears: HEARS.map(str::to_owned).to_vec(),
+        voices: VOICES.map(str::to_owned).to_vec(),
+    }));
     crate::documents::folders::start(app.handle());
     Ok(())
+}
+
+/// The speech pack's microphone in the e2e build: 1.2 seconds of a tone the pack takes
+/// for speech, then quiet, in real time while it captures. The tone is played once, as a
+/// user says a thing once: PR3 listening again after its answer hears only quiet.
+#[derive(Default)]
+struct PlayedMicrophone {
+    /// Samples played so far, and whether it is capturing.
+    played: Mutex<(usize, bool)>,
+}
+
+impl pr3_speech::Microphone for PlayedMicrophone {
+    fn start(&self) -> Result<(), pr3_speech::SpeechError> {
+        self.played.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        Ok(())
+    }
+
+    fn read(&self, timeout: Duration) -> Result<Vec<f32>, pr3_speech::SpeechError> {
+        let chunk = Duration::from_millis(100).min(timeout);
+        std::thread::sleep(chunk);
+        let mut played = self.played.lock().unwrap_or_else(PoisonError::into_inner);
+        let (start, capturing) = *played;
+        if !capturing {
+            return Err(pr3_speech::SpeechError::Platform("not capturing".into()));
+        }
+        let rate = pr3_speech::SAMPLE_RATE;
+        let count = rate * usize::try_from(chunk.as_millis()).unwrap_or(100) / 1000;
+        let tone = rate * 12 / 10;
+        let samples = (start..start + count)
+            .map(|i| {
+                if i < tone {
+                    0.3 * (i as f32 * 200.0 * std::f32::consts::TAU / rate as f32).sin()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        played.0 = start + count;
+        Ok(samples)
+    }
+
+    fn stop(&self) {
+        self.played.lock().unwrap_or_else(PoisonError::into_inner).1 = false;
+    }
+}
+
+/// The call's scripted ends: a microphone that plays a tone, a speaker into silence, and
+/// a model that answers naming the call's language and voice.
+fn manage_scripted_call(app: &tauri::App, call_dir: PathBuf) {
+    app.manage(crate::voice_call::VoiceCall::scripted(
+        Arc::new(AtomicBool::new(false)),
+        Box::new(move |language, voice| {
+            (
+                Arc::new(PlayedMicrophone::default()),
+                Arc::new(ScriptedSpeaker::default()),
+                Arc::new(ScriptedTalker {
+                    heard: call_dir.join("call-heard.txt"),
+                    said: format!("{language}, {}", voice.as_str()),
+                }),
+            )
+        }),
+    ));
+}
+
+/// The call model in the e2e build: it hears what the e2e folder's `call-heard.txt`
+/// says (or a question about dinner), and answers naming the call's language and voice,
+/// with half a second of quiet for speech.
+struct ScriptedTalker {
+    heard: PathBuf,
+    said: String,
+}
+
+struct ScriptedReply(Mutex<(std::collections::VecDeque<pr3_speech::Said>, bool)>);
+
+impl pr3_speech::Talker for ScriptedTalker {
+    fn hear(&self, _samples: Vec<f32>) -> Result<(), pr3_speech::SpeechError> {
+        Ok(())
+    }
+
+    fn answer(&self) -> Result<Box<dyn pr3_speech::Reply>, pr3_speech::SpeechError> {
+        use pr3_speech::Said;
+        let heard = std::fs::read_to_string(&self.heard)
+            .unwrap_or_else(|_| "What should I cook tonight?".to_string());
+        let pieces = [
+            Said::Heard(heard.trim().to_string()),
+            Said::Text("Try a quick vegetable pasta. ".to_string()),
+            Said::Text(format!("Said in {}.", self.said)),
+            Said::Audio(vec![0.0; pr3_speech::SPOKEN_RATE / 2]),
+        ];
+        Ok(Box::new(ScriptedReply(Mutex::new((pieces.into(), false)))))
+    }
+}
+
+impl pr3_speech::Reply for ScriptedReply {
+    fn next(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<pr3_speech::Said>, pr3_speech::SpeechError> {
+        std::thread::sleep(timeout.min(Duration::from_millis(20)));
+        let mut reply = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let stopped = reply.1;
+        Ok(Some(match reply.0.pop_front() {
+            Some(said) if !stopped => said,
+            _ => pr3_speech::Said::Done { stopped },
+        }))
+    }
+
+    fn stop(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+    }
+}
+
+/// The call's speaker in the e2e build: it "plays" in real time, into silence.
+#[derive(Default)]
+struct ScriptedSpeaker {
+    until: Mutex<Option<std::time::Instant>>,
+}
+
+impl pr3_speech::Speaker for ScriptedSpeaker {
+    fn play(&self, samples: &[f32]) -> Result<(), pr3_speech::SpeechError> {
+        let mut until = self.until.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        let from = until.filter(|t| *t > now).unwrap_or(now);
+        let rate = u32::try_from(pr3_speech::SPOKEN_RATE).unwrap_or(24_000);
+        let length = u32::try_from(samples.len()).unwrap_or(u32::MAX);
+        *until = Some(from + Duration::from_secs(1) * length / rate);
+        Ok(())
+    }
+
+    fn playing(&self) -> bool {
+        self.until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|t| t > std::time::Instant::now())
+    }
+
+    fn stop(&self) {
+        *self.until.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    fn loudspeaker(&self, _on: bool) -> bool {
+        true
+    }
+}
+
+/// The languages the scripted recognizer hears, and those it has voices for: Persian
+/// is spoken but not heard, as on a Mac.
+const HEARS: [&str; 2] = ["de-DE", "en-US"];
+const VOICES: [&str; 3] = ["de-DE", "en-US", "fa-IR"];
+
+/// Speech for the call workflow, through files in the e2e folder: the recognizer hears
+/// the words a test writes to `heard.txt`, one every 40 ms, and the voice says what it
+/// is given in turn, 40 ms a character, writing each line to `spoken.txt` as it starts.
+struct ScriptedEars {
+    heard: PathBuf,
+    log: PathBuf,
+    locale: String,
+    session: Mutex<Option<EarsSession>>,
+}
+
+struct EarsSession {
+    done: Arc<AtomicBool>,
+    words: Arc<Mutex<Vec<String>>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl ScriptedEars {
+    fn new(dir: &std::path::Path, locale: String) -> Self {
+        Self {
+            heard: dir.join("heard.txt"),
+            log: dir.join("spoken.txt"),
+            locale,
+            session: Mutex::new(None),
+        }
+    }
+
+    fn end(&self) -> Option<String> {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        session.done.store(true, Ordering::Release);
+        let _ = session.thread.join();
+        let words = session
+            .words
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .join(" ");
+        Some(words)
+    }
+}
+
+fn log_line(path: &std::path::Path, line: &str) {
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+impl pr3_speech::Recognizer for ScriptedEars {
+    fn start(&self, on_heard: pr3_speech::OnHeard) -> Result<(), pr3_speech::SpeechError> {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if session.is_some() {
+            return Err(pr3_speech::SpeechError::Busy);
+        }
+        log_line(&self.log, "[listening]");
+        let done = Arc::new(AtomicBool::new(false));
+        let words = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (stop, heard_words, heard) = (done.clone(), words.clone(), self.heard.clone());
+        let thread = std::thread::spawn(move || {
+            let mut coming = std::collections::VecDeque::new();
+            while !stop.load(Ordering::Acquire) {
+                if let Ok(text) = std::fs::read_to_string(&heard)
+                    && !text.trim().is_empty()
+                {
+                    let _ = std::fs::write(&heard, b"");
+                    coming.extend(text.split_whitespace().map(str::to_owned));
+                }
+                if let Some(word) = coming.pop_front() {
+                    let partial = {
+                        let mut words = heard_words.lock().unwrap_or_else(|e| e.into_inner());
+                        words.push(word);
+                        words.join(" ")
+                    };
+                    on_heard(pr3_speech::Heard::Partial(&partial));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        });
+        *session = Some(EarsSession {
+            done,
+            words,
+            thread,
+        });
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<String, pr3_speech::SpeechError> {
+        self.end().ok_or(pr3_speech::SpeechError::NotListening)
+    }
+
+    fn cancel(&self) {
+        self.end();
+    }
+
+    fn locale(&self) -> &str {
+        &self.locale
+    }
+
+    fn begin_call(&self) -> bool {
+        log_line(&self.log, "[call]");
+        true
+    }
+
+    fn end_call(&self) {
+        log_line(&self.log, "[end call]");
+    }
+}
+
+/// One voice for every language, as a device has: what is said in one language waits
+/// for what is said in another.
+struct VoiceQueue {
+    log: PathBuf,
+    state: Arc<(Mutex<VoiceState>, std::sync::Condvar)>,
+}
+
+/// The voice of one language. A line in another language is written to `spoken.txt`
+/// as "said in fa-IR: …", and fails like a device's where no voice speaks it.
+struct ScriptedVoice {
+    queue: Arc<VoiceQueue>,
+    locale: String,
+}
+
+#[derive(Default)]
+struct VoiceState {
+    waiting: std::collections::VecDeque<String>,
+    busy: bool,
+    generation: u64,
+}
+
+impl VoiceQueue {
+    /// A thread says each line in turn, writing it to `spoken.txt` as it starts.
+    fn new(dir: &std::path::Path) -> Self {
+        let state = Arc::new((Mutex::new(VoiceState::default()), std::sync::Condvar::new()));
+        let (shared, log) = (state.clone(), dir.join("spoken.txt"));
+        std::thread::spawn(move || {
+            let (lock, ready) = &*shared;
+            loop {
+                let (text, generation) = {
+                    let mut voice = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while voice.waiting.is_empty() {
+                        voice = ready.wait(voice).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let text = voice.waiting.pop_front().unwrap_or_default();
+                    voice.busy = true;
+                    (text, voice.generation)
+                };
+                log_line(&log, &text);
+                for _ in 0..text.chars().count() * 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if lock.lock().unwrap_or_else(|e| e.into_inner()).generation != generation {
+                        break;
+                    }
+                }
+                let mut voice = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if voice.generation == generation {
+                    voice.busy = false;
+                }
+            }
+        });
+        Self {
+            log: dir.join("spoken.txt"),
+            state,
+        }
+    }
+
+    fn add(&self, text: &str) {
+        let (lock, ready) = &*self.state;
+        lock.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting
+            .push_back(text.to_owned());
+        ready.notify_one();
+    }
+}
+
+impl pr3_speech::Voice for ScriptedVoice {
+    fn say(
+        &self,
+        text: &str,
+        locale: Option<&str>,
+        queue: bool,
+    ) -> Result<(), pr3_speech::SpeechError> {
+        let line = match locale {
+            Some(other) if other != self.locale => {
+                if !VOICES.contains(&other) {
+                    return Err(pr3_speech::SpeechError::Unavailable(format!(
+                        "no voice for {other} on this device"
+                    )));
+                }
+                format!("said in {other}: {text}")
+            }
+            _ => format!("said: {text}"),
+        };
+        if !queue {
+            pr3_speech::Voice::stop(self);
+        }
+        self.queue.add(&line);
+        Ok(())
+    }
+
+    fn speaking(&self) -> bool {
+        let voice = self.queue.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        voice.busy || !voice.waiting.is_empty()
+    }
+
+    fn stop(&self) {
+        let log = &self.queue.log;
+        let mut voice = self.queue.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if voice.busy || !voice.waiting.is_empty() {
+            log_line(log, "[stopped]");
+        }
+        voice.waiting.clear();
+        voice.busy = false;
+        voice.generation += 1;
+    }
 }

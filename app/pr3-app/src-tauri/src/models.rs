@@ -16,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager};
 
 use crate::config::{Config, Device, ModelEntry};
-use crate::host::{Backend, LoadingBackend, MockBackend};
+use crate::host::{Backend, Host, LoadingBackend, MockBackend};
 use crate::llama;
 use crate::network;
 
@@ -345,6 +345,64 @@ pub struct Models {
     /// Bumped by each load, so a slower earlier load never replaces a later choice.
     generation: AtomicU64,
     loaders: Mutex<Vec<JoinHandle<()>>>,
+    /// The models in memory, loaded or loading: at most one.
+    residency: Arc<Residency>,
+}
+
+/// Keeps a second model out of memory until the first is gone. Each model holds a
+/// `Resident` from before it loads until its memory is free, and a load waits for none
+/// to be held: a turn, a summary or a paired phone may still be answering with the
+/// model before (each takes the model afresh for its next answer and is told the new
+/// one is loading), and an earlier choice may still be loading. Two together can be
+/// more than a phone or computer holds: 4B and 2B on an iPhone, 27B twice on a Mac.
+#[derive(Default)]
+struct Residency {
+    count: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// One model in memory; see `Residency`.
+struct Resident(Arc<Residency>);
+
+impl Drop for Resident {
+    fn drop(&mut self) {
+        let mut count = lock(&self.0.count);
+        *count = count.saturating_sub(1);
+        self.0.freed.notify_all();
+    }
+}
+
+impl Residency {
+    /// Waits until no model is in memory and admits one, unless `give_up` says to
+    /// first: a later choice came, or the app is quitting.
+    fn admit(self: &Arc<Self>, give_up: impl Fn() -> bool) -> Option<Resident> {
+        let mut count = lock(&self.count);
+        while *count > 0 {
+            if give_up() {
+                return None;
+            }
+            count = self.wait(count);
+        }
+        *count += 1;
+        Some(Resident(Arc::clone(self)))
+    }
+
+    /// Waits until no model is in memory or `deadline` passes. Whether none is.
+    fn wait_until_free(&self, deadline: Instant) -> bool {
+        let mut count = lock(&self.count);
+        while *count > 0 && Instant::now() < deadline {
+            count = self.wait(count);
+        }
+        *count == 0
+    }
+
+    /// Waits a moment for a model to be freed, so callers can check what else changed.
+    fn wait<'a>(&self, count: MutexGuard<'a, usize>) -> MutexGuard<'a, usize> {
+        match self.freed.wait_timeout(count, Duration::from_millis(50)) {
+            Ok((count, _)) => count,
+            Err(poisoned) => poisoned.into_inner().0,
+        }
+    }
 }
 
 /// One model as the Models panel shows it.
@@ -418,6 +476,7 @@ impl Models {
             running: Mutex::default(),
             generation: AtomicU64::new(0),
             loaders: Mutex::default(),
+            residency: Arc::default(),
         }
     }
 
@@ -523,8 +582,9 @@ impl Models {
         crate::set_backend(app, Arc::new(mock));
     }
 
-    /// Loads `path` in the background; until it is ready the UI shows "loading…". The
-    /// previous model is let go first, so two never fill the memory together.
+    /// Loads `path` in the background; until it is ready the UI shows "loading…". It
+    /// loads once the previous model's memory is free, so two never fill it together
+    /// (`Residency`).
     fn load(&self, app: &tauri::AppHandle, id: Option<String>, path: PathBuf) {
         let ticket = {
             let mut running = lock(&self.running);
@@ -538,8 +598,19 @@ impl Models {
         };
         let handle = app.clone();
         let loader = std::thread::spawn(move || {
-            let loaded = llama::LlamaBackend::load(&path);
             let models = handle.state::<Models>();
+            let host = handle.state::<Host>();
+            let stale = || models.generation.load(Ordering::SeqCst) != ticket;
+            let Some(resident) = models
+                .residency
+                .admit(|| stale() || host.is_shutting_down())
+            else {
+                return;
+            };
+            if host.is_shutting_down() {
+                return;
+            }
+            let loaded = llama::LlamaBackend::load(&path).map(|b| b.freeing(resident));
             let mut running = lock(&models.running);
             if models.generation.load(Ordering::SeqCst) != ticket {
                 // Another choice came meanwhile; this model is dropped unused.
@@ -641,6 +712,11 @@ impl Models {
         result.map_err(|e| e.to_string())?;
         self.mobile_data.store(allowed, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether the user lets downloads use mobile data (phones only).
+    pub fn mobile_data_allowed(&self) -> bool {
+        self.mobile_data.load(Ordering::Relaxed)
     }
 
     /// Starts downloading model `id` in the background; on a phone on mobile data it waits
@@ -815,8 +891,11 @@ impl Models {
         lock(&self.downloads).remove(id);
         let was_running = lock(&self.running).id.as_deref() == Some(id);
         if was_running {
-            // Let go of the model first: Windows cannot delete a file that is mapped.
+            // Let go of the model first, and wait a while for an answer still using it
+            // to end: Windows cannot delete a file that is mapped.
             self.install_stand_in(app, MockBackend::failed_model("its model was deleted"));
+            self.residency
+                .wait_until_free(Instant::now() + Duration::from_secs(10));
         }
         if self.selected().as_deref() == Some(id) {
             self.select(None)?;
@@ -870,13 +949,12 @@ pub fn use_model(
     models.choose(&app, &id)
 }
 
+/// Off the main thread: deleting the running model waits for an answer still using it.
 #[tauri::command]
-pub fn delete_model(
-    app: tauri::AppHandle,
-    id: String,
-    models: tauri::State<'_, Models>,
-) -> Result<(), String> {
-    models.delete(&app, &id)
+pub async fn delete_model(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Models>().delete(&app, &id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -1241,6 +1319,47 @@ mod tests {
         );
         assert!(!partial_path(&dest, &sha256).exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_model_loads_only_once_the_one_before_is_freed() {
+        let residency = Arc::new(Residency::default());
+        let first = residency.admit(|| false).unwrap();
+        let admitted = Arc::new(AtomicBool::new(false));
+        let (shared, flag) = (Arc::clone(&residency), Arc::clone(&admitted));
+        let second = std::thread::spawn(move || {
+            let resident = shared.admit(|| false);
+            flag.store(true, Ordering::SeqCst);
+            resident
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!admitted.load(Ordering::SeqCst), "two models in memory");
+        assert!(!residency.wait_until_free(Instant::now()));
+        drop(first);
+        let second = second.join().unwrap();
+        assert!(admitted.load(Ordering::SeqCst) && second.is_some());
+        drop(second);
+        assert!(residency.wait_until_free(Instant::now()));
+    }
+
+    #[test]
+    fn a_load_overtaken_by_a_later_choice_gives_up_waiting() {
+        let residency = Arc::new(Residency::default());
+        let _running = residency.admit(|| false).unwrap();
+        let overtaken = Arc::new(AtomicBool::new(false));
+        let later = Arc::clone(&overtaken);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            later.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        assert!(
+            residency
+                .admit(|| overtaken.load(Ordering::SeqCst))
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(*lock(&residency.count), 1);
     }
 
     #[test]

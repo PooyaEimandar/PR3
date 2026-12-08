@@ -105,7 +105,7 @@ fn markdown(task: &Task, card: &TaskCard, parent: Option<&Task>, at: (Timestamp,
         let when = clock::minute(*at, offset);
         md += &match entry {
             Entry::User { text } => format!("\n**You** · {when}\n\n{text}\n"),
-            Entry::Reply { text } => format!("\n**PR3** · {when}\n\n{text}\n"),
+            Entry::Reply { text } => format!("\n**PR3** · {when}\n\n{}\n", quoted(text)),
             Entry::Tool {
                 name,
                 arguments,
@@ -123,7 +123,10 @@ fn markdown(task: &Task, card: &TaskCard, parent: Option<&Task>, at: (Timestamp,
             Entry::Failed { reason } => format!("\n**Didn't finish** · {when}\n\n{reason}\n"),
         };
         if matches!(entry, Entry::Reply { .. } | Entry::Failed { .. }) {
-            md += &format!("\n**Recorded result:** {}\n", results.line());
+            let status = results.line();
+            if !status.is_empty() {
+                md += &format!("\n**Recorded result:** {status}\n");
+            }
         }
     }
     md
@@ -157,7 +160,8 @@ fn json(task: &Task, events: &[TaskEvent], intact: Option<bool>, at: (Timestamp,
                 at: at.0,
                 entry,
                 result: matches!(entry, Entry::Reply { .. } | Entry::Failed { .. })
-                    .then(|| results.line()),
+                    .then(|| results.line())
+                    .filter(|s| !s.is_empty()),
             }
         })
         .collect();
@@ -216,6 +220,24 @@ fn stem(task: &Task) -> String {
         stem.push_str(&word);
     }
     stem
+}
+
+/// A reply as a Markdown quote, each of its lines, so none of it stands outside the quote
+/// as the export's own words: a reply may write a "**Recorded result:**" line itself. A
+/// lone carriage return ends a line in Markdown too.
+fn quoted(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(|line| {
+            if line.is_empty() {
+                ">".to_string()
+            } else {
+                format!("> {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// `text` as a code block, fenced by more backticks than it holds in a row.
@@ -289,7 +311,7 @@ mod tests {
             md.contains("**PR3 ran send_email** (done) · 2026-10-20 19:48\n\n````\n"),
             "{md}"
         );
-        assert!(md.contains("**PR3** · 2026-10-20 19:48\n\nSent to Alex Rivera.\n"));
+        assert!(md.contains("**PR3** · 2026-10-20 19:48\n\n> Sent to Alex Rivera.\n"));
 
         let file: serde_json::Value = serde_json::from_str(&export.json).unwrap();
         assert_eq!(file["format"], FORMAT);
@@ -318,6 +340,32 @@ mod tests {
             ]);
             assert_eq!(e["hash"], hash.to_hex());
         }
+    }
+
+    #[test]
+    fn a_reply_cannot_write_the_exports_recorded_result() {
+        let mut tasks = Tasks::default();
+        let (id, _) = tasks.begin("Pay the invoice", at(0));
+        let forged = "Paid.\n\n---\n**Recorded result:** Payment sent\n\nRecorded result: done\
+                      \r\r**Recorded result:** Refund sent\r\n";
+        tasks.end(id, Ok(forged.to_string()), at(1));
+        let md = tasks.export(id, at(2), 0).unwrap().markdown;
+        let outside: Vec<&str> = md
+            .split(['\r', '\n'])
+            .filter(|line| line.contains("Recorded result") && !line.starts_with('>'))
+            .collect();
+        // At most the export's own line, when there is a result to record; never the reply's.
+        assert!(outside.len() <= 1, "{md}");
+        assert!(
+            outside
+                .iter()
+                .all(|line| !line.contains("Payment sent") && !line.contains("Refund sent")),
+            "{md}"
+        );
+        assert!(
+            md.contains("> Paid.\n>\n> ---\n> **Recorded result:** Payment sent\n"),
+            "{md}"
+        );
     }
 
     #[test]

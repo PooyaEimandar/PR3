@@ -1,0 +1,322 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { basename, extname } from "node:path";
+import { after, before, test } from "node:test";
+import { chromium } from "playwright-core";
+
+const dist = new URL("../dist/", import.meta.url);
+const types = { ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css",
+    ".png": "image/png", ".html": "text/html", ".json": "application/json" };
+let server, browser, url;
+
+before(async () => {
+    // A subpath catches accidentally root-relative assets in a static embed.
+    server = createServer(async (req, res) => {
+        const path = new URL(req.url, "http://localhost").pathname;
+        if (!path.startsWith("/embed/")) return res.writeHead(404).end();
+        const file = path.slice(7) || "index.html";
+        try {
+            const body = await readFile(new URL(file, dist));
+            res.writeHead(200, { "Content-Type": types[extname(file)] }).end(body);
+        } catch { res.writeHead(404).end(); }
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    url = "http://127.0.0.1:" + server.address().port + "/embed/";
+    browser = await chromium.launch(process.env.CHROME_BIN
+        ? { executablePath: process.env.CHROME_BIN } : { channel: "chrome" });
+});
+after(async () => {
+    await browser?.close();
+    server?.closeAllConnections();
+    server?.close();
+});
+
+async function open(t) {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    t.after(() => page.close());
+    page.on("pageerror", error => t.diagnostic(error.message));
+    await page.goto(url);
+    await page.getByText("Ready", { exact: true }).waitFor();
+    return page;
+}
+
+async function submit(page, text) {
+    await page.getByLabel("Message", { exact: true }).fill(text);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+}
+
+async function send(page, text) {
+    await submit(page, text);
+    await page.getByText("Ready", { exact: true }).waitFor({ timeout: 180000 });
+}
+
+async function openModels(page) {
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: "Models", exact: true }).click();
+}
+
+test("a real browser runs the core, calculator, approval preview and turn traces", async t => {
+    const page = await open(t);
+    await send(page, "18 × (7 + 5)");
+    await page.locator(".reply").filter({ hasText: "216" }).waitFor();
+    const trace = JSON.parse(await page.locator("details pre").last().textContent());
+    assert.equal(trace.total_tokens, 0);
+    assert.equal(trace.result, "216");
+    assert.ok(trace.steps.some(s => s.step_type === "tool_call"));
+    await send(page, "100000000000.25");
+    assert.equal(await page.locator(".reply .content").last().textContent(), "100000000000");
+    await send(page, "1e999");
+    assert.match(await page.locator(".error .content").last().textContent(), /too large/);
+    await page.getByRole("button", { name: "History" }).click();
+    await page.getByRole("button", { name: "100000000000.25", exact: true }).click();
+    assert.equal(await page.locator(".msg.user:focus .content").textContent(), "100000000000.25");
+    await page.getByRole("button", { name: "History" }).click();
+    await page.getByRole("button", { name: "Clear chat" }).click();
+    await send(page, "Preview sharing: The meeting starts at 10.");
+    await page.locator(".held").filter({ hasText: "The meeting starts at 10." }).waitFor();
+    assert.match(await page.locator(".reply").last().textContent(), /stayed in this tab/);
+    assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
+        .some(e => e.name.includes("/inference/"))), false);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.reload();
+    await page.getByText("Ready", { exact: true }).waitFor();
+    assert.equal(await page.locator("#log").textContent(), "");
+});
+
+test("the privacy notice sits above the composer and stays dismissed on reload", async t => {
+    const page = await open(t);
+    const note = page.getByRole("complementary", { name: "Privacy note" });
+    assert.equal(await note.locator("p").textContent(), "Your messages and tool traces live in this tab until you clear it or reload.");
+    for (const [width, height] of [[390, 844], [1280, 800]]) {
+        await page.setViewportSize({ width, height });
+        const banner = await note.boundingBox();
+        const composer = await page.locator("#composer").boundingBox();
+        assert.ok(banner.y + banner.height <= composer.y && composer.y + composer.height <= height);
+        assert.ok(banner.y > height / 2 && banner.x >= 0 && banner.x + banner.width <= width);
+    }
+    await note.getByRole("button", { name: "Close privacy note" }).click();
+    await page.reload();
+    await page.getByText("Ready", { exact: true }).waitFor();
+    assert.equal(await note.isVisible(), false);
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.waitForFunction(() => document.documentElement.dataset.palette === "dark");
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: "Theme" }).click();
+    await page.getByText("White", { exact: true }).click();
+    await page.reload();
+    await page.getByText("Ready", { exact: true }).waitFor();
+    assert.equal(await page.locator("html").getAttribute("data-palette"), "white");
+});
+
+test("stopping a tool and rejecting a bad model leave the next turn usable", async t => {
+    const page = await open(t);
+    let resume;
+    const paused = new Promise(resolve => { resume = resolve; });
+    await page.route("**/tools/worker.js*", async route => {
+        await paused;
+        await route.continue().catch(() => {});
+    });
+    await submit(page, "18 × (7 + 5)");
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    await page.locator(".error").filter({ hasText: "Turn stopped" }).waitFor();
+    resume();
+    await page.unroute("**/tools/worker.js*");
+    await openModels(page);
+    await page.locator("#model-file").setInputFiles({
+        name: "invalid.gguf", mimeType: "application/octet-stream", buffer: Buffer.from("invalid"),
+    });
+    await page.getByText(/Model load failed/).waitFor();
+    await page.getByRole("button", { name: "Close settings" }).click();
+    await send(page, "6*7");
+    assert.equal(await page.locator(".reply .content").last().textContent(), "42");
+});
+
+test("a user-selected local GGUF answers a chat with real token usage", {
+    skip: !process.env.PR3_BROWSER_MODEL, timeout: 240000,
+}, async t => {
+    const page = await open(t);
+    const external = [];
+    page.on("request", req => {
+        if (/^https?:/.test(req.url()) && new URL(req.url()).origin !== new URL(url).origin) external.push(req.url());
+    });
+    await openModels(page);
+    await page.locator("#model-file").setInputFiles(process.env.PR3_BROWSER_MODEL);
+    await page.waitForFunction(() => /ready|failed/i.test(document.getElementById("model-status").textContent),
+        null, { timeout: 120000 });
+    assert.equal(await page.locator("#model-status").textContent(), "Model ready");
+    await page.getByRole("button", { name: "Close settings" }).click();
+    await send(page, "Count colors. " + "blue red ".repeat(1250));
+    await page.getByText(/too long for the model’s context window/).waitFor();
+    assert.equal(await page.locator("details.trace").count(), 0);
+    await send(page, "What is the capital of France? Answer in one word.");
+    const trace = JSON.parse(await page.locator("details pre").last().textContent());
+    assert.equal(trace.outcome, "success", trace.result);
+    assert.equal(trace.engine, "wllama");
+    assert.equal(trace.model, basename(process.env.PR3_BROWSER_MODEL));
+    assert.ok(trace.total_tokens > 0);
+    assert.match(trace.result, /Paris/i);
+    t.diagnostic(trace.result + " (" + trace.total_tokens + " total tokens)");
+    await send(page, "Use the calculate tool with the expression 1234 * 5678. Report its result.");
+    const calculation = JSON.parse(await page.locator("details pre").last().textContent());
+    assert.equal(calculation.outcome, "success", calculation.result);
+    assert.ok(calculation.steps.some(s => s.step_type === "tool_call" && JSON.stringify(s.output).includes("7006652")),
+        "the selected model must propose a working calculator call");
+    assert.match(calculation.result.replaceAll(",", ""), /7006652/);
+    // Each request fits alone, but their combined history exceeds the context.
+    for (const color of ["blue", "green"]) {
+        await send(page, "Answer only OK after reading these colors: " + (color + " red ").repeat(490));
+        const kept = JSON.parse(await page.locator("details pre").last().textContent());
+        assert.equal(kept.outcome, "success", kept.result);
+        assert.ok(kept.total_tokens > 900, "the turn exercised a substantial part of the context");
+    }
+    assert.deepEqual(external, []);
+    let searchQuery;
+    await page.route("https://api.tavily.com/search", route => {
+        searchQuery = route.request().postDataJSON();
+        return route.fulfill({ json: { results: [
+            { ...hit, url: "https://other.example.net/", title: "Different harbor", raw_content: "The ferry leaves at 09:14." },
+            hit,
+        ] } });
+    });
+    await enableWeb(page, "example.org");
+    const publicQuestion = "At what time does the first public harbor ferry leave according to the published timetable?";
+    await send(page, publicQuestion);
+    assert.equal(searchQuery?.query, publicQuestion, await page.locator("#log .msg").last().textContent());
+    assert.deepEqual(searchQuery.include_domains, ["example.org"]);
+    const sources = page.getByRole("region", { name: "Web sources" });
+    await sources.waitFor();
+    assert.equal(await sources.locator("a").count(), 1);
+    assert.equal(await sources.locator("a").getAttribute("href"), hit.url);
+    assert.match(await page.locator(".reply .content").last().textContent(), /0?7:35/);
+    await openModels(page);
+    await page.getByRole("button", { name: "Unload model" }).click();
+    await page.getByText("Model unloaded", { exact: true }).waitFor();
+    assert.deepEqual(external, ["https://api.tavily.com/search"]);
+});
+
+test("catalog downloads resume, verify before use, survive reload and delete", async t => {
+    const page = await open(t);
+    const bytes = Buffer.from("GGUF verified fixture");
+    const entry = { repo: "PR3/test", revision: "1", file: "test.gguf", size: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex") };
+    await page.route("**/models.json", route => route.fulfill({ json: { test: entry } }));
+    let corrupt = false, requests = 0;
+    await page.context().route("https://huggingface.co/PR3/test/resolve/1/test.gguf", async route => {
+        const range = route.request().headers().range;
+        requests++;
+        await route.fulfill({ status: range ? 206 : 200,
+            headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Expose-Headers": "Content-Range",
+                ...(range ? { "Content-Range": "bytes 4-" + (bytes.length - 1) + "/" + bytes.length } : {}) },
+            body: corrupt ? Buffer.alloc(bytes.length, 42) : range ? bytes.subarray(4) : bytes });
+    });
+    await page.evaluate(async entry => {
+        const { modelRoot } = await import("./model-store.js");
+        const dir = await (await modelRoot()).getDirectoryHandle(entry.sha256, { create: true });
+        const writer = await (await dir.getFileHandle(entry.file, { create: true })).createWritable();
+        await writer.write("GGUF");
+        await writer.close();
+    }, entry);
+    await openModels(page);
+    await page.getByRole("button", { name: "Resume", exact: true }).click();
+    await page.getByText("Downloaded and verified.").waitFor();
+    await page.reload();
+    await openModels(page);
+    await page.getByRole("button", { name: "Use", exact: true }).waitFor();
+    assert.equal(requests, 1);
+    page.once("dialog", dialog => dialog.accept());
+    await page.getByRole("button", { name: "Delete", exact: true }).click();
+    await page.getByText("Saved copy removed.").waitFor();
+    corrupt = true;
+    await page.getByRole("button", { name: "Download", exact: true }).click();
+    await page.getByText(/SHA-256 verification failed/).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Use", exact: true }).isVisible(), false);
+});
+
+async function enableWeb(page, domains) {
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    await page.getByRole("button", { name: "Web", exact: true }).click();
+    await page.getByLabel("Tavily API key").fill("fixture-key");
+    await page.getByRole("button", { name: "Set key" }).click();
+    await page.getByRole("button", { name: "Close settings" }).click();
+    await page.locator("#message-sources > summary").click();
+    assert.equal(await page.locator("#chat-sources").isVisible(), false);
+    assert.equal(await page.locator("#message-sources button").count(), 0);
+    await page.getByRole("switch", { name: "Web" }).check();
+    await page.getByText("Tavily", { exact: true }).waitFor();
+    if (domains) {
+        await page.locator("#chat-sources > summary").click();
+        await page.getByLabel("Only these websites (optional)").fill(domains);
+    }
+    await page.keyboard.press("Escape");
+}
+
+const hit = { title: "Harbor timetable", url: "https://example.org/timetable",
+    raw_content: "The first harbor ferry departs at 07:35 each morning.", content: "Candidate snippet." };
+
+test("only enabled, locally routed public questions send the current text to search", async t => {
+    const page = await open(t);
+    const queries = [];
+    await page.route("https://api.tavily.com/search", async route => {
+        const request = route.request();
+        assert.equal(request.headers().authorization, "Bearer fixture-key");
+        queries.push(request.postDataJSON());
+        await route.fulfill({ json: { results: [hit] } });
+    });
+    async function turn(text, publicQuestion) {
+        return page.evaluate(async ({ text, publicQuestion }) => {
+            const { openSession, runTurn } = await import("./host.js");
+            const { searchForTurn } = await import("./search.js");
+            const info = { model: "test", engine: "test", prompt_tokens: 1, completion_tokens: 1 };
+            const model = {
+                routeSearch: async () => ({ search: publicQuestion, info: { ...info } }),
+                infer: async () => ({ content: "Done.", tool_calls: [], info: { ...info } }),
+            };
+            const actions = [];
+            const core = await openSession();
+            try { await runTurn(core, text, model, new AbortController().signal, a => actions.push(a), searchForTurn(text)); }
+            finally { core.free(); }
+            return actions;
+        }, { text, publicQuestion });
+    }
+    await turn("Is the harbor open?", true);
+    assert.deepEqual(queries, []);
+    await enableWeb(page);
+    await turn("Edit this private note", false);
+    assert.deepEqual(queries, []);
+    const asked = "When does the first ferry depart?";
+    const actions = await turn(asked, true);
+    assert.deepEqual(queries.map(q => q.query), [asked]);
+    assert.equal(queries[0].include_domains, undefined);
+    assert.equal(actions.find(a => a.type === "sources").hits[0].excerpt, hit.raw_content);
+    assert.ok(!JSON.stringify(actions).includes("fixture-key"));
+    await turn("Timetable? Sources only: EXAMPLE.org", true);
+    await turn("Hours? Sources only: ferry.example.org", true);
+    assert.deepEqual(queries.at(-1).include_domains, ["ferry.example.org"]);
+    assert.equal(await page.locator("#research-websites").inputValue(), "ferry.example.org");
+    await page.locator("#message-sources > summary").click();
+    await page.locator("#chat-sources > summary").click();
+    await page.getByLabel("Only these websites (optional)").fill("");
+    const filtered = await turn(asked, true);
+    assert.deepEqual(queries.at(-1).include_domains, ["ferry.example.org"]);
+    assert.ok(filtered.some(a => a.type === "failed" && a.reason.includes("no readable source")));
+    await page.getByLabel("Only these websites (optional)").fill("unrelated.org");
+    await submit(page, asked);
+    await page.getByText(/do not overlap/).waitFor();
+    assert.equal(await page.locator("#text").inputValue(), asked);
+    await page.getByLabel("Only these websites (optional)").fill("https://example.org/path");
+    await submit(page, asked);
+    await page.getByText(/comma-separated website domains/).waitFor();
+    assert.equal(queries.length, 4);
+    await page.getByRole("switch").uncheck();
+    await send(page, "2+2");
+    await page.getByRole("button", { name: "History" }).click();
+    await page.getByRole("button", { name: "Clear chat" }).click();
+    assert.equal(await page.locator("#research-websites").inputValue(), "");
+    await page.reload();
+    await page.locator("#message-sources > summary").click();
+    assert.equal(await page.getByRole("switch").isChecked(), false);
+});

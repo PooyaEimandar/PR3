@@ -19,11 +19,9 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
 use crate::cache::{Cache, Rewind};
-use crate::text::{BlockExtractor, ThinkFilter, Utf8Stream};
-use crate::tool::{CALL_CLOSE, CALL_OPEN};
 use crate::{
     ChatMessage, ChatOutput, ChatRole, EngineConfig, EngineError, PromptFormat, ReadAhead, ToolDef,
-    backend, prompt,
+    backend,
 };
 
 /// One call, sent from [`crate::Engine::chat_with_tools`] or [`crate::Engine::read_ahead`].
@@ -38,6 +36,7 @@ pub(crate) enum Job {
     Answer {
         events: Sender<Event>,
         grammar: Option<String>,
+        settings: crate::AnswerSettings,
     },
     /// Only read the conversation, as the prompt of the next answer, whose question
     /// begins with `opening`, will show it.
@@ -92,11 +91,21 @@ pub(crate) fn run(
             job,
         } = request;
         match job {
-            Job::Answer { events, grammar } => {
+            Job::Answer {
+                events,
+                grammar,
+                settings,
+            } => {
                 // A caller that stopped listening ends its answer early.
                 let mut on_text = |text: &str| events.send(Event::Text(text.to_string())).is_ok();
-                let result =
-                    session.answer(&messages, &tools, grammar.as_deref(), &mut on_text, stop);
+                let result = session.answer(
+                    &messages,
+                    &tools,
+                    grammar.as_deref(),
+                    settings,
+                    &mut on_text,
+                    stop,
+                );
                 if matches!(result, Err(EngineError::Decode(_) | EngineError::Stopped)) {
                     // The context may be part-way through a batch; start clean next time.
                     session.reset();
@@ -186,6 +195,9 @@ impl<'m> Session<'m> {
         let mut params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(config.n_ctx))
             .with_n_batch(config.n_ctx);
+        if let Some(threads) = config.prompt_threads {
+            params = params.with_n_threads_batch(i32::try_from(threads.max(1)).unwrap_or(4));
+        }
         if config.gpu_layers == 0 {
             // Otherwise llama.cpp still offloads the KV cache and large operations to
             // the GPU, which is wrong where the GPU is unusable (iOS simulator).
@@ -332,6 +344,7 @@ impl<'m> Session<'m> {
         messages: &[ChatMessage],
         tools: &[ToolDef],
         grammar: Option<&str>,
+        settings: crate::AnswerSettings,
         on_text: &mut dyn FnMut(&str) -> bool,
         stop: &AtomicBool,
     ) -> Result<ChatOutput, EngineError> {
@@ -368,34 +381,37 @@ impl<'m> Session<'m> {
         }
         samplers.extend([
             // Over the answer so far, as vLLM applies Qwen's recommended penalty.
-            LlamaSampler::penalties(model.n_vocab(), 64, 1.0, 0.0, self.config.presence_penalty),
+            LlamaSampler::penalties(
+                model.n_vocab(),
+                64,
+                1.0,
+                0.0,
+                settings
+                    .presence_penalty
+                    .unwrap_or(self.config.presence_penalty),
+            ),
             LlamaSampler::top_k(self.config.top_k),
             LlamaSampler::top_p(self.config.top_p, 1),
-            LlamaSampler::temp(self.config.temperature),
+            LlamaSampler::temp(settings.temperature.unwrap_or(self.config.temperature)),
             LlamaSampler::dist(self.config.seed),
         ]);
         let mut sampler = LlamaSampler::chain_simple(samplers);
 
         // Model bytes → UTF-8 → hide a leading <think> block → pull out <tool_call>s.
-        let mut utf8 = Utf8Stream::default();
-        let mut think = if self.format.opens_think(self.config.thinking) {
-            ThinkFilter::inside_think()
-        } else {
-            ThinkFilter::default()
-        };
-        let mut calls = BlockExtractor::new(CALL_OPEN, CALL_CLOSE);
+        let mut output = pr3_prompt::Output::new(self.format, self.config.thinking);
         let mut answer = String::new();
+        // Hidden text (reasoning, a tool call's body) still asks `on_text` whether to go
+        // on, with "", so a Stop meanwhile ends the answer at the next token.
         let mut emit = |visible: String, answer: &mut String| -> bool {
-            if visible.is_empty() {
-                return true;
-            }
             answer.push_str(&visible);
             on_text(&visible)
         };
 
-        let budget = n_ctx
-            .saturating_sub(prompt.len())
-            .min(self.config.max_new_tokens as usize);
+        let budget = n_ctx.saturating_sub(prompt.len()).min(
+            settings
+                .max_new_tokens
+                .unwrap_or(self.config.max_new_tokens) as usize,
+        );
         let mut completion_tokens = 0u32;
         for _ in 0..budget {
             if stop.load(Ordering::Relaxed) {
@@ -412,18 +428,16 @@ impl<'m> Session<'m> {
             // Without `special`, control tokens print as nothing; `<think>` and
             // `<tool_call>` are ordinary added tokens and still reach the filters.
             let piece = vocab.token_to_piece(token, false, None);
-            let more = emit(calls.push(&think.push(&utf8.push(&piece))), &mut answer);
+            let more = emit(output.push(&piece), &mut answer);
             let position = self.cache.tokens.len();
             self.decode(&mut batch, &[token], position, true)?;
             if !more {
                 break;
             }
         }
-        let flushed = think.push(&utf8.finish());
-        let _ = emit(calls.push(&flushed), &mut answer);
-        let tail = think.finish();
-        let _ = emit(calls.push(&tail), &mut answer);
-        let _ = emit(calls.finish(), &mut answer);
+        for rest in output.finish() {
+            let _ = emit(rest, &mut answer);
+        }
 
         Ok(ChatOutput {
             prompt_evidence: evidence.into_iter().collect(),
@@ -431,11 +445,7 @@ impl<'m> Session<'m> {
             first_pass_prompt_tokens: count(prompt.len()),
             first_pass_reused_tokens: count(reused),
             text: answer.trim().to_string(),
-            tool_calls: calls
-                .blocks()
-                .iter()
-                .map(|b| self.format.parse_call(b, tools))
-                .collect(),
+            tool_calls: output.calls(tools),
             prompt_tokens: count(prompt.len()),
             reused_tokens: count(reused),
             completion_tokens,
@@ -543,7 +553,7 @@ impl<'m> Session<'m> {
     /// words and tool results come split across pieces, so they never become their
     /// tokens either. Hybrid models also get their checkpoint positions: after the
     /// system turn and after the last question.
-    fn tokenize(&self, rendered: &prompt::Rendered) -> Prompt {
+    fn tokenize(&self, rendered: &pr3_prompt::Rendered) -> Prompt {
         let vocab = self.model.vocab();
         let mut tokens = Vec::new();
         let mut ends = vec![0];
@@ -585,7 +595,7 @@ impl<'m> Session<'m> {
         tools: &[ToolDef],
     ) -> Prompt {
         prompt.report_grammar =
-            crate::report_grammar::build(messages, tools, self.format, self.config.thinking);
+            pr3_prompt::report_grammar(messages, tools, self.format, self.config.thinking);
         if self.config.capture_prompt_evidence {
             let report = tools.iter().any(|tool| tool.report && tool.read_only);
             prompt.evidence = Some(crate::PromptEvidence {
@@ -596,7 +606,7 @@ impl<'m> Session<'m> {
                     .filter(|m| m.role == ChatRole::Tool && m.saved_evidence)
                     .map(|m| {
                         if report {
-                            crate::evidence::citation_view(&m.content)
+                            pr3_prompt::citation_view(&m.content)
                                 .unwrap_or_else(|| m.content.clone())
                         } else {
                             m.content.clone()
@@ -608,166 +618,29 @@ impl<'m> Session<'m> {
         prompt
     }
 
-    /// Builds and tokenizes the prompt. If it would not leave room for an answer, whole
-    /// exchanges are dropped from the start — never the system prompt and never the
-    /// last question; if even that does not fit, the message is too long.
+    /// Builds and tokenizes the prompt, fitted to the context window (see
+    /// [`pr3_prompt::fit`]).
     fn prompt_tokens(
         &self,
         messages: &[ChatMessage],
         tools: &[ToolDef],
     ) -> Result<Prompt, EngineError> {
-        let n_ctx = self.config.n_ctx as usize;
-        let room_for_answer = self.config.max_new_tokens.min(self.config.n_ctx / 2) as usize;
-        let (system, rest) = match messages.split_first() {
-            Some((first, rest)) if first.role == ChatRole::System => (Some(first), rest),
-            _ => (None, messages),
-        };
-        let roles: Vec<ChatRole> = rest.iter().map(|m| m.role).collect();
-        let mut longest = 0;
-        for start in window_starts(&roles) {
-            let window: Vec<&ChatMessage> = system
-                .into_iter()
-                .chain(rest.get(start..).unwrap_or_default())
-                .collect();
-            let prompt = self.tokenize(&prompt::render(
-                self.format,
-                &window,
-                tools,
-                self.config.thinking,
-            ));
-            if prompt.tokens.len() + room_for_answer <= n_ctx {
-                return Ok(self.capture_evidence(prompt, &window, tools));
-            }
-            longest = longest.max(prompt.tokens.len());
-            // A saved-source view can be reduced without changing the stored evidence,
-            // current request, host status, or tool-call budget. Measure each candidate
-            // with the actual model tokenizer and the complete protected template,
-            // before dropping historical user context from this window.
-            let window: Vec<ChatMessage> = window.into_iter().cloned().collect();
-            let query = window
-                .iter()
-                .rev()
-                .find(|m| m.role == ChatRole::User)
-                .map(|m| m.content.as_str())
-                .unwrap_or_default();
-            // Keep complete conditional passages from distinct sources before
-            // shrinking every passage to a fragment. Source diversity still
-            // reserves one slot per origin in each candidate view.
-            let preferred = [
-                &[800, 800, 800, 800][..],
-                &[800, 800, 800],
-                &[800, 500, 400],
-                &[500, 500, 500, 500],
-                &[800, 800],
-                &[500, 500, 500],
-                &[500, 500],
-                &[300, 300, 300, 300],
-                &[200, 200, 200, 200],
-                &[300, 300],
-                &[160],
-            ];
-            // A repair error adds trusted context and can make a two-source view
-            // fit before a balanced three-source view. Keep the first fit as the
-            // fallback, then try a bounded set of refinements from the original
-            // evidence. Replace it only if primary quotations and existing lexical
-            // coverage survive and the fully tokenized prompt still fits.
-            let refinements = [
-                &[500, 500, 500][..],
-                &[400, 500, 400],
-                &[500, 400, 400],
-                &[400, 400, 400],
-            ];
-            let mut selected: Option<(Prompt, Vec<ChatMessage>)> = None;
-            for (refinement, budgets) in preferred
-                .into_iter()
-                .map(|b| (false, b))
-                .chain(refinements.into_iter().map(|b| (true, b)))
-            {
-                if selected.is_some() && !refinement {
-                    continue;
-                }
-                let mut compact = window.clone();
-                let mut changed = false;
-                for message in &mut compact {
-                    if message.role == ChatRole::Tool
-                        && message.saved_evidence
-                        && let Some(content) = crate::evidence::saved_evidence_with_budgets(
-                            &message.content,
-                            query,
-                            "",
-                            budgets,
-                        )
-                    {
-                        message.content = content;
-                        changed = true;
-                    }
-                }
-                if !changed {
-                    break;
-                }
-                if let Some((_, prior)) = &selected {
-                    let mut added = false;
-                    let preserves = compact.iter().zip(prior).all(|(candidate, baseline)| {
-                        if candidate.content == baseline.content {
-                            return true;
-                        }
-                        let improved = candidate.role == ChatRole::Tool
-                            && candidate.saved_evidence
-                            && crate::evidence::extends_coverage(
-                                &candidate.content,
-                                &baseline.content,
-                                query,
-                            );
-                        added |= improved;
-                        improved
-                    });
-                    if !preserves || !added {
-                        continue;
-                    }
-                }
-                let prompt = self.tokenize(&prompt::render(
-                    self.format,
-                    &compact.iter().collect::<Vec<_>>(),
-                    tools,
-                    self.config.thinking,
-                ));
-                if prompt.tokens.len() + room_for_answer <= n_ctx {
-                    selected = Some((prompt, compact));
-                }
-            }
-            if let Some((prompt, compact)) = selected {
-                return Ok(self.capture_evidence(
-                    prompt,
-                    &compact.iter().collect::<Vec<_>>(),
-                    tools,
-                ));
-            }
-        }
-        Err(EngineError::ContextFull {
-            prompt_tokens: longest,
+        let budget = pr3_prompt::Budget {
             n_ctx: self.config.n_ctx,
-        })
+            max_new_tokens: self.config.max_new_tokens,
+            thinking: self.config.thinking,
+        };
+        let fitted = pr3_prompt::fit(self.format, messages, tools, budget, &mut |rendered| {
+            let prompt = self.tokenize(rendered);
+            let tokens = prompt.tokens.len();
+            (prompt, tokens)
+        })?;
+        Ok(self.capture_evidence(
+            fitted.prompt,
+            &fitted.window.iter().collect::<Vec<_>>(),
+            tools,
+        ))
     }
-}
-
-/// Where the prompt window may start among the messages after the system prompt, longest
-/// window first: the whole conversation (minus leading tool results, which would have
-/// lost their call), then from each later question. Never past the last question.
-fn window_starts(roles: &[ChatRole]) -> Vec<usize> {
-    let first = roles
-        .iter()
-        .position(|r| *r != ChatRole::Tool)
-        .unwrap_or(roles.len());
-    let mut starts = vec![first];
-    starts.extend(
-        roles
-            .iter()
-            .enumerate()
-            .skip(first + 1)
-            .filter(|(_, r)| **r == ChatRole::User)
-            .map(|(i, _)| i),
-    );
-    starts
 }
 
 fn pos(i: usize) -> Result<i32, EngineError> {
@@ -781,7 +654,7 @@ fn count(n: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ChatRole::{Assistant as A, Tool as T, User as U};
+    use ChatRole::{Tool as T, User as U};
 
     #[test]
     #[ignore = "requires the local 4B tokenizer; no generation or network"]
@@ -868,9 +741,10 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/Qwen3.5-4B-Q4_K_M.gguf");
         let model = load(&path, &config).unwrap();
         let session = Session::new(&model, config).unwrap();
-        let fixtures: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/technical-evidence.json"))
-                .unwrap();
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../pr3-prompt/test/fixture/technical-evidence.json"
+        ))
+        .unwrap();
         let case = fixtures["cases"]
             .as_array()
             .unwrap()
@@ -881,9 +755,8 @@ mod tests {
         let packet = serde_json::json!({"sources":case["sources"]}).to_string();
         let host = crate::saved_evidence_view(&packet, query, "", 1200, 4).unwrap();
         let balanced =
-            crate::evidence::saved_evidence_with_budgets(&host, query, "", &[400, 500, 400])
-                .unwrap();
-        let expected_view = crate::evidence::citation_view(&balanced).unwrap();
+            pr3_prompt::saved_evidence_with_budgets(&host, query, "", &[400, 500, 400]).unwrap();
+        let expected_view = pr3_prompt::citation_view(&balanced).unwrap();
         let report = ToolDef {
             name: "answer_research".into(),
             description: "Report checked quotations".into(),
@@ -997,7 +870,7 @@ mod tests {
                     }
                     report.parameters = schema.to_string();
                 }
-                let grammar = crate::report_grammar::build(
+                let grammar = pr3_prompt::report_grammar(
                     &[&evidence],
                     std::slice::from_ref(&report),
                     format,
@@ -1147,7 +1020,7 @@ mod tests {
                     "<tool_call>\n<function={name}>\n<parameter=findings>\n{findings}\n</parameter>\n<parameter=gaps>\n\n</parameter>\n</function>\n</tool_call>"
                 ),
             };
-            let grammar = crate::report_grammar::build(
+            let grammar = pr3_prompt::report_grammar(
                 &[&evidence],
                 std::slice::from_ref(&report),
                 format,
@@ -1172,7 +1045,7 @@ mod tests {
             );
             assert!(!accepts(&grammar, &wrap("send_email", &findings)));
             let grammar =
-                crate::report_grammar::build(&[], std::slice::from_ref(&read), format, false)
+                pr3_prompt::report_grammar(&[], std::slice::from_ref(&read), format, false)
                     .unwrap();
             let call = match format {
                 PromptFormat::Qwen3 => {
@@ -1198,7 +1071,7 @@ mod tests {
             let mut schema: serde_json::Value = serde_json::from_str(&read.parameters).unwrap();
             schema["properties"]["source"]["enum"] = serde_json::json!(candidates);
             batch_read.parameters = schema.to_string();
-            let grammar = crate::report_grammar::build(&[], &[batch_read], format, false).unwrap();
+            let grammar = pr3_prompt::report_grammar(&[], &[batch_read], format, false).unwrap();
             let batch = candidates
                 .iter()
                 .map(|c| call.replace("c:0123456789abcdef", c))
@@ -1209,15 +1082,5 @@ mod tests {
                 "fifth call exceeds round limit"
             );
         }
-    }
-
-    #[test]
-    fn windows_drop_whole_exchanges_but_never_the_last_question() {
-        assert_eq!(window_starts(&[U, A, T, A, U, A, U]), [0, 4, 6]);
-        // Leading tool results lost their call; the long tool result never becomes
-        // the start of a window without its question.
-        assert_eq!(window_starts(&[T, T, A, U]), [2, 3]);
-        assert_eq!(window_starts(&[U, A, T]), [0]);
-        assert_eq!(window_starts(&[]), [0]);
     }
 }

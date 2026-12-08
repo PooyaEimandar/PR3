@@ -168,12 +168,15 @@ impl SqliteMemory {
 
     /// Moves the last `steps` steps of `from`'s chat to `to`, a new task, and stores both
     /// records, as one change: a message that turned out to start something new, moved
-    /// with what came of it. `to` is logged as opened and then in its state.
+    /// with what came of it, and the controls to retry it with. With `research`, the
+    /// research began in those steps, and it moves too. `to` is logged as opened and then
+    /// in its state.
     pub fn split_task(
         &mut self,
         from: &TaskRecord,
         steps: usize,
         to: &TaskRecord,
+        research: bool,
     ) -> Result<(), MemoryError> {
         self.continuity_writable("task", db_id(from.id)?)?;
         self.continuity_writable("task", db_id(to.id)?)?;
@@ -198,6 +201,24 @@ impl SqliteMemory {
             params![id, db_id(from.id)?, steps],
         )
         .map_err(error)?;
+        let moved: Option<String> = tx
+            .query_row(
+                "SELECT text FROM messages WHERE task_id = ?1 AND kind = 'user' ORDER BY id LIMIT 1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(error)?;
+        if let Some(said) = moved {
+            tx.execute(
+                "UPDATE chat_requests SET task = ?2 WHERE task = ?1 AND utterance_hash = ?3",
+                params![db_id(from.id)?, id, Hash::of(&[said.as_bytes()]).to_hex()],
+            )
+            .map_err(error)?;
+        }
+        if research {
+            crate::research::move_research(&tx, db_id(from.id)?, id)?;
+        }
         upsert(&tx, from)?;
         select(&tx, TaskSelection::Current(to.id))?;
         tx.commit().map_err(error)
@@ -818,6 +839,7 @@ mod tests {
             &task(1, TaskState::Done, 110),
             2,
             &task(200, TaskState::Done, 210),
+            false,
         )
         .unwrap();
         let stored = m.tasks().unwrap();
@@ -854,11 +876,144 @@ mod tests {
             m.split_task(
                 &task(1, TaskState::Done, 110),
                 2,
-                &task(200, TaskState::Done, 210)
+                &task(200, TaskState::Done, 210),
+                false,
             )
             .is_err()
         );
         assert_eq!(m.tasks().unwrap()[0].chat.len(), 2);
+    }
+
+    /// A task whose last message began research, ready to split there.
+    fn researching(m: &mut SqliteMemory) -> (String, String) {
+        m.save_task(&task(1, TaskState::Working, 100)).unwrap();
+        m.add_said(1, Timestamp(100), &Said::User("Hello".into()))
+            .unwrap();
+        m.add_said(1, Timestamp(110), &Said::Reply("Hi!".into()))
+            .unwrap();
+        let asked = "Research harbour prices";
+        m.add_said(1, Timestamp(200), &Said::User(asked.into()))
+            .unwrap();
+        m.save_chat_request(1, asked, r#"{"web":true,"websites":""}"#)
+            .unwrap();
+        m.begin_research(1, "harbour prices", true).unwrap();
+        m.add_research_candidate(1, "https://harbour.example/prices", "Prices", "Fees")
+            .unwrap();
+        let candidate = m.research_candidates(1).unwrap()[0].id.clone();
+        let source = candidate.replace("candidate:1:", "research:1:") + ":1";
+        m.save_research_sources(
+            1,
+            &[crate::research::Evidence {
+                source: source.clone(),
+                title: "Prices".into(),
+                location: "https://harbour.example/prices".into(),
+                text: "A berth costs 25.".into(),
+                captured_at: 205,
+                document: None,
+            }],
+        )
+        .unwrap();
+        m.add_said(
+            1,
+            Timestamp(205),
+            &Said::Tool {
+                name: "read_research_source".into(),
+                arguments: format!(r#"{{"source":"{candidate}"}}"#),
+                success: true,
+                output: format!("Saved as {source}"),
+                sources: Some(vec![source.clone()]),
+            },
+        )
+        .unwrap();
+        m.add_said(
+            1,
+            Timestamp(210),
+            &Said::Reply(format!("A berth costs 25. [{source}]")),
+        )
+        .unwrap();
+        (candidate, source)
+    }
+
+    #[test]
+    fn a_split_takes_the_research_its_message_began_and_renames_its_sources() {
+        let mut m = SqliteMemory::open_in_memory().unwrap();
+        let (candidate, source) = researching(&mut m);
+        let finding = crate::research::NewFinding {
+            question: "harbour prices".into(),
+            quote: "A berth costs 25.".into(),
+            passage: "A berth costs 25.".into(),
+            url: "https://harbour.example/".into(),
+            title: "Harbour".into(),
+            location: "https://harbour.example/ · part 1 of 1".into(),
+            captured_at: 100,
+        };
+        m.keep_research_findings(1, 100, &[finding]).unwrap();
+        let asked = "Research harbour prices";
+        m.split_task(
+            &task(1, TaskState::Done, 110),
+            3,
+            &task(200, TaskState::Done, 210),
+            true,
+        )
+        .unwrap();
+        assert!(m.research(1).unwrap().is_none());
+        assert!(m.research_sources(1).unwrap().is_empty());
+        assert!(m.chat_request(1, asked).unwrap().is_none());
+        assert_eq!(m.research(200).unwrap().unwrap().topic, "harbour prices");
+        assert_eq!(m.research_findings(None).unwrap()[0].task, 200);
+        let moved = candidate.replace("candidate:1:", "candidate:200:");
+        let renamed = source.replace("research:1:", "research:200:");
+        assert_eq!(m.research_candidates(200).unwrap()[0].id, moved);
+        assert_eq!(
+            m.research_source(200, &renamed).unwrap().unwrap().text,
+            "A berth costs 25."
+        );
+        assert!(m.chat_request(200, asked).unwrap().is_some());
+        let stored = m.tasks().unwrap();
+        assert_eq!(stored[0].chat.len(), 2);
+        let chat = &stored[1].chat;
+        assert_eq!(chat[0].1, Said::User(asked.into()));
+        let Said::Tool {
+            arguments,
+            output,
+            sources,
+            ..
+        } = &chat[1].1
+        else {
+            panic!("{chat:?}")
+        };
+        assert!(arguments.contains(&moved) && output.contains(&renamed));
+        assert_eq!(sources.as_deref(), Some(&[renamed.clone()][..]));
+        assert_eq!(
+            chat[2].1,
+            Said::Reply(format!("A berth costs 25. [{renamed}]"))
+        );
+    }
+
+    #[test]
+    fn a_split_leaves_research_the_task_had_before() {
+        let mut m = SqliteMemory::open_in_memory().unwrap();
+        let (_, source) = researching(&mut m);
+        m.split_task(
+            &task(1, TaskState::Done, 110),
+            3,
+            &task(200, TaskState::Done, 210),
+            false,
+        )
+        .unwrap();
+        assert!(m.research(200).unwrap().is_none());
+        assert!(m.research_source(1, &source).unwrap().is_some());
+        let stored = m.tasks().unwrap();
+        assert_eq!(
+            stored[1].chat[2].1,
+            Said::Reply(format!("A berth costs 25. [{source}]"))
+        );
+        // The controls to retry the moved message go with it either way.
+        assert!(
+            m.chat_request(200, "Research harbour prices")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>PR3 WebAssembly compatibility probe</title>
+<pre id="result">Running the module in a Web Worker…</pre>
+<script>
+const worker = new Worker("./web-worker.js");
+const output = document.getElementById("result");
+worker.onmessage = ({data}) => {
+    const passed = data.imports === 0 && data.capped && data.hits === 2 &&
+        data.sums?.[0] === "353c0fe5" && data.sums?.[1] === "31cf7dc5";
+    output.textContent = (passed ? "PASS" : "FAIL") + "\n" + JSON.stringify(data, null, 2);
+    worker.terminate();
+};
+worker.onerror = (error) => {
+    output.textContent = "FAIL\n" + error.message;
+    worker.terminate();
+};
+worker.postMessage("run");
+</script>
+</html>

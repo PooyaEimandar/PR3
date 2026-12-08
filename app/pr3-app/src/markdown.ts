@@ -17,7 +17,8 @@ function node<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, clas
 /** `text` as elements to show. Half-written Markdown, as it streams, shows as text. */
 export function markdown(text: string): DocumentFragment {
   const out = document.createDocumentFragment();
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  // A line separator ends a line too, so no pattern below meets one within a line.
+  const lines = text.replace(/\r\n?|[\u2028\u2029]/g, "\n").split("\n");
   // Lines of the paragraph or quote being read, and the lists open at each indent.
   let paragraph: string[] = [];
   let quote: string[] = [];
@@ -98,10 +99,10 @@ export function markdown(text: string): DocumentFragment {
         continue;
       }
     }
-    const heading = /^\s{0,3}#{1,6}\s+(.*?)[\s#]*$/.exec(line);
-    if (heading) {
+    const heading = headingWords(line);
+    if (heading !== null) {
       const h = node("p", undefined, "heading");
-      inline(heading[1] ?? "", h);
+      inline(heading, h);
       block(h);
       continue;
     }
@@ -144,6 +145,17 @@ function tableCells(line: string): string[] {
   return cells;
 }
 
+/** A heading's words, without the spaces and #s that may close it, or null if `line` is
+ * not a heading. As `/^\s{0,3}#{1,6}\s+(.*?)[\s#]*$/` reads it, but in linear time: that
+ * pattern took seconds on one long line of spaces and #s. */
+function headingWords(line: string): string | null {
+  const open = /^\s{0,3}#{1,6}\s+/.exec(line)?.[0];
+  if (open === undefined) return null;
+  let end = line.length;
+  while (end > open.length && /[\s#]/.test(line[end - 1] ?? "")) end--;
+  return line.slice(open.length, end);
+}
+
 /** Adds a list item at `indent`, nesting it under the item before when it is indented
  * further; returns the lists still open. `start` is an ordered item's number. */
 function addItem(out: DocumentFragment, open: List[], indent: number, start: number | null, text: string): List[] {
@@ -176,13 +188,23 @@ const MARKS: [string, "strong" | "em" | "s"][] = [
   ["_", "em"],
 ];
 
+/** Spans this deep inside one another show as text. Each level reads its text again, so
+ * marks nested without end, as in `__` thousands of times over, took quadratic time and
+ * ran out of stack. */
+const MAX_NESTING = 8;
+
 /** Appends `text` to `into`, with code, emphasis and links; marks without a partner stay
  * text. */
-function inline(text: string, into: Node): void {
+function inline(text: string, into: Node, depth = 0): void {
+  if (depth >= MAX_NESTING) {
+    into.appendChild(document.createTextNode(text));
+    return;
+  }
+  const ends = new Ends(text);
   let from = 0;
   let i = 0;
   while (i < text.length) {
-    const found = span(text, i);
+    const found = span(text, i, ends, depth);
     if (!found) {
       i++;
       continue;
@@ -194,19 +216,75 @@ function inline(text: string, into: Node): void {
   if (from < text.length) into.appendChild(document.createTextNode(text.slice(from)));
 }
 
+/** For each position in `text`, the first at or after it where `at` holds, or -1. */
+function nextWhere(text: string, at: (j: number) => boolean): Int32Array {
+  const next = new Int32Array(text.length + 1).fill(-1);
+  for (let j = text.length - 1; j >= 0; j--) next[j] = at(j) ? j : (next[j + 1] ?? -1);
+  return next;
+}
+
+/** Where spans in one run of text can end, each table built once and only when needed.
+ * Searching from every mark or bracket instead made model output with many of them and
+ * no partners take quadratic time to show, on every streamed token. */
+class Ends {
+  private readonly text: string;
+  private brackets: Int32Array | undefined;
+  private targets: Int32Array | undefined;
+  private readonly closers = new Map<string, Int32Array>();
+
+  constructor(text: string) {
+    this.text = text;
+  }
+
+  /** The first `]` at or after `j`. */
+  bracket(j: number): number {
+    this.brackets ??= nextWhere(this.text, (k) => this.text[k] === "]");
+    return this.brackets[j] ?? -1;
+  }
+
+  /** The first `)` or space at or after `j`: where a link's target stops. */
+  target(j: number): number {
+    this.targets ??= nextWhere(this.text, (k) => this.text[k] === ")" || /\s/.test(this.text[k] ?? ""));
+    return this.targets[j] ?? -1;
+  }
+
+  /** The first place at or after `j` where `mark` can close a span. */
+  closer(mark: string, j: number): number {
+    let next = this.closers.get(mark);
+    if (!next) {
+      const text = this.text;
+      const one = mark.length === 1;
+      const inWords = one || mark === "__";
+      next = nextWhere(text, (k) => {
+        if (!text.startsWith(mark, k)) return false;
+        const before = text[k - 1] ?? "";
+        const after = text[k + mark.length] ?? "";
+        return !/\s/.test(before) && !(one && (before === mark || after === mark)) && !(inWords && /\w/.test(after));
+      });
+      this.closers.set(mark, next);
+    }
+    return next[j] ?? -1;
+  }
+}
+
 /** The span that starts at `i`, if one does. */
-function span(text: string, i: number): { made: Node; end: number } | null {
+function span(text: string, i: number, ends: Ends, depth: number): { made: Node; end: number } | null {
   const c = text[i];
   if (c === "`") {
     const close = text.indexOf("`", i + 1);
     return close > i + 1 ? { made: node("code", text.slice(i + 1, close)), end: close + 1 } : null;
   }
   if (c === "[" || (c === "!" && text[i + 1] === "[")) {
-    const link = /^!?\[([^\]]+)\]\(([^)\s]+)\)/.exec(text.slice(i));
-    if (!link) return null;
-    const [whole, words = "", to = ""] = link;
+    // [words](to): words up to the first "]", then a target with no ")" or space.
+    const open = c === "!" ? i + 1 : i;
+    const close = ends.bracket(open + 1);
+    if (close <= open + 1 || text[close + 1] !== "(") return null;
+    const stop = ends.target(close + 2);
+    if (stop <= close + 2 || text[stop] !== ")") return null;
+    const words = text.slice(open + 1, close);
+    const to = text.slice(close + 2, stop);
     const shown = c === "!" || words === to ? words : `${words} (${to})`;
-    return { made: document.createTextNode(shown), end: i + whole.length };
+    return { made: document.createTextNode(shown), end: stop + 1 };
   }
   for (const [mark, tag] of MARKS) {
     if (!text.startsWith(mark, i)) continue;
@@ -217,29 +295,75 @@ function span(text: string, i: number): { made: Node; end: number } | null {
     if (start >= text.length || /\s/.test(text[start] ?? "")) continue;
     if (one && text[start] === mark) continue;
     if (inWords && /\w/.test(text[i - 1] ?? "")) continue;
-    let close = text.indexOf(mark, start);
-    while (close !== -1) {
-      const before = text[close - 1] ?? "";
-      const after = text[close + mark.length] ?? "";
-      const closes =
-        !/\s/.test(before) && !(one && (before === mark || after === mark)) && !(inWords && /\w/.test(after));
-      if (closes) break;
-      close = text.indexOf(mark, close + 1);
-    }
+    const close = ends.closer(mark, start);
     if (close === -1) continue;
     const made = node(tag);
-    inline(text.slice(start, close), made);
+    inline(text.slice(start, close), made, depth + 1);
     return { made, end: close + mark.length };
   }
   return null;
 }
 
-/** `text` without its Markdown, for speaking it. */
-export function plain(text: string): string {
+/** `text` without the lines that read as PR3's own "Recorded result" line: a reply may
+ * write one, and spoken after it the real one would not be told from it. */
+export function withoutResultLines(text: string): string {
   return text
-    .replace(/^\s*(```|~~~).*$/gm, "")
-    .replace(/^\s*(#{1,6}|>|[-*+]|\d{1,9}[.)])\s+/gm, "")
-    .replace(/!?\[([^\]]+)\]\([^)\s]+\)/g, "$1")
-    .replace(/\*\*|__|~~|`/g, "")
-    .replace(/(^|[^\w*])[*_](?=\S)(.*?\S)[*_](?![\w*])/g, "$1$2");
+    .split("\n")
+    .filter((line) => !/^[\s\p{P}\p{S}]*recorded\s+result\b/iu.test(line))
+    .join("\n");
+}
+
+/** `text` without its Markdown, for speaking it. Every step is linear: the patterns
+ * this replaced took quadratic time on long lines of brackets or marks and on runs of
+ * blank lines. A fence or marker line's leading space no longer reaches back over the
+ * blank lines before it, which only changed what a voice would not read anyway. */
+export function plain(text: string): string {
+  const unmarked = text
+    .replace(/^[^\S\n\r\u2028\u2029]*(```|~~~).*$/gm, "")
+    .replace(/^[^\S\n\r\u2028\u2029]*(#{1,6}|>|[-*+]|\d{1,9}[.)])\s+/gm, "");
+  return unemphasized(unlinked(unmarked).replace(/\*\*|__|~~|`/g, ""));
+}
+
+/** `text` with each `[words](target)` as its words: what
+ * `replace(/!?\[([^\]]+)\]\([^)\s]+\)/g, "$1")` makes, in linear time. */
+function unlinked(text: string): string {
+  const ends = new Ends(text);
+  let out = "";
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== "[") continue;
+    const close = ends.bracket(i + 1);
+    if (close <= i + 1 || text[close + 1] !== "(") continue;
+    const stop = ends.target(close + 2);
+    if (stop <= close + 2 || text[stop] !== ")") continue;
+    const start = i > from && text[i - 1] === "!" ? i - 1 : i;
+    out += text.slice(from, start) + text.slice(i + 1, close);
+    from = stop + 1;
+    i = stop;
+  }
+  return out + text.slice(from);
+}
+
+/** `text` with each `*word*` or `_word_` unmarked: what
+ * `replace(/(^|[^\w*])[*_](?=\S)(.*?\S)[*_](?![\w*])/g, "$1$2")` makes, in linear time. */
+function unemphasized(text: string): string {
+  const mark = (c: string | undefined) => c === "*" || c === "_";
+  const closers = nextWhere(text, (k) => mark(text[k]) && /\S/.test(text[k - 1] ?? "") && !/[\w*]/.test(text[k + 1] ?? ""));
+  const breaks = nextWhere(text, (k) => /[\n\r\u2028\u2029]/.test(text[k] ?? ""));
+  let out = "";
+  let from = 0;
+  for (let p = 0; p < text.length; p++) {
+    if (!mark(text[p])) continue;
+    // After the start, or after a character neither a word's nor a "*", not already used.
+    if (p > 0 && (p - 1 < from || /[\w*]/.test(text[p - 1] ?? ""))) continue;
+    if (!/\S/.test(text[p + 1] ?? "")) continue;
+    const close = closers[p + 2] ?? -1;
+    if (close === -1) continue;
+    const stop = breaks[p + 1] ?? -1;
+    if (stop !== -1 && stop < close) continue;
+    out += text.slice(from, p) + text.slice(p + 1, close);
+    from = close + 1;
+    p = close;
+  }
+  return out + text.slice(from);
 }

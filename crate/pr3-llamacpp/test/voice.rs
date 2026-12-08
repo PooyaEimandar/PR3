@@ -1,0 +1,433 @@
+//! Real-model check of calls: LFM3-Omni hears English questions said by the Mac's own
+//! voice, fed as a microphone gives them, answers aloud in the voice asked for,
+//! remembers the first in the second, stops when told to, and answers nothing to
+//! silence; and an answer that names itself goes to the writer, with a moment said
+//! first while it writes, and the conversation goes on from the writer's words; when
+//! the writer says nothing, the model's own answer is said. Prints each turn's timing.
+//! Opt-in because it needs the model and a Mac's `say`:
+//! cargo test -p pr3-llamacpp --features voice --release --test voice -- --ignored --nocapture
+//! PR3_VOICE_DIR names the folder with the two GGUFs (default model/lfm3-omni).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_macros)] // a test (clippy.toml)
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pr3_llamacpp::voice::{
+    Gender, HEARD_RATE, MOMENT_AFTER, Need, SPOKEN_RATE, Spoken, VoiceChat, VoiceConfig, Writer,
+    greeting,
+};
+
+const MODEL: &str = "LFM3-Omni-2B-Q4_K_M.gguf";
+const PROJECTOR: &str = "mmproj-LFM3-Omni-2B-Q8_0.gguf";
+
+fn folder() -> PathBuf {
+    std::env::var_os("PR3_VOICE_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/lfm3-omni"),
+        PathBuf::from,
+    )
+}
+
+/// `text` said by the Mac's `voice`, as 16 kHz mono samples.
+fn said(voice: &str, text: &str) -> Vec<f32> {
+    // Tests run side by side, so each recording gets a file of its own.
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "pr3-voice-{voice}-{}-{}.wav",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let status = Command::new("say")
+        .args([
+            "-v",
+            voice,
+            "--file-format=WAVE",
+            "--data-format=LEI16@16000",
+            "-o",
+        ])
+        .arg(&path)
+        .arg(text)
+        .status()
+        .expect("say runs");
+    assert!(status.success(), "say -v {voice}");
+    let wav = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut at = 12;
+    while at + 8 <= wav.len() {
+        let size = u32::from_le_bytes(wav[at + 4..at + 8].try_into().unwrap()) as usize;
+        if &wav[at..at + 4] == b"data" {
+            return wav[at + 8..(at + 8 + size).min(wav.len())]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
+                .collect();
+        }
+        at += 8 + size + size % 2;
+    }
+    panic!("no data chunk");
+}
+
+/// Median pitch of the voiced 40 ms windows, by autocorrelation.
+fn pitch(samples: &[f32]) -> f64 {
+    let rate = SPOKEN_RATE as usize;
+    let win = rate / 25;
+    let (lo, hi) = (rate / 400, rate / 70);
+    let mut found = Vec::new();
+    for frame in samples.chunks_exact(win) {
+        let energy: f32 = frame.iter().map(|s| s * s).sum();
+        if energy / (win as f32) < 1e-4 {
+            continue;
+        }
+        let mut best = (0.0f32, 0usize);
+        for lag in lo..hi {
+            let r: f32 = frame[..win - lag]
+                .iter()
+                .zip(&frame[lag..])
+                .map(|(a, b)| a * b)
+                .sum();
+            if r > best.0 {
+                best = (r, lag);
+            }
+        }
+        if best.1 > 0 && best.0 / energy > 0.5 {
+            found.push(rate as f64 / best.1 as f64);
+        }
+    }
+    found.sort_by(f64::total_cmp);
+    found.get(found.len() / 2).copied().unwrap_or(0.0)
+}
+
+/// What one turn came to.
+struct Turn {
+    heard: String,
+    text: String,
+    speech: Vec<f32>,
+    stopped: bool,
+    first_sound: Option<Duration>,
+    first_text: Option<Duration>,
+}
+
+/// Feeds `audio` 100 ms at a time at the pace it is spoken, then asks for the answer;
+/// `stop_after` stops it once that much speech has come.
+fn turn(chat: &VoiceChat, audio: &[f32], stop_after: Option<usize>) -> Turn {
+    let started = Instant::now();
+    for (i, piece) in audio.chunks(HEARD_RATE as usize / 10).enumerate() {
+        chat.hear(piece.to_vec()).unwrap();
+        let due = Duration::from_millis(100 * (i as u64 + 1));
+        if let Some(wait) = due.checked_sub(started.elapsed()) {
+            std::thread::sleep(wait);
+        }
+    }
+    let asked = Instant::now();
+    let answer = chat.answer().unwrap();
+    let mut done = Turn {
+        heard: String::new(),
+        text: String::new(),
+        speech: Vec::new(),
+        stopped: false,
+        first_sound: None,
+        first_text: None,
+    };
+    loop {
+        match answer
+            .spoken
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .unwrap()
+        {
+            Spoken::Heard(heard) => done.heard = heard,
+            Spoken::Text(text) => {
+                done.first_text.get_or_insert_with(|| asked.elapsed());
+                done.text.push_str(&text);
+            }
+            Spoken::Audio(audio) => {
+                done.first_sound.get_or_insert_with(|| asked.elapsed());
+                done.speech.extend(audio);
+                if stop_after.is_some_and(|most| done.speech.len() >= most) {
+                    answer.stop();
+                }
+            }
+            Spoken::Done { stopped } => {
+                done.stopped = stopped;
+                break;
+            }
+        }
+    }
+    let spoken = done.speech.len() as f64 / f64::from(SPOKEN_RATE);
+    let took = asked.elapsed().as_secs_f64();
+    println!(
+        "heard: {}\nanswer: {}\nfirst sound {:.0} ms, {spoken:.1} s of speech in {took:.2} s, pitch {:.0} Hz",
+        done.heard,
+        done.text.trim(),
+        done.first_sound
+            .map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0),
+        pitch(&done.speech),
+    );
+    done
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs the call model in model/lfm3-omni"]
+fn a_call_hears_answers_aloud_remembers_and_stops() {
+    let dir = folder();
+    let mut config = VoiceConfig::new("en", Gender::Male);
+    config.seed = Some(7);
+    let started = Instant::now();
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+    println!("ready in {:.2} s", started.elapsed().as_secs_f64());
+
+    // Heard as said, answered in words and in a male voice (about 100 to 150 Hz). The
+    // voice is judged on a long answer: a two-second one has too few voiced moments,
+    // spread over 83 to 289 Hz, for its median to say much.
+    let first = turn(
+        &chat,
+        &said(
+            "Samantha",
+            "My name is Lena. What is a good way to fall asleep faster?",
+        ),
+        None,
+    );
+    assert!(
+        first.heard.contains("Lena") && first.heard.contains("asleep"),
+        "{}",
+        first.heard
+    );
+    assert!(
+        first.speech.len() > 4 * SPOKEN_RATE as usize,
+        "under four seconds of speech"
+    );
+    let hz = pitch(&first.speech);
+    assert!((80.0..150.0).contains(&hz), "a male voice, not {hz:.0} Hz");
+    // Warmed up while it loaded: the first answer starts as soon as later ones do.
+    assert!(first.first_sound.unwrap() < Duration::from_secs(1));
+
+    // The conversation goes on.
+    let second = turn(&chat, &said("Samantha", "What is my name?"), None);
+    assert!(second.text.contains("Lena"), "{}", second.text);
+
+    // Stopped after a second of speech, it stops.
+    let long = said(
+        "Samantha",
+        "Tell me a long story about a lighthouse keeper.",
+    );
+    let stopped = turn(&chat, &long, Some(SPOKEN_RATE as usize));
+    assert!(stopped.stopped);
+    // Judged on its first two sentences, a long answer starts as soon as a short one.
+    assert!(
+        stopped.first_sound.unwrap() < Duration::from_secs(1),
+        "{:?}",
+        stopped.first_sound
+    );
+    assert!(
+        stopped.speech.len() < SPOKEN_RATE as usize * 3,
+        "it went on after the stop"
+    );
+
+    // Silence is no turn.
+    let quiet = turn(&chat, &[0.0; HEARD_RATE as usize], None);
+    assert!(quiet.heard.is_empty() && quiet.text.is_empty() && quiet.speech.is_empty());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs the call model in model/lfm3-omni"]
+fn a_call_greets_first_and_goes_on_from_its_greeting() {
+    let dir = folder();
+    let mut config = VoiceConfig::new("en", Gender::Female);
+    config.seed = Some(7);
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+    let hello = greeting("en", Some("Lena"));
+    let started = Instant::now();
+    let greeted = chat.greet(&hello).unwrap();
+    let (mut text, mut speech, mut first_sound) = (String::new(), Vec::new(), None);
+    loop {
+        match greeted
+            .spoken
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .unwrap()
+        {
+            Spoken::Heard(heard) => panic!("a greeting hears nothing, not {heard}"),
+            Spoken::Text(said) => text.push_str(&said),
+            Spoken::Audio(audio) => {
+                first_sound.get_or_insert_with(|| started.elapsed());
+                speech.extend(audio);
+            }
+            Spoken::Done { stopped } => {
+                assert!(!stopped);
+                break;
+            }
+        }
+    }
+    println!(
+        "greeting: {text}, first sound {:?}, {:.1} s of speech",
+        first_sound,
+        speech.len() as f64 / f64::from(SPOKEN_RATE)
+    );
+    assert_eq!(text, "Hello Lena, how can I help you?");
+    assert!(
+        speech.len() > SPOKEN_RATE as usize,
+        "under a second of speech"
+    );
+    assert!(first_sound.unwrap() < Duration::from_secs(1));
+    // The greeting is in the conversation: it knows whom it greeted.
+    let asked = turn(&chat, &said("Samantha", "What is my name?"), None);
+    assert!(asked.text.contains("Lena"), "{}", asked.text);
+}
+
+/// What a writer was told: the exchanges before, and what the user just said.
+type Told = (Vec<(String, String)>, String, Need);
+
+/// A writer that takes its time, as a large chat model does, and records what it was
+/// told.
+struct Slow {
+    told: Mutex<Vec<Told>>,
+}
+
+impl Writer for Slow {
+    fn write(
+        &self,
+        before: &[(String, String)],
+        heard: &str,
+        need: Need,
+        piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
+        self.told
+            .lock()
+            .unwrap()
+            .push((before.to_vec(), heard.to_string(), need));
+        std::thread::sleep(Duration::from_millis(900));
+        for part in [
+            "Call me PR3, your assistant ",
+            "on this call. ",
+            "The secret word is mango.",
+        ] {
+            if !piece(part) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs the call model in model/lfm3-omni"]
+fn an_answer_that_names_itself_is_written_by_the_writer_after_a_moment() {
+    let dir = folder();
+    let writer = Arc::new(Slow {
+        told: Mutex::default(),
+    });
+    let mut config = VoiceConfig::new("en", Gender::Female);
+    config.seed = Some(7);
+    config.writer = Some(writer.clone());
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+
+    // A clear turn: the model's own answer is said.
+    let first = turn(
+        &chat,
+        &said("Samantha", "What is the capital of France?"),
+        None,
+    );
+    assert!(first.text.contains("Paris"), "{}", first.text);
+    assert!(writer.told.lock().unwrap().is_empty(), "{}", first.text);
+
+    // Asked who it is, its own answer names itself: the writer answers, told the call
+    // so far, and PR3 says it needs a moment before the writer's first sentence.
+    let second = turn(&chat, &said("Samantha", "Who are you?"), None);
+    assert_eq!(
+        second.text,
+        "Call me PR3, your assistant on this call. The secret word is mango."
+    );
+    let told = writer.told.lock().unwrap().clone();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].0.len(), 1);
+    assert!(
+        told[0].0[0].0.contains("France") && told[0].1.contains("Who"),
+        "{told:?}"
+    );
+    assert_eq!(told[0].2, Need::Answer);
+    // Hearing and the model's own draft come first (about 300 ms), then the moment.
+    let sound = second.first_sound.unwrap();
+    assert!(
+        sound >= MOMENT_AFTER && sound < MOMENT_AFTER + Duration::from_secs(1),
+        "{sound:?}"
+    );
+    assert!(sound < second.first_text.unwrap(), "the moment came first");
+
+    // The conversation goes on from what the writer said.
+    let third = turn(&chat, &said("Samantha", "What is the secret word?"), None);
+    assert!(
+        third.text.to_lowercase().contains("mango"),
+        "{}",
+        third.text
+    );
+    assert_eq!(writer.told.lock().unwrap().len(), 1, "{}", third.text);
+
+    // Asked after a price, the writer is asked at once for current facts, with no
+    // draft first, so the moment comes as soon as it can.
+    let fourth = turn(
+        &chat,
+        &said("Samantha", "What will the Bitcoin price be next week?"),
+        None,
+    );
+    let told = writer.told.lock().unwrap().clone();
+    assert_eq!(told.len(), 2, "{}", fourth.text);
+    assert_eq!(told[1].2, Need::CurrentFacts);
+    assert!(told[1].1.contains("Bitcoin"), "{told:?}");
+    let sound = fourth.first_sound.unwrap();
+    assert!(
+        sound >= MOMENT_AFTER && sound < MOMENT_AFTER + Duration::from_millis(500),
+        "{sound:?}"
+    );
+}
+
+/// A writer with no model to ask, found out only after the moment was said.
+struct Failing;
+
+impl Writer for Failing {
+    fn write(
+        &self,
+        _: &[(String, String)],
+        _: &str,
+        _: Need,
+        _: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
+        std::thread::sleep(MOMENT_AFTER + Duration::from_millis(200));
+        Err("no chat model".to_string())
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs the call model in model/lfm3-omni"]
+fn when_the_writer_says_nothing_the_model_s_own_answer_is_said() {
+    let dir = folder();
+    let mut config = VoiceConfig::new("en", Gender::Female);
+    config.seed = Some(7);
+    config.writer = Some(Arc::new(Failing));
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+
+    // Its own answer names itself, so the writer is asked; it fails after the moment,
+    // and the model's own answer is said, its draft going on where it stopped.
+    let first = turn(&chat, &said("Samantha", "Who are you?"), None);
+    assert!(first.text.contains("PR3"), "{}", first.text);
+    assert!(
+        first.first_sound.unwrap() < first.first_text.unwrap(),
+        "the moment came first"
+    );
+    assert!(!first.stopped);
+
+    // The conversation goes on from it.
+    let second = turn(
+        &chat,
+        &said("Samantha", "What is the capital of France?"),
+        None,
+    );
+    assert!(second.text.contains("Paris"), "{}", second.text);
+}

@@ -199,7 +199,7 @@ impl SqliteMemory {
         }
         let fresh = !path.try_exists().map_err(io)?;
         if fresh {
-            private_file(path, true)?.sync_all().map_err(io)?;
+            create(path, key)?;
         } else if fs::metadata(path).map_err(io)?.len() == 0 {
             return Err(failure(
                 "The existing storage file is empty; it has not been reset",
@@ -214,21 +214,63 @@ impl SqliteMemory {
     }
 }
 
-fn migrate_plaintext(path: &Path, key: &DatabaseKey) -> Result<(), MemoryError> {
-    let stage = sibling(path, ".encrypting");
-    // A crash before rename leaves the original canonical. Discard only our staging
-    // files under the process lock, then make a fresh snapshot of that original.
+/// Windows requires write access to flush the staged file before rename.
+fn sync_stage(path: &Path) -> Result<(), MemoryError> {
+    OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(io)?
+        .sync_all()
+        .map_err(io)
+}
+
+/// Makes the encrypted database a new installation starts with. It is built beside
+/// `path` and renamed into place once its schema is written, so a first launch cut
+/// short (a crash, a full disk) leaves nothing at `path` and the next launch starts
+/// again; an empty file there is refused, as a database something emptied.
+fn create(path: &Path, key: &DatabaseKey) -> Result<(), MemoryError> {
+    let stage = sibling(path, ".creating");
+    discard(&stage)?;
+    private_file(&stage, true)?;
+    drop(SqliteMemory::init(keyed(&stage, key, false)?)?);
+    #[cfg(test)]
+    if tests::STOP_CREATING.get() {
+        return Err(failure("stopped while creating"));
+    }
+    let copy = keyed(&stage, key, true)?;
+    integrity(&copy)?;
+    drop(copy);
+    sync_stage(&stage)?;
+    fs::rename(&stage, path).map_err(io)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        File::open(parent).map_err(io)?.sync_all().map_err(io)?;
+    }
+    Ok(())
+}
+
+/// Removes a staging database and its journals, left by a run that stopped before
+/// renaming it into place. Only under the process lock.
+fn discard(stage: &Path) -> Result<(), MemoryError> {
     for path in [
-        &stage,
-        &sibling(&stage, "-journal"),
-        &sibling(&stage, "-wal"),
-        &sibling(&stage, "-shm"),
+        stage,
+        &sibling(stage, "-journal"),
+        &sibling(stage, "-wal"),
+        &sibling(stage, "-shm"),
     ] {
         match fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
             _ => {}
         }
     }
+    Ok(())
+}
+
+fn migrate_plaintext(path: &Path, key: &DatabaseKey) -> Result<(), MemoryError> {
+    let stage = sibling(path, ".encrypting");
+    // A crash before rename leaves the original canonical. Discard only our staging
+    // files under the process lock, then make a fresh snapshot of that original.
+    discard(&stage)?;
     private_file(&stage, true)?;
     let source =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(error)?;
@@ -273,13 +315,7 @@ fn migrate_plaintext(path: &Path, key: &DatabaseKey) -> Result<(), MemoryError> 
     let copy = keyed(&stage, key, true)?;
     integrity(&copy)?;
     drop(copy);
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&stage)
-        .map_err(io)?
-        .sync_all()
-        .map_err(io)?;
+    sync_stage(&stage)?;
     drop(source);
     fs::rename(&stage, path).map_err(io)?;
     #[cfg(unix)]
@@ -295,6 +331,11 @@ mod tests {
     use crate::{Said, TaskRecord, TaskState};
     use pr3_memory::{MemoryStore, NewMemory, Provenance, Status, Timestamp};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        /// Stops `create` once the new database is written, as a crash would.
+        pub(super) static STOP_CREATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     struct Temp(PathBuf);
     impl Temp {
@@ -443,6 +484,36 @@ mod tests {
         fs::write(temp.db(), []).unwrap();
         assert!(SqliteMemory::open_encrypted(&temp.db(), &key).is_err());
         assert!(fs::read(temp.db()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_first_launch_cut_short_starts_again() {
+        let temp = Temp::new();
+        let key = DatabaseKey::generate().unwrap();
+        let stage = sibling(&temp.db(), ".creating");
+        STOP_CREATING.set(true);
+        assert!(SqliteMemory::open_encrypted(&temp.db(), &key).is_err());
+        STOP_CREATING.set(false);
+        assert!(!temp.db().exists() && stage.exists());
+        // A launch stopped earlier leaves a half-made copy and its journal.
+        fs::write(&stage, "half-made database").unwrap();
+        fs::write(sibling(&stage, "-journal"), "its journal").unwrap();
+        assert!(!requires_existing_key(&temp.db()).unwrap());
+        let mut store = SqliteMemory::open_encrypted(&temp.db(), &key).unwrap();
+        seed(&mut store);
+        assert!(!stage.exists() && !sibling(&stage, "-journal").exists());
+        drop(store);
+        assert!(requires_existing_key(&temp.db()).unwrap());
+        verify_key(&temp.db(), &key).unwrap();
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &fs::metadata(temp.db()).unwrap().permissions()
+            ) & 0o777,
+            0o600
+        );
+        let store = SqliteMemory::open_encrypted(&temp.db(), &key).unwrap();
+        assert_eq!(store.search("7429", 5, Timestamp(3)).unwrap().len(), 1);
     }
 
     #[test]

@@ -1,0 +1,46 @@
+# pr3-node: lends a model that SGLang runs on this machine to the phones and computers
+# paired with it. Copy to /etc/pr3-node/pr3-node.toml and adjust; see
+# doc/development.md, "Running pr3-node with SGLang".
+
+# Shown on the devices; the machine's host name if unset.
+# name = "GPU server"
+
+# Where devices reach the node: an address they can route to (LAN or Tailscale).
+# 7314, so a PR3 computer on the same machine keeps 7313.
+listen = "0.0.0.0:7314"
+
+# The node's key, its paired devices and its control socket, where the service and the
+# `pr3-node pair` command both find them. ~/.local/state/pr3-node if unset.
+state = "/var/lib/pr3-node"
+
+[model]
+# The folder SGLang loads the model from. The node reads only its tokenizer.json, chat
+# template and generation_config.json: it writes PR3's prompts itself and sends SGLang
+# token ids.
+path = "/models/RadixArk/Qwen4-35B-A3B-NVFP4"
+# name = "Qwen4 35B A3B"
+# Prompt and answer together; at most SGLang's --context-length.
+context = 32768
+# An answer's usual length, kept free in the window, and the longest a device may ask
+# for (a canvas program asks for more than a chat answer).
+answer = 2048
+answer_limit = 8192
+# The model's reasoning block. Off, as on the devices.
+thinking = false
+
+# Qwen's non-thinking settings, as PR3 uses on the devices; a device may change the
+# temperature and presence penalty for one answer.
+[sampling]
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+presence_penalty = 1.5
+
+[sglang]
+# SGLang's own HTTP server, on this machine only: start it with --host 127.0.0.1.
+url = "http://127.0.0.1:30000"
+# If SGLang runs with --api-key: a file holding the key, chmod 600.
+# api_key_file = "/etc/pr3-node/sglang.key"
+# Seconds SGLang may stay silent (queued, or reading a long prompt) before the answer
+# fails and the device answers on its own.
+stall = 120

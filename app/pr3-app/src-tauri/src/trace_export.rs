@@ -61,17 +61,45 @@ pub fn to_openjarvis(trace: &Trace) -> Value {
 
 /// Appends one trace to a JSON Lines file, creating it and its folder if needed. Once
 /// the file reaches `max_bytes` it is renamed to `<name>.1.jsonl` (replacing the older
-/// one) and a new file is started.
+/// one) and a new file is started. Traces hold what the user asked, so the files are
+/// readable only by the user.
 pub fn append(path: &Path, trace: &Trace, max_bytes: u64) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     if fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
-        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-        fs::rename(path, path.with_file_name(format!("{stem}.1.jsonl")))?;
+        fs::rename(path, older(path))?;
     }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
     writeln!(file, "{}", to_openjarvis(trace))
+}
+
+fn older(path: &Path) -> std::path::PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{stem}.1.jsonl"))
+}
+
+/// Earlier builds created trace files readable by every account on the computer; this
+/// makes both files the user's alone.
+pub fn restrict(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    for file in [path.to_path_buf(), older(path)] {
+        use std::os::unix::fs::PermissionsExt as _;
+        match fs::metadata(&file) {
+            Ok(m) if m.permissions().mode() & 0o077 != 0 => {
+                fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -157,6 +185,28 @@ mod tests {
         let current = fs::read_to_string(&path).unwrap();
         let older = fs::read_to_string(dir.join("traces.1.jsonl")).unwrap();
         assert_eq!((current.lines().count(), older.lines().count()), (1, 1));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trace_files_are_readable_only_by_the_user() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = std::env::temp_dir().join(format!("pr3-trace-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("traces.jsonl");
+        append(&path, &trace(), u64::MAX).unwrap();
+        assert_eq!(mode(&path), 0o600);
+
+        // Files an earlier build left open to everyone are closed.
+        let rotated = dir.join("traces.1.jsonl");
+        fs::write(&rotated, "{}\n").unwrap();
+        for file in [&path, &rotated] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        restrict(&path).unwrap();
+        assert_eq!((mode(&path), mode(&rotated)), (0o600, 0o600));
         let _ = fs::remove_dir_all(dir);
     }
 }

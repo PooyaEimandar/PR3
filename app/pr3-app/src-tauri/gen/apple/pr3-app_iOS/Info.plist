@@ -50,8 +50,8 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PR3 connects to your own computer, once you pair them, to use its larger model.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>PR3 listens while you hold the talk button, to turn your voice note into text on this iPhone.</string>
+	<string>PR3 listens while you talk with it, from one tap of the microphone button to the next, and turns what you say into text on this iPhone.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>PR3 turns your voice notes into text on this iPhone; the audio never leaves it.</string>
+	<string>PR3 turns what you say into text on this iPhone; the audio never leaves it.</string>
 </dict>
 </plist>

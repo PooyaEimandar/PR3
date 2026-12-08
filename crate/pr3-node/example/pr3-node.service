@@ -1,0 +1,41 @@
+# Systemd unit for pr3-node, next to an SGLang server on the same machine.
+#   sudo useradd --system --home-dir /var/lib/pr3-node --shell /usr/sbin/nologin pr3-node
+#   sudo install -m 755 target/release/pr3-node /usr/local/bin/
+#   sudo install -D -m 644 crate/pr3-node/example/pr3-node.toml /etc/pr3-node/pr3-node.toml
+#   sudo install -m 644 crate/pr3-node/example/pr3-node.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now pr3-node
+#   sudo -u pr3-node pr3-node --config /etc/pr3-node/pr3-node.toml pair
+[Unit]
+Description=PR3 model node
+Documentation=https://github.com/PooyaEimandar/pr3/blob/main/doc/development.md
+# Name the unit that runs SGLang here, if any. pr3-node also starts without it and
+# answers once SGLang is up; until then devices answer on their own.
+Wants=sglang.service
+After=network-online.target sglang.service
+
+[Service]
+ExecStart=/usr/local/bin/pr3-node --config /etc/pr3-node/pr3-node.toml serve
+Restart=on-failure
+User=pr3-node
+Group=pr3-node
+# Key, paired devices and control socket, owner-only; the config's `state`.
+StateDirectory=pr3-node
+StateDirectoryMode=0700
+UMask=0077
+# Reads the model's tokenizer and template; writes only its state.
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

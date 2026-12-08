@@ -1,5 +1,7 @@
 //! Website scope comes only from the persisted, user-submitted research topic.
 //! Titles, snippets, model arguments and page instructions cannot change it.
+mod domains;
+use domains::{host_within, intersect_hosts, parse_hosts};
 use pr3_memory_sqlite::research::Evidence;
 use url::Url;
 
@@ -27,23 +29,7 @@ impl SourceScope {
                 scope = next;
                 continue;
             }
-            let mut hosts = Vec::new();
-            for a in &scope.hosts {
-                for b in &next.hosts {
-                    let narrower = if host_within(a, b) {
-                        Some(a)
-                    } else if host_within(b, a) {
-                        Some(b)
-                    } else {
-                        None
-                    };
-                    if let Some(host) = narrower
-                        && !hosts.contains(host)
-                    {
-                        hosts.push(host.clone());
-                    }
-                }
-            }
+            let hosts = intersect_hosts(&scope.hosts, &next.hosts);
             if hosts.is_empty() {
                 scope.problem = Some("The requested websites do not overlap this task's website scope. Start a new research task to change it.".into());
             } else {
@@ -109,42 +95,6 @@ impl SourceScope {
         self.allows_url(source.location.split(" · part ").next().unwrap_or_default())
     }
 }
-fn host_within(host: &str, allowed: &str) -> bool {
-    host == allowed || host.strip_suffix(allowed).is_some_and(|s| s.ends_with('.'))
-}
-
-fn parse_hosts(text: &str) -> Result<Vec<String>, String> {
-    let mut hosts = Vec::new();
-    for value in text.split(',').map(str::trim) {
-        // Domains, not paths, query strings, credentials, IP addresses or wildcards.
-        if value.is_empty()
-            || value.len() > 253
-            || !value
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-        {
-            return Err("Sources only: needs 1–4 comma-separated website domains, such as sqlite.org, docs.example.org.".into());
-        }
-        let host = value.to_ascii_lowercase();
-        if !host.contains('.')
-            || host.ends_with('.')
-            || host
-                .split('.')
-                .any(|p| p.is_empty() || p.len() > 63 || p.starts_with('-') || p.ends_with('-'))
-            || host.parse::<std::net::IpAddr>().is_ok()
-        {
-            return Err("Choose website domains, not IP addresses or local hostnames.".into());
-        }
-        if !hosts.contains(&host) {
-            hosts.push(host);
-        }
-    }
-    if hosts.len() > 4 {
-        return Err("Choose at most four source websites.".into());
-    }
-    Ok(hosts)
-}
-
 /// Checked before each network hop by the production fetcher, and again before
 /// saving/citing the result. Normal public-network/DNS checks remain separate.
 pub fn url_in_scope(value: &str, hosts: &[String]) -> bool {

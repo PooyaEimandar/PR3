@@ -1,20 +1,41 @@
-//! Voice notes (docs Sec. 4.3, "Speech, voice first"): push-to-talk speech-to-text and,
-//! by the user's choice, spoken replies. Recognition and voices run on the device
+//! Talking with PR3 (docs Sec. 4.3, "Speech, voice first"): speech-to-text, and the
+//! answers spoken, from one tap of the microphone button to the next; replies to typed
+//! messages are spoken by the user's choice. Recognition and voices run on the device
 //! (`pr3-speech`); no audio is sent anywhere or kept. A transcript is sent like typed
 //! text, so the memories it leads to are proposals with the user's words as source.
 //!
 //! Both speak the system's language unless the user picks another; changing it swaps
-//! the engines, which commands borrow without holding the lock while they wait.
+//! the engines, which commands borrow without holding the lock while they wait. Where
+//! the device does not hear the language picked, PR3's speech pack does, once the user
+//! has it (`speech_pack`); the device's voice still speaks.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pr3_speech::{Engines, Heard, Recognizer, SpeechError, Voice};
+
+use crate::speech_pack::SpeechPack;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 
 pub struct Speech {
     current: Mutex<Arc<Language>>,
+    /// The e2e build's scripted engines, which stand in for the platform's.
+    #[cfg(feature = "e2e")]
+    scripted: Option<Scripted>,
+}
+
+/// Opens scripted engines for a language, or the system's with `None`.
+#[cfg(feature = "e2e")]
+pub type OpenScripted = Box<dyn Fn(Option<&str>) -> Engines + Send + Sync>;
+
+/// Scripted engines for the e2e build: opened for a language the way the platform's
+/// are, and listed the way the platform lists its languages and voices.
+#[cfg(feature = "e2e")]
+pub struct Scripted {
+    pub open: OpenScripted,
+    pub hears: Vec<String>,
+    pub voices: Vec<String>,
 }
 
 /// The engines for one language.
@@ -23,14 +44,125 @@ struct Language {
     chosen: Option<String>,
     recognizer: Result<Box<dyn Recognizer>, SpeechError>,
     voice: Result<Box<dyn Voice>, SpeechError>,
+    /// The speech pack hears it, not the device.
+    pack: bool,
 }
 
 impl Speech {
+    fn quiet(&self) {
+        let current = self.current();
+        if let Ok(recognizer) = current.recognizer() {
+            recognizer.cancel();
+            recognizer.end_call();
+        }
+        if let Ok(voice) = current.voice() {
+            voice.stop();
+        }
+    }
+
     /// This device's engines, in the system's language. Opening asks for nothing: the
     /// permission prompts come with the first voice note.
     pub fn open(app: &AppHandle) -> Self {
         Self {
             current: Mutex::new(Arc::new(Language::open(app, None))),
+            #[cfg(feature = "e2e")]
+            scripted: None,
+        }
+    }
+
+    /// Speech with scripted engines, for the e2e build.
+    #[cfg(feature = "e2e")]
+    pub fn scripted(scripted: Scripted) -> Self {
+        let Engines { recognizer, voice } = (scripted.open)(None);
+        Self {
+            current: Mutex::new(Arc::new(Language {
+                chosen: None,
+                recognizer,
+                voice,
+                pack: false,
+            })),
+            scripted: Some(scripted),
+        }
+    }
+
+    /// The engines for `chosen`, a BCP 47 tag, or the system's language.
+    fn open_language(&self, app: &AppHandle, chosen: Option<String>) -> Language {
+        #[cfg(feature = "e2e")]
+        if let Some(scripted) = &self.scripted {
+            let Engines { recognizer, voice } = (scripted.open)(chosen.as_deref());
+            let hears = recognizer.is_ok();
+            return Language::with_pack(app, chosen, recognizer, voice, hears);
+        }
+        Language::open(app, chosen)
+    }
+
+    /// Ends what the engines in use are hearing or saying, then opens `chosen`'s.
+    fn switch(&self, app: &AppHandle, chosen: Option<String>) -> SpeechStatus {
+        let old = self.current();
+        if let Ok(recognizer) = old.recognizer() {
+            recognizer.cancel();
+        }
+        if let Ok(voice) = old.voice() {
+            voice.stop();
+        }
+        let language = self.open_language(app, chosen);
+        let status = language.status();
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(language);
+        status
+    }
+
+    /// The languages heard here and the languages of the voices here.
+    fn languages(&self, app: &AppHandle) -> Result<SpeechLanguages, String> {
+        let chosen = self.current().chosen.clone();
+        let pack = app
+            .try_state::<SpeechPack>()
+            .filter(|pack| pack.installed())
+            .map(|_| {
+                pr3_llamacpp::LANGUAGES
+                    .iter()
+                    .map(|(tag, _)| (*tag).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        #[cfg(feature = "e2e")]
+        if let Some(scripted) = &self.scripted {
+            return Ok(SpeechLanguages {
+                chosen,
+                installed: scripted.hears.clone(),
+                available: Vec::new(),
+                voices: scripted.voices.clone(),
+                pack,
+            });
+        }
+        #[cfg(target_os = "android")]
+        {
+            let Some(plugin) = app.try_state::<crate::android_speech::SpeechHandle>() else {
+                return Ok(SpeechLanguages {
+                    chosen,
+                    installed: Vec::new(),
+                    available: Vec::new(),
+                    voices: Vec::new(),
+                    pack,
+                });
+            };
+            let found = crate::android_speech::languages(&plugin.0).map_err(|e| e.to_string())?;
+            Ok(SpeechLanguages {
+                chosen,
+                installed: found.installed,
+                available: found.available,
+                voices: found.voices,
+                pack,
+            })
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Ok(SpeechLanguages {
+                chosen,
+                installed: pr3_speech::platform_languages(),
+                available: Vec::new(),
+                voices: pr3_speech::platform_voices(),
+                pack,
+            })
         }
     }
 
@@ -58,17 +190,48 @@ impl Language {
             pr3_speech::open_platform(chosen.as_deref())
         };
         let Engines { recognizer, voice } = engines;
-        match &recognizer {
-            Ok(r) => eprintln!(
-                "PR3: voice notes in {}, recognized on this device",
+        let hears = platform_hears(app, &recognizer, chosen.as_deref());
+        let language = Self::with_pack(app, chosen, recognizer, voice, hears);
+        match &language.recognizer {
+            Ok(r) if language.pack => eprintln!(
+                "PR3: listening in {}, heard by PR3's speech pack",
                 r.locale()
             ),
-            Err(e) => eprintln!("PR3: no voice notes: {e}"),
+            Ok(r) => eprintln!(
+                "PR3: listening in {}, recognized on this device",
+                r.locale()
+            ),
+            Err(e) => eprintln!("PR3: cannot listen: {e}"),
         }
-        Self {
-            chosen,
-            recognizer,
-            voice,
+        language
+    }
+
+    /// The speech pack's recognizer in place of the device's, where only the pack hears
+    /// `chosen`.
+    fn with_pack(
+        app: &AppHandle,
+        chosen: Option<String>,
+        recognizer: Result<Box<dyn Recognizer>, SpeechError>,
+        voice: Result<Box<dyn Voice>, SpeechError>,
+        platform_hears: bool,
+    ) -> Self {
+        let pack = (!platform_hears)
+            .then_some(chosen.as_deref())
+            .flatten()
+            .and_then(|tag| app.try_state::<SpeechPack>()?.recognizer(app, tag));
+        match pack {
+            Some(pack) => Self {
+                chosen,
+                recognizer: Ok(pack),
+                voice,
+                pack: true,
+            },
+            None => Self {
+                chosen,
+                recognizer,
+                voice,
+                pack: false,
+            },
         }
     }
 
@@ -91,7 +254,48 @@ impl Language {
                 .ok()
                 .map(|r| r.locale().to_string()),
             chosen: self.chosen.clone(),
+            pack: self.pack,
         }
+    }
+}
+
+/// Whether the device's own recognizer hears `chosen`. Android opens a recognizer for
+/// any language and fails only when listening starts, so its lists decide there, where
+/// it has them (Android 13 and later).
+fn platform_hears(
+    app: &AppHandle,
+    recognizer: &Result<Box<dyn Recognizer>, SpeechError>,
+    chosen: Option<&str>,
+) -> bool {
+    if recognizer.is_err() {
+        return false;
+    }
+    #[cfg(target_os = "android")]
+    if let Some(tag) = chosen
+        && let Some(plugin) = app.try_state::<crate::android_speech::SpeechHandle>()
+        && let Ok(found) = crate::android_speech::languages(&plugin.0)
+        && !(found.installed.is_empty() && found.available.is_empty())
+    {
+        let base = |t: &str| t.split(['-', '_']).next().unwrap_or(t).to_ascii_lowercase();
+        return found
+            .installed
+            .iter()
+            .chain(&found.available)
+            .any(|known| base(known) == base(tag));
+    }
+    let _ = (app, chosen);
+    true
+}
+
+/// Opens the language in use afresh where the speech pack's coming or going changes who
+/// hears it: one the device does not hear. A voice note in it ends.
+pub fn reopen(app: &AppHandle) {
+    let Some(speech) = app.try_state::<Speech>() else {
+        return;
+    };
+    let current = speech.current();
+    if current.pack || current.recognizer.is_err() {
+        speech.switch(app, current.chosen.clone());
     }
 }
 
@@ -117,6 +321,8 @@ pub struct SpeechStatus {
     locale: Option<String>,
     /// What the user picked; `None` follows the system.
     chosen: Option<String>,
+    /// PR3's speech pack hears it, not the device.
+    pack: bool,
 }
 
 #[derive(Serialize)]
@@ -127,6 +333,10 @@ pub struct SpeechLanguages {
     installed: Vec<String>,
     /// Recognized on the device after a download on first use (Android).
     available: Vec<String>,
+    /// The languages of the on-device voices: the ones replies can be spoken in.
+    voices: Vec<String>,
+    /// Heard by PR3's speech pack, which is here, where the device does not hear them.
+    pack: Vec<String>,
 }
 
 #[tauri::command]
@@ -138,28 +348,16 @@ pub fn speech_status(speech: tauri::State<'_, Speech>) -> SpeechStatus {
 #[tauri::command]
 pub async fn speech_languages(app: AppHandle) -> Result<SpeechLanguages, String> {
     let handle = app.clone();
-    blocking(app, move |speech| {
-        let chosen = speech.current().chosen.clone();
-        #[cfg(target_os = "android")]
-        let (installed, available) = match handle.try_state::<crate::android_speech::SpeechHandle>()
-        {
-            Some(plugin) => {
-                crate::android_speech::languages(&plugin.0).map_err(|e| e.to_string())?
-            }
-            None => (Vec::new(), Vec::new()),
-        };
-        #[cfg(not(target_os = "android"))]
-        let (installed, available) = {
-            let _ = handle;
-            (pr3_speech::platform_languages(), Vec::new())
-        };
-        Ok(SpeechLanguages {
-            chosen,
-            installed,
-            available,
-        })
-    })
-    .await
+    blocking(app, move |speech| speech.languages(&handle)).await
+}
+
+/// Whether `tag` looks like a BCP 47 language tag, such as `fa-IR`.
+fn is_language_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 35
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// Switches voice notes and spoken replies to `language`, a BCP 47 tag such as `de-DE`,
@@ -170,42 +368,29 @@ pub async fn set_speech_language(
     language: Option<String>,
 ) -> Result<SpeechStatus, String> {
     if let Some(tag) = &language
-        && (tag.is_empty()
-            || tag.len() > 35
-            || !tag
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        && !is_language_tag(tag)
     {
         return Err(format!("{tag:?} is not a language tag"));
     }
     let handle = app.clone();
-    blocking(app, move |speech| {
-        let old = speech.current();
-        if let Ok(recognizer) = old.recognizer() {
-            recognizer.cancel();
-        }
-        if let Ok(voice) = old.voice() {
-            voice.stop();
-        }
-        let new = Arc::new(Language::open(&handle, language));
-        let status = new.status();
-        *speech
-            .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = new;
-        Ok(status)
-    })
-    .await
+    blocking(app, move |speech| Ok(speech.switch(&handle, language))).await
 }
 
 /// Starts a voice note: the transcript so far, or a failure, streams through
 /// `on_event`. The first time, the system asks for the microphone and speech
-/// recognition, and this waits for the answer.
+/// recognition, and this waits for the answer. Outside a call it stops what is being
+/// spoken; in one (`in_call`), what is spoken goes on and the user can talk over it.
 #[tauri::command]
-pub async fn start_listening(app: AppHandle, on_event: Channel<Hearing>) -> Result<(), String> {
+pub async fn start_listening(
+    app: AppHandle,
+    on_event: Channel<Hearing>,
+    in_call: Option<bool>,
+) -> Result<(), String> {
     blocking(app, move |speech| {
         let current = speech.current();
-        if let Ok(voice) = current.voice() {
+        if !in_call.unwrap_or(false)
+            && let Ok(voice) = current.voice()
+        {
             voice.stop();
         }
         current
@@ -250,21 +435,73 @@ pub async fn cancel_listening(app: AppHandle) -> Result<(), String> {
     .await
 }
 
-/// Speaks a reply, read as plain sentences.
+/// Speaks a reply, read as plain sentences: interrupting what is being spoken, or
+/// after it with `queue`, as the next sentence of a reply still being written. A
+/// `language` (a BCP 47 tag) other than the voice's own is for a reply written in
+/// another of the user's languages.
 #[tauri::command]
-pub async fn speak(app: AppHandle, text: String) -> Result<(), String> {
+pub async fn speak(
+    app: AppHandle,
+    text: String,
+    queue: Option<bool>,
+    language: Option<String>,
+) -> Result<(), String> {
+    if let Some(tag) = &language
+        && !is_language_tag(tag)
+    {
+        return Err(format!("{tag:?} is not a language tag"));
+    }
     blocking(app, move |speech| {
         let spoken = pr3_speech::speakable(&text);
         if spoken.is_empty() {
             return Ok(());
         }
-        speech
-            .current()
+        let current = speech.current();
+        current
             .voice()?
-            .speak(&spoken)
+            .say(&spoken, language.as_deref(), queue.unwrap_or(false))
             .map_err(|e| e.to_string())
     })
     .await
+}
+
+/// Whether anything is still being spoken or waits to be.
+#[tauri::command]
+pub async fn speaking(app: AppHandle) -> Result<bool, String> {
+    blocking(app, |speech| Ok(speech.current().voice()?.speaking())).await
+}
+
+/// Starts a call: the microphone and the voice stay open until `end_call`. Answers
+/// whether PR3 hears the user while it speaks (its own voice cancelled from the
+/// microphone); where it does not, the call listens only while nothing is spoken.
+#[tauri::command]
+pub async fn begin_call(app: AppHandle) -> Result<bool, String> {
+    blocking(app, |speech| {
+        let current = speech.current();
+        if let Ok(voice) = current.voice() {
+            voice.stop();
+        }
+        Ok(current.recognizer()?.begin_call())
+    })
+    .await
+}
+
+/// Ends the call: what is heard is dropped and what is spoken stops.
+#[tauri::command]
+pub async fn end_call(app: AppHandle) -> Result<(), String> {
+    blocking(app, |speech| {
+        speech.quiet();
+        Ok(())
+    })
+    .await
+}
+
+/// Stops listening and speaking and ends the microphone button's call, so a voice
+/// call (`voice_call`) can have the microphone and the speaker.
+pub fn quiet(app: &AppHandle) {
+    if let Some(speech) = app.try_state::<Speech>() {
+        speech.quiet();
+    }
 }
 
 #[tauri::command]

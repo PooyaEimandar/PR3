@@ -1,0 +1,19 @@
+[package]
+name = "pr3-prompt"
+description = "PR3's prompts: the Qwen chat formats, tool-data boundaries, window fitting, answer guard and output parsing, shared by every engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+pr3-core.workspace = true
+pr3-memory.workspace = true
+# The shaped chat a device sends a model server (`wire`); the types alone, no encoding.
+pr3-protocol.workspace = true
+serde_json = { workspace = true, features = ["std"] }

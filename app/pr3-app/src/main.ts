@@ -1,8 +1,14 @@
 // The webview only renders. All decisions live in the Rust runtime, and the types below
 // mirror what its commands send (src-tauri/src).
-import { identityAnswer, researchReplyText, showRecordedResult } from "./identity-answer.ts";
-import { markdown, plain } from "./markdown.ts";
+import { announcer } from "./announce.ts";
+import { researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
+import { markdown, plain, withoutResultLines } from "./markdown.ts";
+import { parseCanvasApp } from "./canvas-app.ts";
+import { renderToolVisual } from "./tool-visual.ts";
 import { turnStop } from "./turn-stop.ts";
+import { speechQueue } from "./speech-queue.ts";
+import { SpokenReply, sentencesOf, talkedOver, withoutEcho } from "./call.ts";
+import { type VoiceLanguage, base, byLanguage, callLanguageFor, hasLanguage, languageOf, nextLanguage, parseLanguages } from "./language.ts";
 
 const { invoke, Channel } = window.__TAURI__.core;
 
@@ -14,6 +20,9 @@ function find<T extends Element>(selector: string, type: { new (): T; prototype:
 }
 
 const log = find("#log", HTMLElement);
+// What a screen reader hears of the conversation: each finished line once, not the log
+// itself, which streaming and day lines change all the time.
+const announce = announcer(find("#announcer", HTMLElement), requestAnimationFrame);
 const form = find("#composer", HTMLFormElement);
 const input = find("#text", HTMLInputElement);
 const button = find("button[type=submit]", HTMLButtonElement, form);
@@ -36,6 +45,8 @@ type TurnEvent =
   | { type: "result"; text: string; response_ms?: number }
   | { type: "token"; text: string }
   | { type: "progress"; text: string }
+  // A program the turn wrote, to try before it keeps it; answered with program_checked.
+  | { type: "program"; check: number; title: string; code: string }
   | { type: "tool"; name: string; arguments: string; success: boolean; output: string; sources?: string[] }
   // `sources`: source labels retained with this task and tasks it explicitly follows, if any.
   | { type: "approval"; request: ApprovalRequest; sources?: string[] }
@@ -125,6 +136,7 @@ function show(kind: string, text: string): HTMLDivElement {
   el.textContent = text;
   if (!kind.includes("pending")) timed(el);
   addToLog(el);
+  if (kind === "error") announce(text);
   return el;
 }
 
@@ -181,11 +193,17 @@ function dayName(at: number): string {
 // Above the first message of `chat`, and above each of another day than the one before
 // it, a line with its day.
 function markDays(chat: HTMLElement): void {
-  for (const line of chat.querySelectorAll(":scope > .day")) line.remove();
+  // Only the day lines that change are touched: a message added today adds none.
+  for (const line of chat.querySelectorAll<HTMLElement>(":scope > .day")) {
+    if (!(line.nextElementSibling instanceof HTMLElement) || line.nextElementSibling.dataset.at === undefined) line.remove();
+  }
   let last: number | null = null;
   for (const node of chat.querySelectorAll<HTMLElement>(":scope > [data-at]")) {
     const at = Number(node.dataset.at);
-    if (last === null || !sameDay(last, at)) node.before(el("div", dayName(at), "day"));
+    const day = last === null || !sameDay(last, at) ? dayName(at) : null;
+    const line = node.previousElementSibling?.classList.contains("day") ? node.previousElementSibling : null;
+    if (line && line.textContent !== day) line.remove();
+    if (day !== null && line?.textContent !== day) node.before(el("div", day, "day"));
     last = at;
   }
 }
@@ -281,8 +299,122 @@ const toolLines = new ResizeObserver((lines) => {
   }
 });
 
+// A canvas program's Fix button drafts the request; the user decides whether to send it.
+document.addEventListener("pr3-canvas-fix", event => {
+  const { title, error } = (event as CustomEvent<{ title: string; error: string }>).detail;
+  input.value = `Fix ${title}. It fails with: ${error}`;
+  input.focus();
+});
+
+// A program a turn writes runs here first, and its card tells the host how it started:
+// one that fails before it gets going is written again once (canvas_chat.rs). The card
+// stays if the turn keeps that program, and gives way to the one written to fix it. A
+// turn that failed, as when stopped, kept none, and takes its card away; after one that
+// did not, the event with the program it kept may still be on its way.
+function programTrials(place: (card: HTMLElement) => void) {
+  let trying: { code: string; card: HTMLElement } | undefined;
+  return {
+    show(event: Extract<TurnEvent, { type: "program" }>): void {
+      const answer = (error: string | null) => { invoke("program_checked", { check: event.check, error }).catch(() => {}); };
+      const output = JSON.stringify({ version: 1, title: event.title, code: event.code });
+      const card = renderToolVisual({ name: "create_canvas_app", output, success: true }, true, answer);
+      if (!card) { answer(null); return; }
+      trying?.card.remove();
+      trying = { code: event.code, card };
+      place(card);
+    },
+    /** For the program the turn keeps: `kept` if the card that tried it shows it
+     * already; otherwise that card gives way to `row()`, returned as `placed`. */
+    settle(event: Extract<TurnEvent, { type: "tool" }>, row: () => HTMLElement): { kept: boolean; placed?: HTMLElement } {
+      const tried = event.name === "create_canvas_app" ? trying : undefined;
+      if (!tried) return { kept: false };
+      trying = undefined;
+      if (event.success && parseCanvasApp(event.output)?.code === tried.code) return { kept: true };
+      const placed = row();
+      tried.card.replaceWith(placed);
+      return { kept: false, placed };
+    },
+    end(failed: boolean): void {
+      if (!failed) return;
+      trying?.card.remove(); trying = undefined;
+    },
+  };
+}
+
 const memoryChoices = new Set<HTMLButtonElement>();
-function toolNode(t: { name: string; arguments: string; output: string; success: boolean }, taskId: number | null = currentTask): HTMLElement {
+/** A fact the user told PR3, as the turn kept it (host `memory::Kept`). */
+interface KeptMemory { id: number; text: string; pending?: boolean; replaced: { id: number; text: string } | null; overlaps: { id: number; text: string }[] }
+
+/** A fact PR3 did not keep on its own, as it names something the user never said. */
+function pendingMemoryNode(kept: KeptMemory): HTMLElement {
+  const row = el("div", undefined, "msg tool memory-saved");
+  row.dir = "auto";
+  row.append(el("p", `Not saved yet: ${kept.text}`), el("p", "It mentions something you didn't say, so PR3 asks first.", "meta"));
+  const settle = (done: string) => { row.replaceChildren(el("p", done, "meta")); announce(done); };
+  const keep = makeButton("Keep", async () => {
+    keep.disabled = dismiss.disabled = true;
+    try {
+      const review = await invoke<MemoryConfirmation>("confirm_memory", { id: kept.id });
+      settle(review.confirmed ? `Saved to memory: ${kept.text}` : "It may update an older memory; choose in Settings → Memory.");
+    } catch (err) {
+      keep.disabled = dismiss.disabled = false;
+      row.append(el("p", String(err), "error-text"));
+    }
+  }, "secondary small");
+  const dismiss = makeButton("Dismiss", async () => {
+    keep.disabled = dismiss.disabled = true;
+    try {
+      // Only while it waits: a row reopened from history may name a fact since kept.
+      await invoke("forget_memory", { id: kept.id, proposedOnly: true });
+      settle("Not saved.");
+    } catch (err) {
+      keep.disabled = dismiss.disabled = false;
+      row.append(el("p", String(err), "error-text"));
+    }
+  }, "secondary small");
+  row.append(keep, dismiss);
+  return row;
+}
+
+/** What PR3 saved from the user's words, with Undo and a way to edit it in Settings. */
+function keptMemoryNode(kept: KeptMemory): HTMLElement {
+  if (kept.pending === true) return pendingMemoryNode(kept);
+  const row = el("div", undefined, "msg tool memory-saved");
+  row.dir = "auto";
+  const replaced = kept.replaced && Number.isSafeInteger(kept.replaced.id) && typeof kept.replaced.text === "string" ? kept.replaced : null;
+  const overlaps = Array.isArray(kept.overlaps) ? kept.overlaps.length : 0;
+  row.append(el("p", `Saved to memory: ${kept.text}`));
+  if (replaced) row.append(el("p", `It replaces: ${replaced.text}`, "meta"));
+  if (overlaps) row.append(el("p", `It may overlap ${overlaps === 1 ? "an older memory" : `${overlaps} older memories`}; Settings → Memory shows which.`, "meta"));
+  const undo = makeButton("Undo", async () => {
+    undo.disabled = true;
+    try {
+      // Replacing kept the old wording as an earlier version; Undo restores it as a
+      // correction. Forgetting it would erase that earlier version too.
+      if (replaced) await invoke<number>("correct_memory", { id: kept.id, text: replaced.text });
+      else await invoke("forget_memory", { id: kept.id });
+      const done = replaced ? `Memory restored: ${replaced.text}` : "Removed from memory.";
+      row.replaceChildren(el("p", done, "meta"));
+      announce(done);
+    } catch (err) {
+      undo.disabled = false;
+      row.append(el("p", String(err), "error-text"));
+    }
+  }, "secondary small");
+  const edit = makeButton("Edit", () => { showSettings(true); openTab("memory"); }, "secondary small");
+  row.append(undo, edit);
+  return row;
+}
+
+function toolNode(t: { name: string; arguments: string; output: string; success: boolean }, taskId: number | null = currentTask, live = false): HTMLElement {
+  let play = false;
+  if (live && t.success && t.name === "simulate_particles") {
+    try { play = JSON.parse(t.arguments)?.play === true; } catch { /* Invalid arguments leave playback manual. */ }
+  }
+  // A program runs when the turn that asked for it shows it, not when history does.
+  if (live && t.success && t.name === "create_canvas_app") play = true;
+  const visual = renderToolVisual(t, play);
+  if (visual) return visual;
   if (t.name === "search_documents" || t.name === "answer_documents") {
     const status = t.name === "search_documents" ? "Checked your document library." : "Checked the quoted passages.";
     return el("div", t.success ? status : t.output, t.success ? "msg tool" : "msg tool failed");
@@ -299,7 +431,8 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
   };
   const researchStep = researchSteps[t.name];
   if (researchStep) {
-    let text = t.success ? researchStep : `Research step failed: ${t.output}`;
+    // The checker's message is for the model, which repairs its step; traces keep it.
+    let text = t.success ? researchStep : "A research step didn't pass PR3's checks.";
     if (t.name === "research_sources" && t.success) {
       try {
         const result = JSON.parse(t.output);
@@ -309,6 +442,12 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
     const row = el("div", text, `msg tool${t.success ? "" : " failed"}`);
     if (t.success && text === researchStep) row.dataset.researchStep = "complete";
     return row;
+  }
+  if (t.name === "remember" && t.success) {
+    try {
+      const kept = (JSON.parse(t.arguments) as { kept?: KeptMemory }).kept;
+      if (kept && Number.isSafeInteger(kept.id) && kept.id > 0 && typeof kept.text === "string") return keptMemoryNode(kept);
+    } catch { /* A proposal or an older record stays readable as plain tool text. */ }
   }
   if (t.name === "review_memory" && t.success) {
     try {
@@ -369,7 +508,9 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
 // No consequential connector is installed. Old cards cannot grant new authority.
 const pendingApprovals = new Set<(text: string) => void>();
 function showApproval(_request: ApprovalRequest, before: Node, _sources: string[] = []): void {
-  log.insertBefore(el("div", "This action connector has been removed. Nothing was executed.", "msg error"), before);
+  const notice = "This action connector has been removed. Nothing was executed.";
+  log.insertBefore(el("div", notice, "msg error"), before);
+  announce(notice);
 }
 
 let answering = false;
@@ -381,7 +522,7 @@ function setBusy(busy: boolean): void {
     if (!b.isConnected) memoryChoices.delete(b);
     else b.disabled = busy;
   }
-  button.disabled = busy || storageLocked || attaching;
+  button.disabled = busy || storageLocked || attaching || voiceCall !== null;
   attachButton.disabled = button.disabled;
   button.hidden = busy;
   stopButton.hidden = !busy;
@@ -390,21 +531,25 @@ function setBusy(busy: boolean): void {
   if (!busy) {
     for (const close of pendingApprovals) close("Request closed. Review the recorded result below.");
   }
-  talk.disabled = busy || storageLocked || attaching;
+  talk.disabled = !call && (busy || storageLocked || attaching || voiceCall !== null);
   input.disabled = storageLocked;
-  languageSelect.disabled = busy || voice !== null;
-  newThread.disabled = busy || storageLocked || attaching;
-  input.placeholder = storageLocked ? "Unlock storage in Settings" : busy ? "PR3 is answering…" : "Ask PR3…";
+  languageSelect.disabled = busy || call !== null;
+  renderLanguageSwitch();
+  newThread.disabled = busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
+  input.placeholder = storageLocked ? "Unlock storage in Settings" : voiceCall ? "In a call with PR3…" : busy ? "PR3 is answering…" : "Ask PR3…";
   find("#research-online", HTMLInputElement).disabled = busy || storageLocked || attaching || attachments.size > 0;
   find("#research-websites", HTMLInputElement).disabled = busy || storageLocked;
+  if (call) renderCall();
+  renderCallButton();
 }
 
 async function stopTask(id: number, status: HTMLElement = show("assistant", "Requesting stop…"), active = () => true, retry = () => {}): Promise<void> {
   stopButton.disabled = true;
   stopButton.textContent = "Stopping…";
+  const tell = (text: string) => { say(status, text); announce(text); };
   try {
     await invoke("stop_task", { id });
-    say(status, answering
+    tell(answering
       ? "Stop requested. Waiting for any in-flight operation to report its result."
       : "Stop request processed. Review the recorded result.");
   } catch (err) {
@@ -413,7 +558,7 @@ async function stopTask(id: number, status: HTMLElement = show("assistant", "Req
       stopButton.disabled = false;
       stopButton.textContent = "Stop";
     }
-    say(status, String(err));
+    tell(String(err));
   }
 }
 let activeStop: ReturnType<typeof turnStop> | null = null;
@@ -423,6 +568,7 @@ function beginStop(): ReturnType<typeof turnStop> {
     stopButton.disabled = true;
     stopButton.textContent = "Stopping…";
     status = show("assistant", "Stop requested. Waiting for the task to start.");
+    announce(status.textContent ?? "");
   }, id => { void stopTask(id, status, () => control.active && activeStop === control, () => control.failed()); });
   activeStop = control;
   return control;
@@ -441,7 +587,8 @@ async function retryTask(id: number, status: HTMLElement): Promise<void> {
 }
 
 async function send(text: string, retryId?: number, documentIds?: number[], accepted?: () => void): Promise<void> {
-  if (answering || storageLocked || attaching) return;
+  // In a call, PR3 answers out loud; typing waits until it ends.
+  if (answering || storageLocked || attaching || voiceCall) return;
   // An offer to start a new task is for the message before this one.
   for (const offer of log.querySelectorAll(".msg.offer")) offer.remove();
   // "New topic", "new task" or "new job", typed or said, sets the conversation's task
@@ -459,6 +606,18 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
   const bubble = show("assistant pending", "");
   showWorking(bubble);
   let streamed = "";
+  // Tokens can come faster than frames: the streamed text is drawn at most once a frame,
+  // and anything else put in the bubble cancels a drawing still to come.
+  let frame = 0;
+  const drawStreamed = () => {
+    frame = 0;
+    bubble.replaceChildren(markdown(streamed));
+    follow();
+  };
+  const cancelDraw = () => {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+  };
   // Whether to offer a new task, and whether the answer is in to put the offer under.
   let offer = false;
   let answered = false;
@@ -467,17 +626,24 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
   const researchSteps: HTMLElement[] = [];
   let replyToSpeak: string | undefined;
   let failed = false;
+  // In a conversation, the answer is said as it is written.
+  const spoken = call?.reply ?? null;
   const showResult = () => {
     // IPC events may arrive after the command's promise resolves.
     if (!answered || !result || resultShown) return;
     resultShown = true;
     if (bubble.isConnected) addReplyResult(bubble, result, text);
-    else if (failed) addToLog(resultNode(result.text));
-    if (replyToSpeak) speak(showRecordedResult(text, result.text) ? `${replyToSpeak}\nRecorded result: ${result.text}.` : replyToSpeak);
+    else if (failed && showRecordedResult(text, result.text)) addToLog(resultNode(result.text));
+    if (replyToSpeak) {
+      const line = showRecordedResult(text, result.text) ? `${replyToSpeak}\nRecorded result: ${result.text}.` : replyToSpeak;
+      if (spoken) for (const sentence of spoken.finish(line)) sayInCall(sentence);
+      else speak(line);
+    }
     follow();
   };
 
   const cancellation = beginStop();
+  const trials = programTrials(card => { if (bubble.isConnected) log.insertBefore(card, bubble); else addToLog(card); });
   const onEvent = new Channel<TurnEvent>();
   onEvent.onmessage = (event) => {
     if (event.type === "started") {
@@ -492,21 +658,33 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
       // A "Following up" line stays above the follow-up, as the way back to its parent.
       log.querySelector("button.fold.following")?.classList.remove("following");
     } else if (event.type === "progress" && !answered) {
+      cancelDraw();
       showWorking(bubble, event.text);
+      const line = spoken?.progress(event.text);
+      if (line) sayInCall(line);
     } else if (event.type === "token" && !answered) {
       streamed += event.text;
-      bubble.replaceChildren(markdown(streamed));
+      frame ||= requestAnimationFrame(drawStreamed);
+      for (const sentence of spoken?.stream(streamed) ?? []) sayInCall(sentence);
+    } else if (event.type === "program") {
+      trials.show(event);
     } else if (event.type === "tool") {
       // Show what PR3 ran on the user's behalf, above the answer it leads to.
-      const row = toolNode(event);
-      if (row.dataset.researchStep) researchSteps.push(row);
-      if (bubble.isConnected) log.insertBefore(row, bubble);
-      else addToLog(row);
+      const settled = trials.settle(event, () => toolNode(event, currentTask, true));
+      if (!settled.kept && !settled.placed) {
+        const row = toolNode(event, currentTask, true);
+        if (row.dataset.researchStep) researchSteps.push(row);
+        if (bubble.isConnected) log.insertBefore(row, bubble);
+        else addToLog(row);
+      }
       if (!answered) {
+        cancelDraw();
         streamed = "";
+        spoken?.stream("");
         showWorking(bubble);
       }
     } else if (event.type === "approval" && !answered) {
+      cancelDraw();
       showApproval(event.request, bubble, event.sources);
     } else if (event.type === "new_task") {
       if (answered) offerNewTask(said);
@@ -518,21 +696,29 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
   setBusy(true);
   try {
     const utcOffsetMinutes = -new Date().getTimezoneOffset();
-    const localControls = documentIds ? { web: false, websites: "", document_ids: documentIds } : { web: researchOnline.checked, websites: researchOnline.checked ? researchWebsites.value.trim() : "" };
+    // Said aloud in a voice conversation: what PR3 keeps from it is marked for review.
+    const saidAloud = call !== null;
+    const localControls = documentIds ? { web: false, websites: "", document_ids: documentIds, spoken: saidAloud } : { web: researchOnline.checked, websites: researchOnline.checked ? researchWebsites.value.trim() : "", spoken: saidAloud };
     const actions = retryId === undefined
       ? await invoke<Action[]>("send_message", { text, utcOffsetMinutes, onEvent, researchControls: localControls })
       : await invoke<Action[]>("retry_task", { id: retryId, utcOffsetMinutes, onEvent, researchControls: localControls });
     bubble.classList.remove("pending");
+    cancelDraw();
+    // What the user told PR3 may have withdrawn this task's findings.
+    refreshKeptFindings();
     for (const action of actions) {
       // The final reply is canonical; it replaces whatever was streamed.
       if (action.type === "reply") {
-        replyToSpeak = presentReply(bubble, text, action.content, researchSteps);
+        // Only PR3's own result line is read out as one, after the reply.
+        replyToSpeak = withoutResultLines(presentReply(bubble, text, action.content, researchSteps));
+        keptFindings(bubble, action.content, currentTask);
         timed(bubble);
         follow();
       } else if (action.type === "failed") {
         failed = true;
         bubble.remove();
         show("error", action.reason);
+        for (const sentence of spoken?.finish(action.reason) ?? []) sayInCall(sentence);
       }
     }
   } catch (err) {
@@ -540,6 +726,8 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
     bubble.remove();
     show("error", String(err));
   } finally {
+    cancelDraw();
+    trials.end(failed);
     if (bubble.querySelector(".working")) bubble.remove();
     cancellation.finish();
     setBusy(false);
@@ -575,8 +763,10 @@ function offerNewTask(said: Element): void {
   );
   const keep = makeButton("Keep here", () => card.remove(), "secondary small");
   choices.append(start, keep);
-  card.append(el("span", "Start a separate thread for this question?"), choices);
+  const offer = "Start a separate thread for this question?";
+  card.append(el("span", offer), choices);
   addToLog(card);
+  announce(offer);
 }
 
 // "What is still open?", "carry on with the email to Alex": words about the task list
@@ -673,9 +863,25 @@ function taskAnswer(line: string, cards: TaskCard[], pick: (id: number) => void,
   return timed(reply, Date.now(), responseMs);
 }
 
+// Every `speak` goes through here, so PR3 says things in the order it was asked to.
+const voiceOut = speechQueue(() => invoke("stop_speaking"));
+
 function speak(text: string): void {
+  announce(text);
+  if (call) {
+    sayInCall(text);
+    return;
+  }
   if (!speech.speak || !speakReplies) return;
-  invoke("speak", { text }).catch(err => show("error", String(err)));
+  // A reply in more than one of the user's languages is said a run of sentences at a
+  // time, each by a voice for its language.
+  const runs = byLanguage(sentencesOf(text), speakingLanguages(), listeningLanguage());
+  runs.forEach((run, i) => {
+    voiceOut.say(
+      () => invoke("speak", { text: run.text, queue: i > 0, language: run.language }),
+      (err) => show("error", String(err)),
+    );
+  });
 }
 
 // A confirmation card that was waiting when the app closed is shown again: the trusted
@@ -689,7 +895,7 @@ async function askAgain(id: number): Promise<void> {
   const showResult = () => {
     if (answerShown && result && !resultShown) {
       if (bubble.isConnected) addReplyResult(bubble, result);
-      else addToLog(resultNode(result.text));
+      else if (showRecordedResult("", result.text)) addToLog(resultNode(result.text));
       resultShown = true;
     }
   };
@@ -699,8 +905,8 @@ async function askAgain(id: number): Promise<void> {
     if (event.type === "started") cancellation.started(event.task);
     else if (event.type === "approval" && !answerShown) showApproval(event.request, bubble, event.sources);
     else if (event.type === "tool") {
-      if (bubble.isConnected) log.insertBefore(toolNode(event), bubble);
-      else addToLog(toolNode(event));
+      if (bubble.isConnected) log.insertBefore(toolNode(event, currentTask, true), bubble);
+      else addToLog(toolNode(event, currentTask, true));
     }
     else if (event.type === "result") {
       result = event;
@@ -740,9 +946,9 @@ async function sendFromComposer(text: string): Promise<void> {
 
 form.addEventListener("submit", (event) => {
   event.preventDefault();
-  // Send during a voice note ends it and sends what was heard.
-  if (voice) {
-    finishVoiceNote();
+  // Send while talking sends what was heard, without waiting for the pause.
+  if (call) {
+    if (call.state === "listening" && call.spoke && !call.checking) void sendInCall(call);
     return;
   }
   const text = input.value.trim();
@@ -752,23 +958,22 @@ form.addEventListener("submit", (event) => {
   void sendFromComposer(text);
 });
 
-// Voice notes: hold the talk button and speak, then let go; or tap it and speak, and
-// stop talking (or tap again). The words are recognized on the device and sent like
-// typed text. Replies are spoken too when the user turns that on.
+// Talking with PR3: the microphone button starts a conversation and ends it. PR3
+// listens, sends what was heard once the user pauses, says the answer sentence by
+// sentence while it is written, and listens again. Words are recognized on the device.
+// Replies to typed messages are spoken too when the user turns that on.
 const talk = find("#talk", HTMLButtonElement);
 const speakToggle = find("#voice-switch", HTMLButtonElement);
 const voiceUnavailable = find("#voice-unavailable", HTMLParagraphElement);
-// A press shorter than this is a tap: listening continues until the next tap.
-const HOLD_MS = 300;
-// A tapped voice note is sent once the user stops talking this long.
-const PAUSE_MS = 2000;
-// A voice note that hears nothing new for this long ends by itself, so the
+// What was heard is sent once the user stops talking this long.
+const PAUSE_MS = 1200;
+// A conversation that hears nothing new for this long ends by itself, so the
 // microphone never stays open unattended.
 const SILENCE_MS = 30000;
 
-// What voice notes can do here (speech.rs's SpeechStatus).
+// What talking can do here (speech.rs's SpeechStatus).
 interface SpeechStatus {
-  /** Voice notes work here; otherwise `why_not` says why. */
+  /** PR3 can listen here; otherwise `why_not` says why. */
   listen: boolean;
   why_not: string | null;
   /** Replies can be spoken. */
@@ -777,31 +982,38 @@ interface SpeechStatus {
   locale: string | null;
   /** What the user picked; null follows the system. */
   chosen: string | null;
+  /** PR3's speech pack hears it, not the device. */
+  pack: boolean;
 }
 
-// What a voice note hears (speech.rs's Hearing).
+// What PR3 hears (speech.rs's Hearing).
 type Hearing = { type: "partial"; text: string } | { type: "failed"; error: string };
 
-interface VoiceNote {
-  /** When the press began. */
-  since: number;
-  /** When words last came. */
+let speech: SpeechStatus = { listen: false, why_not: null, speak: false, locale: null, chosen: null, pack: false };
+
+// A conversation (the host calls it a call: one engine listens and speaks).
+interface Call {
+  duplex: boolean;
+  /** listening: for the user; answering: a turn runs; speaking: what is left is said. */
+  state: "listening" | "answering" | "speaking";
+  /** A listening session is open, and which one. */
+  listening: boolean;
+  session: number;
+  /** When words last came, and whether any came since PR3 last listened afresh. */
   heard: number;
   spoke: boolean;
-  held: boolean;
-  ending: boolean;
-  /** What the field held before, to restore if nothing is sent. */
-  typed: string;
-  /** Ends the note after a pause, or after long silence. */
+  transcript: string;
+  /** What PR3 said since the user last spoke, to tell its echo from the user. */
+  said: string;
+  reply: SpokenReply | null;
   watch: number;
-  /** Listening began, or failed to. */
-  started: Promise<void>;
+  checking: boolean;
+  /** Checks in a row that found nothing being said. */
+  quiet: number;
+  /** PR3 has told the user it cannot say the answers aloud. */
+  silent: boolean;
 }
-
-let speech: SpeechStatus = { listen: false, why_not: null, speak: false, locale: null, chosen: null };
-let voice: VoiceNote | null = null;
-// A press began with a pointer, so the click that follows is not a key press.
-let pointerPress = false;
+let call: Call | null = null;
 let speakReplies = recall("pr3.speakReplies") === "on";
 
 // Storage can be unavailable; a choice then lasts until the app closes.
@@ -830,17 +1042,21 @@ async function setUpSpeech(): Promise<void> {
   } catch {
     return;
   }
+  await refreshSpeechPack();
+  await refreshCalls();
   setUpLanguages();
-  talk.hidden = !speech.listen && !speech.speak;
   renderVoiceStatus();
 }
 
-// Why voice notes cannot be used here, if they cannot.
+// Why PR3 cannot listen here, if it cannot.
 function renderVoiceStatus(): void {
+  talk.hidden = !speech.listen && !speech.speak;
   speakToggle.disabled = !speech.speak;
   speakToggle.setAttribute("aria-pressed", String(speech.speak && speakReplies));
   speakToggle.title = !speech.speak ? "Spoken replies unavailable" : speakReplies ? "Disable voice" : "Enable voice";
-  voiceUnavailable.textContent = speech.listen ? "" : speech.why_not || "Voice notes are unavailable here.";
+  const listening = listeningLanguage();
+  const pack = listening && packCanHear(listening) ? " PR3's speech pack, below, hears it." : "";
+  voiceUnavailable.textContent = speech.listen ? "" : (speech.why_not || "PR3 cannot listen here.") + pack;
   voiceUnavailable.hidden = speech.listen;
 }
 
@@ -848,17 +1064,20 @@ speakToggle.addEventListener("click", () => {
   speakReplies = !speakReplies;
   renderVoiceStatus();
   remember("pr3.speakReplies", speakReplies ? "on" : "off");
-  if (!speakReplies) {
-    invoke("stop_speaking").catch(() => {});
-  }
+  if (!speakReplies) voiceOut.stop();
 });
 
-// The language of voice notes and spoken replies: the system's, unless the user picks
-// one of the languages this device recognizes on the device.
+// The user's languages (Settings, Voice): PR3 listens in one of those that are on at a
+// time, picked here or with the switch beside the microphone, and says each reply with
+// a voice for the language it is written in.
 const languageField = find("#voice-language", HTMLLabelElement);
 const languageSelect = find("select", HTMLSelectElement, languageField);
+const languagesSection = find("#voice-languages", HTMLElement);
+const languageList = find("#voice-language-list", HTMLDivElement);
+const languageAdd = find("#voice-language-add", HTMLSelectElement);
+const languageSwitch = find("#voice-language-switch", HTMLButtonElement);
 
-// The languages voice notes can use here (speech.rs's SpeechLanguages).
+// The languages this device hears and speaks (speech.rs's SpeechLanguages).
 interface SpeechLanguages {
   /** What the user picked; null follows the system. */
   chosen: string | null;
@@ -866,7 +1085,17 @@ interface SpeechLanguages {
   installed: string[];
   /** Recognized on the device after a download on first use (Android). */
   available: string[];
+  /** The languages of the on-device voices. */
+  voices: string[];
+  /** Heard by PR3's speech pack, which is here, where the device does not hear them. */
+  pack: string[];
 }
+
+// PR3 offers these even where the device has neither a recognizer nor a voice for them.
+const ALWAYS_OFFERED = ["fa", "ar"];
+
+let deviceLanguages: SpeechLanguages | null = null;
+let myLanguages: VoiceLanguage[] = parseLanguages(recall("pr3.voiceLanguages"));
 
 const languageName = ((): ((tag: string) => string) => {
   try {
@@ -877,173 +1106,374 @@ const languageName = ((): ((tag: string) => string) => {
   }
 })();
 
-async function setUpLanguages(): Promise<void> {
-  let languages: SpeechLanguages;
-  try {
-    languages = await invoke<SpeechLanguages>("speech_languages");
-  } catch {
-    return;
-  }
-  const tags = [...new Set([...languages.installed, ...languages.available])];
-  // Nothing to choose from: older Android, or no on-device recognition here.
-  if (tags.length === 0) return;
-  const options = tags
-    .map((tag) => {
-      const later = languages.installed.includes(tag) ? "" : " (downloads on first use)";
-      return new Option(`${languageName(tag)}${later}`, tag);
-    })
-    .sort((a, b) => a.text.localeCompare(b.text));
-  languageSelect.replaceChildren(new Option("System language", ""), ...options);
-  languageSelect.value = languages.chosen ?? "";
-  languageField.hidden = false;
+// The language PR3 listens in now: the user's pick, else the system's as recognized.
+function listeningLanguage(): string | null {
+  return speech.chosen ?? speech.locale;
 }
 
-languageSelect.addEventListener("change", async () => {
-  const tag = languageSelect.value || null;
-  remember("pr3.voiceLanguage", tag ?? "");
+// Which of `tag` this device hears and speaks, and whether only PR3's speech pack hears
+// it. A list the device cannot give (Android before 13, or voices before its engine is
+// up) counts the language in use.
+function supportOf(tag: string): { hears: boolean; speaks: boolean; pack: boolean } {
+  const inUse = speech.locale ? [speech.locale] : [];
+  const heard = [...(deviceLanguages?.installed ?? []), ...(deviceLanguages?.available ?? [])];
+  const voices = deviceLanguages?.voices ?? [];
+  const device = hasLanguage(heard.length ? heard : speech.listen && !speech.pack ? inUse : [], tag);
+  const pack = !device && hasLanguage(deviceLanguages?.pack ?? [], tag);
+  return {
+    hears: device || pack,
+    speaks: hasLanguage(voices.length ? voices : speech.speak ? inUse : [], tag),
+    pack,
+  };
+}
+
+// Whether PR3's speech pack would hear `tag` here, were it downloaded.
+function packCanHear(tag: string): boolean {
+  return !!packStatus?.offered && !packStatus.installed && hasLanguage(packStatus.languages, tag) && !supportOf(tag).hears;
+}
+
+// The languages that are on and that PR3 can listen in here, in the user's order.
+function hearingLanguages(): string[] {
+  return myLanguages.filter((l) => l.on && supportOf(l.tag).hears).map((l) => l.tag);
+}
+
+// The languages that are on and that have a voice here.
+function speakingLanguages(): string[] {
+  return myLanguages.filter((l) => l.on && supportOf(l.tag).speaks).map((l) => l.tag);
+}
+
+function saveLanguages(): void {
+  remember("pr3.voiceLanguages", JSON.stringify(myLanguages));
+}
+
+async function setUpLanguages(): Promise<void> {
+  try {
+    deviceLanguages = await invoke<SpeechLanguages>("speech_languages");
+  } catch {
+    deviceLanguages = null;
+  }
+  // The first time, the user's languages start with the one in use.
+  const current = listeningLanguage() ?? navigator.language;
+  if (myLanguages.length === 0 && current) {
+    myLanguages = [{ tag: current, on: true }];
+    saveLanguages();
+  }
+  renderLanguages();
+}
+
+function supportText(tag: string): string {
+  const { hears, speaks, pack } = supportOf(tag);
+  if (hears && speaks) return pack ? "Hears it with PR3's speech pack and speaks it on this device" : "Hears and speaks it on this device";
+  if (hears) return `Hears it${pack ? " with PR3's speech pack" : ""}; this device has no voice for it yet`;
+  const more = packCanHear(tag) ? "; PR3's speech pack, below, hears it" : "";
+  if (speaks) return `Speaks it; this device cannot hear it yet${more}`;
+  return `This device can neither hear nor speak it yet${more}`;
+}
+
+function renderLanguages(): void {
+  if (!speech.listen && !speech.speak) return;
+  const listening = listeningLanguage();
+  const rows = myLanguages.map((language) => {
+    const name = languageName(language.tag);
+    const row = el("div", undefined, `item${language.tag === listening ? " active" : ""}`);
+    const toggle = el("label", undefined, "toggle");
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = language.on;
+    box.setAttribute("aria-label", `${name} on`);
+    box.addEventListener("change", () => {
+      language.on = box.checked;
+      saveLanguages();
+      void languagesChanged();
+    });
+    toggle.append(box, el("span", name, "name"));
+    const notes = [supportText(language.tag)];
+    if (language.tag === listening) notes.push("listening in it now");
+    const remove = makeButton("Remove", () => {
+      myLanguages = myLanguages.filter((l) => l !== language);
+      saveLanguages();
+      void languagesChanged();
+    }, "secondary small");
+    remove.setAttribute("aria-label", `Remove ${name}`);
+    row.append(toggle, el("p", notes.join(" · "), "meta"), remove);
+    return row;
+  });
+  languageList.replaceChildren(...rows);
+
+  // Languages to add: what this device hears or speaks, and PR3's own.
+  const kept = new Set(myLanguages.map((l) => l.tag));
+  const device = [...(deviceLanguages?.installed ?? []), ...(deviceLanguages?.available ?? []), ...(deviceLanguages?.voices ?? [])];
+  const offered = [...new Set([...device, ...ALWAYS_OFFERED.filter((tag) => !device.some((t) => base(t) === tag))])]
+    .filter((tag) => !kept.has(tag))
+    .map((tag) => new Option(languageName(tag), tag))
+    .sort((a, b) => a.text.localeCompare(b.text));
+  languageAdd.replaceChildren(new Option("Choose a language…", ""), ...offered);
+  languageAdd.value = "";
+  languagesSection.hidden = false;
+
+  // The language PR3 listens in, among those on that it can hear.
+  const hearing = hearingLanguages();
+  const choices = listening && !hearing.includes(listening) ? [listening, ...hearing] : hearing;
+  languageSelect.replaceChildren(...choices.map((tag) => new Option(languageName(tag), tag)));
+  languageSelect.value = listening ?? "";
+  languageField.hidden = choices.length === 0;
+  renderLanguageSwitch();
+}
+
+// The switch beside the microphone: shown with two or more languages to listen in.
+function renderLanguageSwitch(): void {
+  const hearing = hearingLanguages();
+  const listening = listeningLanguage();
+  languageSwitch.hidden = hearing.length < 2;
+  languageSwitch.disabled = languageSelect.disabled || call !== null;
+  languageSwitch.textContent = listening ? base(listening).toUpperCase() : "";
+  const next = nextLanguage(hearing, listening);
+  languageSwitch.setAttribute("aria-label", `Listening in ${listening ? languageName(listening) : "the system language"}; switch to ${next ? languageName(next) : "another"}`);
+  languageSwitch.title = "Switch the language PR3 listens in";
+}
+
+// After a language is turned on or off, added or removed: when PR3 was listening in one
+// that is now off, it listens in the next one on.
+async function languagesChanged(): Promise<void> {
+  const listening = listeningLanguage();
+  const hearing = hearingLanguages();
+  if (listening && !hearing.includes(listening) && hearing.length > 0) {
+    await listenIn(hearing[0]!);
+  } else {
+    renderLanguages();
+  }
+}
+
+async function listenIn(tag: string): Promise<void> {
+  remember("pr3.voiceLanguage", tag);
   try {
     speech = await invoke<SpeechStatus>("set_speech_language", { language: tag });
   } catch (err) {
     show("error", String(err));
   }
   renderVoiceStatus();
-});
-
-// `held`: started by a press that may become a hold; a tap or a key leaves the note
-// to end itself at the next pause.
-function startVoiceNote(held: boolean): void {
-  if (!speech.listen) {
-    show("error", speech.why_not || "Voice notes are unavailable here.");
-    return;
-  }
-  const typed = input.value;
-  languageSelect.disabled = true;
-  talk.classList.add("listening");
-  talk.setAttribute("aria-label", "Listening; release or tap to send");
-  input.value = "";
-  input.placeholder = "Listening…";
-  const onEvent = new Channel<Hearing>();
-  onEvent.onmessage = (event) => {
-    if (voice !== note || note.ending) return;
-    if (event.type === "partial") {
-      note.heard = Date.now();
-      note.spoke = true;
-      input.value = event.text;
-    } else if (event.type === "failed") {
-      // The recognizer stopped on its own; say so now rather than at release.
-      note.ending = true;
-      show("error", event.error);
-      invoke("cancel_listening")
-        .catch(() => {})
-        .finally(() => endVoiceNote(note, true));
-    }
-  };
-  const now = Date.now();
-  const note: VoiceNote = {
-    since: now,
-    heard: now,
-    spoke: false,
-    held,
-    ending: false,
-    typed,
-    watch: setInterval(() => {
-      const quiet = Date.now() - note.heard;
-      const paused = note.spoke && !note.held && quiet > PAUSE_MS;
-      if (paused || quiet > SILENCE_MS) finishVoiceNote();
-    }, 250),
-    // The first time, the system asks for the microphone and speech recognition.
-    started: invoke<void>("start_listening", { onEvent }).catch((err) => {
-      endVoiceNote(note, true);
-      show("error", String(err));
-      throw err;
-    }),
-  };
-  voice = note;
+  renderLanguages();
 }
 
-async function finishVoiceNote(): Promise<void> {
-  const note = voice;
-  if (!note || note.ending) return;
-  note.ending = true;
-  // What the field shows now: the last partial transcript, or words typed meanwhile.
-  const shown = input.value.trim();
-  try {
-    await note.started;
-  } catch {
-    return;
-  }
-  input.placeholder = "…";
-  let text = "";
-  try {
-    text = (await invoke<string>("stop_listening")).trim() || shown;
-  } catch (err) {
-    show("error", String(err));
-  }
-  endVoiceNote(note, !text);
-  if (text) void sendFromComposer(text);
-}
-
-function cancelVoiceNote(): void {
-  const note = voice;
-  if (!note || note.ending) return;
-  note.ending = true;
-  note.started
-    .then(() => invoke("cancel_listening"))
-    .catch(() => {})
-    .finally(() => endVoiceNote(note, true));
-}
-
-// `restore`: nothing is sent, so whatever was typed before comes back.
-function endVoiceNote(note: VoiceNote, restore: boolean): void {
-  clearInterval(note.watch);
-  if (voice !== note) return;
-  voice = null;
-  talk.classList.remove("listening");
-  talk.setAttribute("aria-label", "Hold to talk");
-  input.value = restore ? note.typed : "";
-  setBusy(button.disabled);
-}
-
-talk.addEventListener("pointerdown", (event) => {
-  if (event.button !== 0 || talk.disabled) return;
-  pointerPress = true;
-  event.preventDefault();
-  talk.setPointerCapture(event.pointerId);
-  if (voice) finishVoiceNote();
-  else startVoiceNote(true);
+languageSelect.addEventListener("change", () => {
+  if (languageSelect.value) void listenIn(languageSelect.value);
 });
-talk.addEventListener("pointerup", () => {
-  if (!voice || !voice.held) return;
-  // Held: letting go sends. Tapped: a pause sends, or a second tap.
-  if (Date.now() - voice.since >= HOLD_MS) finishVoiceNote();
-  else voice.held = false;
+
+languageSwitch.addEventListener("click", () => {
+  const next = nextLanguage(hearingLanguages(), listeningLanguage());
+  if (next) void listenIn(next);
 });
-// A system sheet (a permission prompt, a model download) took the touch away.
-talk.addEventListener("pointercancel", () => {
-  pointerPress = false;
-  cancelVoiceNote();
+
+languageAdd.addEventListener("change", () => {
+  const tag = languageAdd.value;
+  if (!tag || myLanguages.some((l) => l.tag === tag)) return;
+  myLanguages.push({ tag, on: true });
+  saveLanguages();
+  renderLanguages();
 });
-talk.addEventListener("contextmenu", (event) => event.preventDefault());
-// Keyboard: Enter or Space on the button starts a voice note and ends it. Android's
-// webview reports a tap's click like a key's, so pointer presses are tracked instead.
+
+// The microphone button, by touch, pointer or key, starts a conversation and ends it.
 talk.addEventListener("click", () => {
-  if (pointerPress) {
-    pointerPress = false;
-    return;
-  }
-  if (voice) finishVoiceNote();
-  else startVoiceNote(false);
+  if (call) void endCall();
+  else void startCall();
 });
+
 document.addEventListener("keydown", (event) => {
   // Let the open confirmation handle Escape without closing the settings beneath it.
   if (event.key === "Escape" && document.querySelector("dialog[open]")) return;
-  if (event.key === "Escape" && voice) cancelVoiceNote();
+  if (event.key === "Escape" && voiceCall && !callScreen.hidden) minimizeVoiceCall(true);
+  else if (event.key === "Escape" && call) void endCall();
   else if (event.key === "Escape" && closeMenu) closeMenu();
   else if (event.key === "Escape" && !settings.hidden) closeSettings();
   else if (event.key === "Escape" && messageSources.open) {
     messageSources.open = false; find("summary", HTMLElement, messageSources).focus();
   }
 });
+
+// A conversation: PR3 listens, sends what the user said once they pause, says the
+// answer sentence by sentence while it is written, and listens again, until the user
+// taps the microphone or says nothing for SILENCE_MS. Where the engines cancel PR3's
+// own voice from the microphone (duplex), the user can talk over an answer to cut it
+// short; elsewhere PR3 listens again once it has finished speaking. Without a voice for
+// the language, the answers are shown and not said, and the conversation goes on.
+async function startCall(): Promise<void> {
+  if (call || answering || storageLocked) return;
+  if (!speech.listen) {
+    const listening = listeningLanguage();
+    const pack = listening && packCanHear(listening) ? " PR3's speech pack, in Settings under Voice, hears it." : "";
+    show("error", (speech.why_not || "PR3 cannot listen here.") + pack);
+    return;
+  }
+  let duplex: boolean;
+  try {
+    // The first time, the system asks for the microphone and speech recognition.
+    duplex = await invoke<boolean>("begin_call");
+  } catch (err) {
+    show("error", String(err));
+    return;
+  }
+  const now = Date.now();
+  call = {
+    duplex, state: "listening", listening: false, session: 0, heard: now, spoke: false,
+    transcript: "", said: "", reply: null, checking: false, quiet: 0, silent: false,
+    watch: setInterval(() => void tickCall(), 250),
+  };
+  announce(duplex ? "Listening. Talk any time, even over an answer." : "Listening. PR3 listens again once it has answered.");
+  renderCall();
+  listenInCall();
+}
+
+async function endCall(why?: string): Promise<void> {
+  const ended = call;
+  if (!ended) return;
+  call = null;
+  clearInterval(ended.watch);
+  if (ended.reply) ended.reply.muted = true;
+  // Nothing the call still had waiting is said after it ends.
+  voiceOut.stop();
+  input.value = "";
+  renderCall();
+  setBusy(answering);
+  await invoke("end_call").catch(() => {});
+  announce(why ?? "Stopped listening.");
+  if (why) show("assistant", why);
+}
+
+function renderCall(): void {
+  const on = call !== null;
+  talk.classList.toggle("in-call", on);
+  talk.classList.toggle("hearing", on && call!.state === "listening");
+  talk.setAttribute("aria-label", on ? "Stop talking with PR3" : "Talk with PR3");
+  talk.title = on ? "Stop talking with PR3" : "Talk with PR3: it answers aloud and listens again, until you tap here";
+  talk.disabled = !on && (answering || storageLocked || attaching || voiceCall !== null);
+  renderLanguageSwitch();
+  renderCallButton();
+  if (!call) return;
+  input.placeholder = call.state === "listening"
+    ? "Listening…"
+    : call.duplex ? "PR3 is answering; talk to cut in" : "PR3 is answering, then listens again";
+}
+
+function listenInCall(): void {
+  const current = call;
+  if (!current || current.listening) return;
+  const session = ++current.session;
+  current.listening = true;
+  current.spoke = false;
+  current.transcript = "";
+  current.heard = Date.now();
+  const onEvent = new Channel<Hearing>();
+  onEvent.onmessage = (event) => {
+    if (call !== current || current.session !== session) return;
+    if (event.type === "partial") heardInCall(current, event.text);
+    else {
+      current.listening = false;
+      void endCall(`Stopped listening: ${event.error}`);
+    }
+  };
+  invoke("start_listening", { onEvent, inCall: true }).catch((err) => {
+    if (call !== current || current.session !== session) return;
+    current.listening = false;
+    void endCall(`Stopped listening: ${String(err)}`);
+  });
+}
+
+function heardInCall(current: Call, text: string): void {
+  if (current.state !== "listening") {
+    // PR3 is answering: its own voice is not the user cutting in.
+    if (!current.duplex || !talkedOver(text, current.said)) return;
+    cutIn(current);
+  }
+  current.transcript = text;
+  current.heard = Date.now();
+  current.spoke = withoutEcho(text, current.said) !== "";
+  if (current.spoke) input.value = withoutEcho(text, current.said);
+}
+
+// The user cuts in: what is said stops, the answer stops, and PR3 listens.
+function cutIn(current: Call): void {
+  if (current.reply) current.reply.muted = true;
+  voiceOut.stop();
+  if (answering) activeStop?.request();
+  current.state = "listening";
+  current.heard = Date.now();
+  renderCall();
+}
+
+function sayInCall(text: string): void {
+  const current = call;
+  if (!current || !text.trim()) return;
+  current.said += ` ${text}`;
+  const language = languageOf(text, speakingLanguages(), listeningLanguage());
+  voiceOut.say(() => invoke("speak", { text, queue: true, language }), (err) => {
+    // Without a voice for the language the conversation goes on in writing; said once.
+    if (call !== current || current.silent) return;
+    current.silent = true;
+    show("error", `${String(err)}; the answers are shown, not said.`);
+  });
+}
+
+async function tickCall(): Promise<void> {
+  const current = call;
+  if (!current || current.checking) return;
+  const quiet = Date.now() - current.heard;
+  if (current.state === "listening") {
+    if (current.spoke && quiet > PAUSE_MS) await sendInCall(current);
+    else if (!current.spoke && quiet > SILENCE_MS) await endCall("Stopped listening after 30 seconds of silence.");
+  } else if (current.state === "speaking") {
+    current.checking = true;
+    const still = await invoke<boolean>("speaking").catch(() => false);
+    current.checking = false;
+    if (call !== current || current.state !== "speaking") return;
+    current.quiet = still ? 0 : current.quiet + 1;
+    if (current.quiet < 2) return;
+    current.state = "listening";
+    current.heard = Date.now();
+    renderCall();
+    // The session opened during the answer heard only PR3; the user starts afresh.
+    if (current.listening && !current.spoke) {
+      current.listening = false;
+      await invoke("cancel_listening").catch(() => {});
+    }
+    if (call === current) listenInCall();
+  }
+}
+
+async function sendInCall(current: Call): Promise<void> {
+  current.checking = true;
+  current.state = "answering";
+  renderCall();
+  const heard = withoutEcho(current.transcript, current.said);
+  let text = "";
+  try {
+    text = withoutEcho((await invoke<string>("stop_listening")).trim(), current.said) || heard;
+  } catch {
+    text = heard;
+  }
+  current.listening = false;
+  input.value = "";
+  current.said = "";
+  if (call !== current) return;
+  if (!text) {
+    current.checking = false;
+    current.state = "listening";
+    renderCall();
+    listenInCall();
+    return;
+  }
+  // An answer the user cut short is still stopping; this one waits for it.
+  for (let i = 0; answering && i < 100; i++) await new Promise((done) => setTimeout(done, 100));
+  current.reply = new SpokenReply();
+  current.checking = false;
+  // With echo cancelled, PR3 hears the user over its answer.
+  if (current.duplex) listenInCall();
+  await sendFromComposer(text);
+  if (call === current && current.state === "answering") {
+    current.state = "speaking";
+    current.quiet = 0;
+    renderCall();
+  }
+}
 
 // This build and the model answering (lib.rs's PlatformInfo).
 interface PlatformInfo {
@@ -1139,16 +1569,22 @@ async function forgetDevice(peer: Peer, command: "forget_phone" | "unpair"): Pro
   await renderDevices();
 }
 
+// Opening the tab and a change after pairing can overlap: only the latest draws.
+let devicesRenderVersion = 0;
 async function renderDevices(): Promise<void> {
+  const version = ++devicesRenderVersion;
+  const current = () => version === devicesRenderVersion;
   clearInterval(pairingTimer);
   panel.replaceChildren();
   let info: DevicesInfo;
   try {
     info = await invoke<DevicesInfo>("devices_info");
   } catch (err) {
-    panel.append(el("p", String(err), "error-text"));
+    if (current()) panel.replaceChildren(el("p", String(err), "error-text"));
     return;
   }
+  if (!current()) return;
+  panel.replaceChildren();
   if (info.role === "node") {
     panel.append(el("h2", `This computer lends its model to paired phones`));
     panel.append(el("p", `${info.name} · listening on ${info.listen}`, "meta"));
@@ -1225,7 +1661,7 @@ async function renderDevices(): Promise<void> {
   } else {
     panel.append(el("p", "Pairing is off on this computer ([node] in pr3.toml).", "meta"));
   }
-  await continuitySettings(info);
+  await continuitySettings(info, current);
 }
 
 interface ContinuityInfo {
@@ -1242,9 +1678,9 @@ let syncRunning = false;
 async function refreshContinuity(): Promise<void> {
   continuity = await invoke<ContinuityInfo>("continuity_info").catch(() => null);
 }
-async function continuitySettings(info: DevicesInfo): Promise<void> {
+async function continuitySettings(info: DevicesInfo, current: () => boolean): Promise<void> {
   await refreshContinuity();
-  if (!continuity) return;
+  if (!continuity || !current()) return;
   const section = el("section", undefined, "continuity-settings");
   for (const item of continuity.items) {
     if (item.problem) section.append(el("p", `${item.kind === "task" ? "Task" : "Memory"} #${item.id}: ${item.problem}`, "error-text"));
@@ -1327,6 +1763,10 @@ interface Memory {
   source: string | null;
   /** It replaces an earlier version the user corrected. */
   corrects: boolean;
+  /** The user's words were spoken, as on a call: speech can mishear, anyone can speak. */
+  spoken: boolean;
+  /** When a passing state stops being recalled, in milliseconds since the epoch. */
+  until: number | null;
   conflicts: { id: number; text: string }[];
   review_note?: string;
   needs_review?: boolean;
@@ -1343,20 +1783,36 @@ type MemoryCommand = "add_memory" | "confirm_memory" | "keep_memory_separately" 
 
 const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 
+// The panel lists the newest memories, and older ones on request, so every memory can be
+// seen, corrected and forgotten, up to the 20,000 the host lists.
+const MEMORY_PAGE = 200;
+let memoriesShown = MEMORY_PAGE;
+let memoryRenderVersion = 0;
 async function renderMemory(problem?: string, review?: MemoryConfirmation): Promise<void> {
+  const version = ++memoryRenderVersion;
   await refreshContinuity();
   let memories: Memory[];
   try {
-    memories = await invoke<Memory[]>("list_memories");
+    memories = await invoke<Memory[]>("list_memories", { limit: memoriesShown + 1 });
   } catch (err) {
-    memoryPanel.replaceChildren(el("p", String(err), "error-text"));
+    if (version === memoryRenderVersion) {
+      memoryPanel.replaceChildren(el("p", String(err), "error-text"));
+      announce(String(err));
+    }
     return;
   }
+  if (version !== memoryRenderVersion) return;
+  const older = memories.length > memoriesShown;
+  if (older) memories = memories.slice(0, memoriesShown);
   memoryPanel.replaceChildren(
     el("h2", "What PR3 remembers"),
-    el("p", "PR3 suggests memories from what you say; none is trusted until you confirm it. They stay local unless you explicitly share them.", "meta"),
+    el("p", "PR3 remembers what you tell it about yourself, people you know and itself. Edit or forget anything here. Suggestions from older versions wait for your review. Memories stay local unless you explicitly share them.", "meta"),
   );
-  if (problem) memoryPanel.append(el("p", problem, "error-text"));
+  if (problem) {
+    memoryPanel.append(el("p", problem, "error-text"));
+    announce(problem);
+  }
+  if (review?.notice) announce(review.notice);
   if (review?.confirmed && review.notice) memoryPanel.append(el("p", review.notice, "meta"));
   if (review && !review.confirmed) {
     const target = memories.find(m => m.id === review.id);
@@ -1382,23 +1838,47 @@ async function renderMemory(problem?: string, review?: MemoryConfirmation): Prom
 
   const proposed = memories.filter((m) => m.status === "proposed");
   const confirmed = memories.filter((m) => m.status === "confirmed");
-  memoryPanel.append(el("h3", `To review (${proposed.length})`));
+  const more = older ? "+" : "";
+  memoryPanel.append(learnedThisWeek(memories));
+  memoryPanel.append(el("h3", `To review (${proposed.length}${more})`));
   if (proposed.length === 0) memoryPanel.append(el("p", "Nothing to review.", "meta"));
   for (const m of proposed) memoryPanel.append(memoryItem(m));
-  memoryPanel.append(el("h3", `Confirmed (${confirmed.length})`));
+  memoryPanel.append(el("h3", `Confirmed (${confirmed.length}${more})`));
   if (confirmed.length === 0) memoryPanel.append(el("p", "Nothing confirmed yet.", "meta"));
   for (const m of confirmed) memoryPanel.append(memoryItem(m));
+  if (older) {
+    memoryPanel.append(el("p", `Showing the newest ${memoriesShown} memories.`, "meta"), makeButton("Show older memories", () => {
+      memoriesShown += 500;
+      void keepMemoryFocus(() => renderMemory());
+    }, "secondary"));
+  }
+}
+
+/** What PR3 learned in the past week: a digest to catch mistakes, and how often it
+ * needed correcting, which should fall as it learns. */
+function learnedThisWeek(memories: Memory[]): HTMLParagraphElement {
+  const since = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const learned = memories.filter(m => m.status === "confirmed" && m.created_at >= since);
+  const corrections = learned.filter(m => m.corrects).length;
+  const spoken = learned.filter(m => m.spoken).length;
+  if (learned.length === 0) return el("p", "PR3 learned nothing new this week.", "meta");
+  const facts = learned.length === 1 ? "1 fact" : `${learned.length} facts`;
+  const fixes = corrections === 0 ? "no corrections" : corrections === 1 ? "1 correction" : `${corrections} corrections`;
+  const calls = spoken === 0 ? "" : `, ${spoken} from calls`;
+  return el("p", `This week PR3 learned ${facts}: ${fixes}${calls}.`, "meta");
 }
 
 function memoryItem(m: Memory): HTMLDivElement {
   const item = el("div", undefined, `item ${m.status}`);
+  item.dataset.memory = String(m.id);
   const when = new Date(m.created_at).toLocaleDateString();
-  const origin = m.source
-    ? `From what you said on ${when}: “${clip(m.source, 140)}”`
+  const origin = (m.source
+    ? `From what you said${m.spoken ? " on a call" : ""} on ${when}: “${clip(m.source, 140)}”`
     : m.corrects
       ? `Corrected by you on ${when}`
-      : `Added by you on ${when}`;
-  const about = m.about === "user" ? "" : ` · about ${m.about}`;
+      : `Added by you on ${when}`)
+    + (m.until ? ` · until ${new Date(m.until).toLocaleDateString()}` : "");
+  const about = m.about === "user" ? "" : ` · about ${m.about === "PR3" ? "PR3 itself" : m.about}`;
 
   const choices = el("div", undefined, "choices");
   if (m.status === "proposed") {
@@ -1424,7 +1904,7 @@ function memoryItem(m: Memory): HTMLDivElement {
       const row = el("div", undefined, "choices");
       row.append(
         makeButton("Save", () => act("correct_memory", { id: m.id, text: field.value }), "small"),
-        makeButton("Cancel", () => renderMemory(), "secondary small"),
+        makeButton("Cancel", () => { void keepMemoryFocus(() => renderMemory()); }, "secondary small"),
       );
       item.replaceChildren(field, row);
       field.focus();
@@ -1443,8 +1923,44 @@ function memoryItem(m: Memory): HTMLDivElement {
   return item;
 }
 
+// The panel is drawn anew after every change, which takes the focus with it. It goes
+// back where it was: to the form, to the same memory (or the one `redraw` names, such
+// as a correction), to the one now in its place if that one is gone, or to the same
+// button.
+async function keepMemoryFocus(redraw: () => Promise<number | void>): Promise<void> {
+  const was = document.activeElement;
+  const at = was instanceof HTMLElement && memoryPanel.contains(was) ? was : null;
+  const items = () => Array.from(memoryPanel.querySelectorAll<HTMLElement>(".item"));
+  const item = at?.closest<HTMLElement>(".item");
+  const index = item ? items().indexOf(item) : -1;
+  const label = at instanceof HTMLButtonElement ? at.textContent : null;
+  const named = await redraw();
+  // Left alone where the redraw did not take it, or something else took it since.
+  if (!at || (document.activeElement !== null && document.activeElement !== document.body)) return;
+  let target: HTMLElement | null | undefined;
+  if (at.closest("form")) target = memoryPanel.querySelector<HTMLElement>("form input");
+  else if (item) {
+    const now = items();
+    const id = typeof named === "number" ? String(named) : item.dataset.memory;
+    target = now.find(i => i.dataset.memory === id) ?? now[Math.min(index, now.length - 1)];
+  } else if (label) {
+    target = Array.from(memoryPanel.querySelectorAll("button")).find(b => b.textContent === label);
+  }
+  target ??= memoryPanel.querySelector<HTMLElement>("h2");
+  if (!target) return;
+  // A memory or the heading takes the focus only when the script gives it.
+  if (!target.matches("input, button")) target.tabIndex = -1;
+  target.focus();
+}
+
 async function act(command: MemoryCommand, args: Record<string, unknown>): Promise<void> {
+  await keepMemoryFocus(() => change(command, args));
+}
+
+// Returns the memory a correction made, if this was one.
+async function change(command: MemoryCommand, args: Record<string, unknown>): Promise<number | void> {
   let problem: string | undefined;
+  let corrected: number | undefined;
   let review: MemoryConfirmation | undefined;
   const buttons = Array.from(memoryPanel.querySelectorAll("button"));
   for (const b of buttons) b.disabled = true;
@@ -1452,6 +1968,8 @@ async function act(command: MemoryCommand, args: Record<string, unknown>): Promi
   try {
     if (command === "confirm_memory") {
       review = await invoke<MemoryConfirmation>(command, args);
+    } else if (command === "correct_memory") {
+      corrected = await invoke<number>(command, args);
     } else {
       await invoke(command, args);
     }
@@ -1459,6 +1977,7 @@ async function act(command: MemoryCommand, args: Record<string, unknown>): Promi
     problem = String(err);
   }
   await renderMemory(problem, review);
+  return corrected;
 }
 
 // Models: which of the pinned models are on this device, and which one answers. They
@@ -1608,6 +2127,462 @@ function modelItem(m: ModelView, forced: boolean): HTMLDivElement {
   return item;
 }
 
+// A speech model downloaded only when the user asks (model_files.rs's FilesStatus):
+// PR3's speech pack and its call model, each shown in Settings under Voice.
+interface FilesStatus {
+  offered: boolean;
+  installed: boolean;
+  size: number;
+  downloading: boolean;
+  bytes: number;
+  waiting: boolean;
+  error: string | null;
+}
+
+interface FilesProgress { bytes: number; size: number; done: boolean; waiting: boolean; error: string | null }
+
+// Where Settings shows the files, and what it does with them.
+interface FilesView {
+  state: HTMLParagraphElement;
+  bar: HTMLProgressElement;
+  error: HTMLParagraphElement;
+  choices: HTMLDivElement;
+  download: string;
+  cancel: string;
+  remove: () => Promise<void>;
+  refresh: (problem?: string) => Promise<void>;
+  render: (problem?: string) => void;
+}
+
+function renderFiles(view: FilesView, p: FilesStatus, problem?: string): void {
+  view.bar.hidden = !p.downloading;
+  view.bar.max = p.size;
+  view.bar.value = p.bytes;
+  if (p.installed) view.state.textContent = `On this device · ${amount(p.size)}`;
+  else if (p.downloading && p.waiting) view.state.textContent = `Waiting for Wi-Fi · ${amount(p.bytes)} of ${amount(p.size)}. To go on now, allow mobile data under Models.`;
+  else if (p.downloading) view.state.textContent = `Downloading · ${progressText(p.bytes, p.size)}`;
+  else if (p.bytes > 0) view.state.textContent = `${amount(p.size)} · ${Math.floor((100 * p.bytes) / p.size)}% downloaded`;
+  else view.state.textContent = `${amount(p.size)}, downloaded only when you ask`;
+  const error = problem ?? (p.error ? `Stopped: ${p.error}` : "");
+  view.error.textContent = error;
+  view.error.hidden = !error;
+  const act = (command: string) => () => {
+    invoke(command)
+      .then(() => view.refresh())
+      .catch((err) => view.render(String(err)));
+  };
+  if (p.installed) {
+    view.choices.replaceChildren(makeButton("Remove", () => void view.remove(), "secondary small"));
+  } else if (p.downloading) {
+    view.choices.replaceChildren(makeButton("Cancel", act(view.cancel), "secondary small"));
+  } else {
+    const label = p.error ? "Try again" : p.bytes > 0 ? "Resume" : "Download";
+    view.choices.replaceChildren(makeButton(label, act(view.download), "small"));
+    if (p.bytes > 0) {
+      view.choices.append(makeButton("Discard download", () => void view.remove(), "secondary small"));
+    }
+  }
+}
+
+// Follows a download's progress; `done` when it ended, either way.
+function followFiles(event: string, status: () => FilesStatus | null, set: (p: FilesStatus) => void, render: () => void, done: () => void): void {
+  window.__TAURI__.event.listen<FilesProgress>(event, ({ payload: p }) => {
+    if (p.done) {
+      done();
+      return;
+    }
+    const current = status();
+    if (!current) return;
+    set({ ...current, downloading: true, bytes: p.bytes, waiting: p.waiting, error: null });
+    render();
+  });
+}
+
+// PR3's speech pack (Settings, Voice; speech_pack.rs's PackStatus): downloaded only when
+// the user asks, it hears the languages the device does not.
+interface PackStatus extends FilesStatus {
+  languages: string[];
+}
+
+let packStatus: PackStatus | null = null;
+const packSection = find("#speech-pack", HTMLElement);
+const packView: FilesView = {
+  state: find("#speech-pack-state", HTMLParagraphElement),
+  bar: find("#speech-pack-progress", HTMLProgressElement),
+  error: find("#speech-pack-error", HTMLParagraphElement),
+  choices: find("#speech-pack-choices", HTMLDivElement),
+  download: "download_speech_pack",
+  cancel: "cancel_speech_pack",
+  remove: async () => {
+    const partial = packStatus && !packStatus.installed ? packStatus : null;
+    const size = packStatus ? ` (${amount(packStatus.size)})` : "";
+    const description = partial
+      ? `This frees ${amount(partial.bytes)} used by the unfinished speech pack download.`
+      : `This removes PR3's speech pack${size} from this device. Talking in languages only it hears stops working until you download it again.`;
+    if (!(await confirmItemRemoval(partial ? "Discard the partial download?" : "Remove the speech pack?", description, partial ? "Discard" : "Remove"))) return;
+    let problem: string | undefined;
+    try {
+      await invoke("remove_speech_pack");
+    } catch (err) {
+      problem = String(err);
+    }
+    await afterPackChanged(problem);
+  },
+  refresh: (problem) => refreshSpeechPack(problem),
+  render: (problem) => renderSpeechPack(problem),
+};
+
+async function refreshSpeechPack(problem?: string): Promise<void> {
+  try {
+    packStatus = await invoke<PackStatus>("speech_pack_status");
+  } catch {
+    packStatus = null;
+  }
+  renderSpeechPack(problem);
+}
+
+function renderSpeechPack(problem?: string): void {
+  const p = packStatus;
+  packSection.hidden = !p?.offered;
+  if (p?.offered) renderFiles(packView, p, problem);
+}
+
+// The pack came or went: what PR3 hears, and in which languages, may have changed.
+async function afterPackChanged(problem?: string): Promise<void> {
+  try {
+    speech = await invoke<SpeechStatus>("speech_status");
+  } catch {}
+  await refreshSpeechPack(problem);
+  await setUpLanguages();
+  renderVoiceStatus();
+}
+
+followFiles("speech-pack", () => packStatus, (p) => { packStatus = { ...packStatus!, ...p }; }, () => renderSpeechPack(), () => void afterPackChanged());
+
+// Calls (voice_call.rs): voice to voice with LFM3-Omni, a speech model on the device.
+// The call button opens the call screen, where PR3 hears the user and answers in its
+// own voice; each exchange is written into the chat. Settings, under Voice, has the
+// model, the language calls speak and PR3's voice in them.
+interface CallStatus extends FilesStatus {
+  /** Calls work on this device; otherwise `why_not` says why. */
+  available: boolean;
+  why_not: string | null;
+  languages: { tag: string; name: string }[];
+}
+
+// What the call screen hears of a call (voice_call.rs's CallUpdate).
+type CallUpdate =
+  | { type: "connected"; duplex: boolean }
+  | { type: "listening" | "hearing" | "thinking" | "speaking" }
+  | { type: "heard" | "text"; text: string }
+  | { type: "answered"; stopped: boolean }
+  | { type: "saved"; opened: Opened | null }
+  | { type: "not_saved" | "failed"; error: string };
+
+let callStatus: CallStatus | null = null;
+const callsSection = find("#calls", HTMLElement);
+const callsUnavailable = find("#calls-unavailable", HTMLParagraphElement);
+const callLanguage = find("#call-language", HTMLSelectElement);
+const callVoice = find("#call-voice", HTMLSelectElement);
+const callButton = find("#call", HTMLButtonElement);
+const callsView: FilesView = {
+  state: find("#calls-state", HTMLParagraphElement),
+  bar: find("#calls-progress", HTMLProgressElement),
+  error: find("#calls-error", HTMLParagraphElement),
+  choices: find("#calls-choices", HTMLDivElement),
+  download: "download_call_model",
+  cancel: "cancel_call_model",
+  remove: async () => {
+    const partial = callStatus && !callStatus.installed ? callStatus : null;
+    const size = callStatus ? ` (${amount(callStatus.size)})` : "";
+    const description = partial
+      ? `This frees ${amount(partial.bytes)} used by the unfinished call model download.`
+      : `This removes the call model${size} from this device. Calls stop working until you download it again; the microphone button still works.`;
+    if (!(await confirmItemRemoval(partial ? "Discard the partial download?" : "Remove the call model?", description, partial ? "Discard" : "Remove"))) return;
+    let problem: string | undefined;
+    try {
+      await endVoiceCall();
+      await invoke("remove_call_model");
+    } catch (err) {
+      problem = String(err);
+    }
+    await refreshCalls(problem);
+  },
+  refresh: (problem) => refreshCalls(problem),
+  render: (problem) => renderCalls(problem),
+};
+
+async function refreshCalls(problem?: string): Promise<void> {
+  try {
+    callStatus = await invoke<CallStatus>("call_model_status");
+  } catch {
+    callStatus = null;
+  }
+  renderCalls(problem);
+}
+
+function renderCalls(problem?: string): void {
+  const c = callStatus;
+  callsSection.hidden = !c?.offered;
+  renderCallButton();
+  if (!c?.offered) return;
+  callsUnavailable.hidden = c.available;
+  callsUnavailable.textContent = c.why_not ?? "";
+  for (const part of [callsView.state, callsView.choices, callLanguage.parentElement!, callVoice.parentElement!]) part.hidden = !c.available;
+  if (!c.available) {
+    callsView.bar.hidden = true;
+    callsView.error.hidden = true;
+    return;
+  }
+  renderFiles(callsView, c, problem);
+  if (callLanguage.options.length !== c.languages.length) {
+    callLanguage.replaceChildren(...c.languages.map((l) => new Option(l.name, l.tag)));
+  }
+  const chosen = callChoice();
+  callLanguage.value = chosen.language;
+  callVoice.value = chosen.voice;
+}
+
+// The language and voice of the next call: what the user picked, else the language
+// PR3 listens in or the system's, where calls speak it.
+function callChoice(): { language: string; voice: "female" | "male" } {
+  const tags = callStatus?.languages.map((l) => l.tag) ?? [];
+  const kept = recall("pr3.callLanguage");
+  const language = kept && tags.includes(kept) ? kept : callLanguageFor(tags, [speech.locale, speech.chosen, navigator.language]);
+  return { language, voice: recall("pr3.callVoice") === "male" ? "male" : "female" };
+}
+
+callLanguage.addEventListener("change", () => remember("pr3.callLanguage", callLanguage.value));
+callVoice.addEventListener("change", () => remember("pr3.callVoice", callVoice.value));
+followFiles("call-model", () => callStatus, (p) => { callStatus = { ...callStatus!, ...p }; }, () => renderCalls(), () => void refreshCalls());
+
+const licenceDialog = find("#licence-dialog", HTMLDialogElement);
+find("#calls-licence", HTMLButtonElement).addEventListener("click", async () => {
+  const text = find("#licence-text", HTMLPreElement);
+  if (!text.textContent) {
+    try {
+      text.textContent = await (await fetch("lfm-open-license.txt")).text();
+    } catch (err) {
+      text.textContent = `The licence could not be shown: ${String(err)}`;
+    }
+  }
+  licenceDialog.showModal();
+});
+
+// The call screen, and the call under way.
+const callScreen = find("#call-screen", HTMLElement);
+const callTime = find("#call-time", HTMLParagraphElement);
+const callState = find("#call-state", HTMLParagraphElement);
+const callCaption = find("#call-caption", HTMLParagraphElement);
+const callMute = find("#call-mute", HTMLButtonElement);
+const callSpeaker = find("#call-speaker", HTMLButtonElement);
+const callReturn = find("#call-return", HTMLButtonElement);
+const callReturnTime = find("#call-return-time", HTMLSpanElement);
+
+interface VoiceCall {
+  /** When the call connected; null while it connects. */
+  since: number | null;
+  timer: number;
+  duplex: boolean;
+  muted: boolean;
+  speaker: boolean;
+  /** The chat's bubbles for the exchange under way, and the last one's first bubble,
+   * which stays when the exchange opens a new task. */
+  heard: HTMLElement | null;
+  reply: HTMLElement | null;
+  replyText: string;
+  last: HTMLElement | null;
+}
+let voiceCall: VoiceCall | null = null;
+let endingVoiceCall = false;
+
+function renderCallButton(): void {
+  const c = callStatus;
+  callButton.hidden = !c?.offered || !c.available;
+  callButton.disabled = endingVoiceCall || voiceCall !== null || call !== null || answering || storageLocked || attaching;
+}
+
+// "1:05", or "1:02:05" past an hour.
+function callClock(since: number): string {
+  const seconds = Math.max(0, Math.floor((Date.now() - since) / 1000));
+  const [h, m, s] = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  const two = (n: number) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`;
+}
+
+function renderCallTime(current: VoiceCall): void {
+  const time = current.since === null ? "Connecting…" : callClock(current.since);
+  callTime.textContent = time;
+  callReturnTime.textContent = current.since === null ? "" : time;
+}
+
+function setCallState(current: VoiceCall, state: string, mood: "hearing" | "speaking" | null = null): void {
+  callState.textContent = current.muted && state === "Listening" ? "Muted" : state;
+  callScreen.classList.toggle("hearing", mood === "hearing");
+  callScreen.classList.toggle("speaking", mood === "speaking");
+}
+
+// The model is downloaded in Settings first; the button takes the user there.
+async function startVoiceCall(): Promise<void> {
+  if (endingVoiceCall || voiceCall || answering || storageLocked || attaching) return;
+  const c = callStatus;
+  if (!c?.available) return;
+  if (!c.installed) {
+    showSettings(true);
+    openTab("voice");
+    callsSection.scrollIntoView({ block: "start" });
+    focusSettings(callsView.choices.querySelector("button") ?? undefined);
+    announce("Download the call model to call PR3.");
+    return;
+  }
+  // The microphone button's conversation lets go of the microphone first.
+  if (call) await endCall();
+  const current: VoiceCall = {
+    since: null, timer: 0, duplex: false, muted: false, speaker: false,
+    heard: null, reply: null, replyText: "", last: null,
+  };
+  voiceCall = current;
+  callMute.disabled = true;
+  callMute.setAttribute("aria-pressed", "false");
+  callSpeaker.setAttribute("aria-pressed", "false");
+  callCaption.textContent = "";
+  renderCallTime(current);
+  setCallState(current, "");
+  minimizeVoiceCall(false);
+  setBusy(answering);
+  const onEvent = new Channel<CallUpdate>();
+  onEvent.onmessage = (update) => {
+    if (voiceCall === current) onCallUpdate(current, update);
+  };
+  const { language, voice } = callChoice();
+  try {
+    // Loads the model; the first time, the system asks for the microphone.
+    await invoke("start_voice_call", { language, voice, onEvent });
+  } catch (err) {
+    if (voiceCall === current) await endVoiceCall(`The call could not start: ${String(err)}`);
+    // A phone found too slow for calls loses the button, and Settings says why.
+    void refreshCalls();
+    return;
+  }
+}
+
+function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
+  switch (update.type) {
+    case "connected":
+      current.duplex = update.duplex;
+      current.since = Date.now();
+      callMute.disabled = false;
+      current.timer = setInterval(() => renderCallTime(current), 1000);
+      renderCallTime(current);
+      announce(current.duplex ? "Connected. Talk any time, even over PR3." : "Connected. PR3 listens again once it has answered.");
+      break;
+    case "listening":
+      setCallState(current, "Listening");
+      break;
+    case "hearing":
+      setCallState(current, "Hearing you", "hearing");
+      break;
+    case "thinking":
+      setCallState(current, "Thinking");
+      break;
+    case "heard":
+      // A noise with no words is not an exchange.
+      if (!update.text) break;
+      toEnd();
+      current.heard = show("user", update.text);
+      current.reply = null;
+      current.replyText = "";
+      callCaption.textContent = update.text;
+      break;
+    case "text":
+      current.replyText += update.text;
+      current.reply ??= show("assistant", "");
+      current.reply.replaceChildren(markdown(current.replyText));
+      callCaption.textContent = current.replyText;
+      follow();
+      break;
+    case "speaking":
+      setCallState(current, "Speaking", "speaking");
+      break;
+    case "answered":
+      current.last = current.heard;
+      current.heard = null;
+      current.reply = null;
+      current.replyText = "";
+      setCallState(current, update.stopped ? "Listening" : "");
+      break;
+    case "saved":
+      if (update.opened) {
+        // The exchange began a new task: the chat shows it from there.
+        currentTask = update.opened.id;
+        clearConversation(current.last ?? undefined);
+      }
+      break;
+    case "not_saved":
+      show("error", `This exchange is not kept in the chat: ${update.error}`);
+      break;
+    case "failed":
+      void endVoiceCall(`The call ended: ${update.error}`);
+      void refreshCalls();
+      break;
+  }
+}
+
+async function endVoiceCall(why?: string): Promise<void> {
+  const ended = voiceCall;
+  if (!ended) return;
+  voiceCall = null;
+  endingVoiceCall = true;
+  clearInterval(ended.timer);
+  callScreen.hidden = true;
+  callReturn.hidden = true;
+  setBusy(answering);
+  callButton.focus();
+  await invoke("end_voice_call").catch(() => {});
+  endingVoiceCall = false;
+  setBusy(answering);
+  if (why) show("error", why);
+  else announce(ended.since === null ? "Call cancelled." : `Call ended after ${callClock(ended.since)}.`);
+}
+
+// Back to the chat while the call goes on, or back to the call.
+function minimizeVoiceCall(minimized: boolean): void {
+  callScreen.hidden = minimized;
+  callReturn.hidden = !minimized;
+  (minimized ? callReturn : find("#call-end", HTMLButtonElement)).focus();
+}
+
+callButton.addEventListener("click", () => void startVoiceCall());
+find("#call-end", HTMLButtonElement).addEventListener("click", () => void endVoiceCall());
+find("#call-minimize", HTMLButtonElement).addEventListener("click", () => minimizeVoiceCall(true));
+callReturn.addEventListener("click", () => minimizeVoiceCall(false));
+callMute.addEventListener("click", async () => {
+  const current = voiceCall;
+  if (!current || current.since === null || callMute.disabled) return;
+  const muted = !current.muted;
+  callMute.disabled = true;
+  try {
+    await invoke("mute_voice_call", { muted });
+    if (voiceCall !== current) return;
+    current.muted = muted;
+    callMute.setAttribute("aria-pressed", String(muted));
+    setCallState(current, muted ? "Muted" : "Listening");
+    announce(muted ? "Muted: PR3 does not hear you." : "Unmuted.");
+  } catch (err) {
+    if (voiceCall === current) announce(String(err));
+  } finally {
+    if (voiceCall === current) callMute.disabled = false;
+  }
+});
+callSpeaker.addEventListener("click", async () => {
+  const current = voiceCall;
+  if (!current) return;
+  const on = await invoke<boolean>("voice_call_loudspeaker", { on: !current.speaker }).catch(() => false);
+  if (voiceCall !== current || !on) return;
+  current.speaker = !current.speaker;
+  callSpeaker.setAttribute("aria-pressed", String(current.speaker));
+});
+
 window.__TAURI__.event.listen<DownloadProgress>("model-download", ({ payload: p }) => {
   if (!showing("models")) return;
   const shown = progressBars.get(p.id);
@@ -1714,8 +2689,82 @@ async function renderWeb(problem?: string): Promise<void> {
       try { await invoke("set_research_key", { provider, key: "" }); await renderWeb(); }
       catch (err) { await renderWeb(String(err)); }
     }, "danger small"));
+    await renderFindings(version);
   } catch (err) {
     if (version === webRenderVersion) webPane.append(el("p", String(err), "error-text"));
+  }
+}
+
+// Checked quotations a later research task may cite with their dates (docs RFC-003).
+interface FindingView { id: number; task: number; question: string; quote: string; url: string; title: string; captured_at: number; found_at: number }
+function pageHost(url: string): string {
+  try { return new URL(url).host; } catch { return url; }
+}
+async function renderFindings(version: number): Promise<void> {
+  const findings = await invoke<FindingView[]>("research_findings", { task: null });
+  if (version !== webRenderVersion) return;
+  webPane.append(el("h3", `Research findings (${findings.length})`), el("p",
+    "Quotations from web pages that research checked. A later research question may cite them, with the date the page was saved; they are evidence, never something you said. Each goes when its task goes. Nothing about you or people you told PR3 about is kept.", "meta"));
+  if (findings.length === 0) {
+    webPane.append(el("p", "No findings kept yet.", "meta"));
+    return;
+  }
+  for (const f of findings) {
+    const item = el("div", undefined, "item research-finding");
+    item.dataset.finding = String(f.id);
+    const quote = el("p", `“${clip(f.quote, 300)}”`);
+    quote.dir = "auto";
+    const asked = el("p", `Asked: ${clip(f.question, 140)}`, "meta");
+    asked.dir = "auto";
+    const choices = el("div", undefined, "choices");
+    choices.append(
+      makeButton("Open task", () => { closeSettings(); openTasks(f.task); }, "small"),
+      makeButton("Forget", async () => {
+        try { await invoke("forget_research_finding", { id: f.id }); refreshKeptFindings(); await renderWeb(); }
+        catch (err) { await renderWeb(String(err)); }
+      }, "small"),
+    );
+    item.append(quote, el("p", `${pageHost(f.url)} · page saved ${new Date(f.captured_at).toLocaleDateString()}`, "meta"), asked, choices);
+    webPane.append(item);
+  }
+  webPane.append(makeButton("Forget all findings", async () => {
+    if (!await confirmItemRemoval("Forget all research findings?", "Later research will search again instead of citing them. Your tasks, their chats and saved sources stay.", "Forget all")) return;
+    try { await invoke("forget_research_findings", { task: null }); refreshKeptFindings(); await renderWeb(); }
+    catch (err) { await renderWeb(String(err)); }
+  }, "danger small"));
+}
+
+// Under the newest report of a task: what its research kept for later questions. One
+// line per task; the conversation and a task's page each show their own.
+const keptFindingsLines = new Map<number, HTMLElement>();
+function keptFindings(into: HTMLElement, raw: string, taskId: number | null): void {
+  if (taskId === null || !researchCitationIds(raw).some(id => id.startsWith("research:"))) return;
+  const earlier = keptFindingsLines.get(taskId);
+  if (earlier && earlier.closest("#log, #tasks") === into.closest("#log, #tasks")) earlier.remove();
+  const line = el("p", undefined, "meta research-kept");
+  line.dataset.task = String(taskId);
+  keptFindingsLines.set(taskId, line);
+  into.append(line);
+  void showKeptFindings(line, taskId);
+}
+async function showKeptFindings(line: HTMLElement, taskId: number): Promise<void> {
+  let found: FindingView[];
+  try { found = await invoke<FindingView[]>("research_findings", { task: taskId }); }
+  catch { line.remove(); return; }
+  if (found.length === 0) { line.remove(); return; }
+  line.replaceChildren(
+    document.createTextNode(`Kept for later questions: ${found.length === 1 ? "1 finding" : `${found.length} findings`} · `),
+    makeButton("Forget", async () => {
+      try { await invoke("forget_research_findings", { task: taskId }); line.remove(); }
+      catch (err) { line.replaceChildren(el("span", String(err), "error-text")); }
+    }, "link"),
+  );
+}
+/** Findings withdrawn or forgotten elsewhere (Settings, what the user told PR3) leave
+ *  the lines that counted them. */
+function refreshKeptFindings(): void {
+  for (const line of document.querySelectorAll<HTMLElement>(".research-kept[data-task]")) {
+    void showKeptFindings(line, Number(line.dataset.task));
   }
 }
 
@@ -1736,10 +2785,10 @@ function sourceDisplay(text: string): string {
   for (const [i, source] of researchCitationIds(text).entries()) text = text.split(`[${source}]`).join(`[${i + 1}]`);
   return text;
 }
-// The visible lead and the spoken reply come from the same verified quotation.
+// Present the same answer in the chat, in history and through speech.
 function presentReply(into: HTMLElement, question: string, raw: string, steps: HTMLElement[]): string {
   const report = researchReplyText(raw);
-  const short = identityAnswer(question, report);
+  const short = researchAnswer(question, report);
   const full = sourceDisplay(report);
   if (!short) {
     into.replaceChildren(markdown(full));
@@ -1748,13 +2797,18 @@ function presentReply(into: HTMLElement, question: string, raw: string, steps: H
   }
   into.replaceChildren();
   const ids = researchCitationIds(raw);
-  for (const fact of short.facts) into.append(el("p", `${fact.text} [${ids.indexOf(fact.source) + 1}]`));
+  for (const paragraph of short.paragraphs) {
+    const refs = paragraph.sources.map(source => `[${ids.indexOf(source) + 1}]`).join(" ");
+    const line = el("p", `${paragraph.text} ${refs}`);
+    line.dir = "auto";
+    into.append(line);
+  }
   for (const line of short.caveats) into.append(el("p", line));
   const details = el("details", undefined, "chat-source");
   details.append(el("summary", "Research details"), ...steps, markdown(full));
   documentSources(details, raw);
   into.append(details);
-  return [...short.facts.map(fact => fact.text), ...short.caveats].join("\n");
+  return [...short.paragraphs.map(p => p.text), ...short.caveats].join("\n");
 }
 
 function sourcePreview(label: string, load: () => Promise<Node[]>): HTMLDetailsElement {
@@ -1773,19 +2827,24 @@ function sourcePreview(label: string, load: () => Promise<Node[]>): HTMLDetailsE
   return details;
 }
 
+// Only a source cited in brackets gets View source: the host withholds a reply that cites
+// one it did not check, but a reply may still name one in passing.
+function cited(text: string, pattern: string): string[] {
+  return [...new Set([...text.matchAll(new RegExp(`\\[(${pattern})\\]`, "g"))].map((m) => m[1] ?? ""))];
+}
 function documentSources(into: HTMLElement, text: string): void {
   const references = researchCitationIds(text);
   const label = (source: string, fallback: string) => {
     const index = references.indexOf(source);
     return index < 0 ? fallback : String(index + 1);
   };
-  const ids = [...new Set(text.match(/document:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{32}/g) ?? [])].slice(0, 12);
+  const ids = cited(text, "document:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{32}").slice(0, 12);
   for (const source of ids) {
     into.append(sourcePreview(label(source, source.split(":").slice(0, 3).join(":")), async () => [
       passageNode(await invoke<DocumentPassage>("document_source", { source })),
     ]));
   }
-  const researchIds = [...new Set(text.match(/research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*:[0-9a-f]{32}/g) ?? [])].slice(0, 8);
+  const researchIds = cited(text, "research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*:[0-9a-f]{32}").slice(0, 8);
   for (const [i, source] of researchIds.entries()) {
     into.append(sourcePreview(label(source, String(i + 1)), async () => {
       const evidence = await invoke<{ title: string; location: string; text: string; captured_at: number }>("research_source", { source });
@@ -2106,7 +3165,7 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) { recoveryText.value = ""; recoveryDialog.close(); }
 });
 find("#storage-open", HTMLButtonElement).addEventListener("click", () => {
-  showSettings(true); openTab("storage"); settingsBack.focus();
+  showSettings(true); openTab("storage"); focusSettings(settingsBack);
 });
 
 async function refreshStorage(): Promise<StorageInfo> {
@@ -2163,13 +3222,23 @@ async function renderStorage(): Promise<void> {
   }
 }
 
+// Focuses `target` now and again once the opening click is over: a scripted
+// click (WebDriver, some assistive tools) focuses the clicked button last.
+let settingsFocus: HTMLElement | undefined;
+function focusSettings(target: HTMLElement | undefined): void {
+  settingsFocus = target;
+  target?.focus();
+  setTimeout(() => {
+    if (settingsFocus === target && !settings.hidden && !settings.contains(document.activeElement)) target?.focus();
+  });
+}
 function showSettings(open: boolean): void {
   settings.hidden = !open;
   settingsButton.setAttribute("aria-expanded", String(open));
   if (open) {
     messageSources.open = false;
     openTab(null);
-    tabs[0]?.focus();
+    focusSettings(tabs[0]);
   } else {
     clearInterval(pairingTimer);
   }
@@ -2245,7 +3314,8 @@ function showTasks(open: boolean): void {
   form.hidden = open;
   tasksButton.setAttribute("aria-expanded", String(open));
   if (open) {
-    if (voice) cancelVoiceNote();
+    // History hides the composer, so a conversation ends.
+    if (call) void endCall();
     showList();
   } else {
     toEnd();
@@ -2312,6 +3382,7 @@ function entryNode(entry: Entry, taskId: number | null, question: string, steps:
     case "reply": {
       const reply = el("div", undefined, "msg assistant");
       presentReply(reply, question, entry.text, steps);
+      keptFindings(reply, entry.text, taskId);
       if (entry.result && showRecordedResult(question, entry.result)) reply.append(resultNode(entry.result));
       return timed(reply, entry.at, entry.response_ms);
     }
@@ -2319,7 +3390,7 @@ function entryNode(entry: Entry, taskId: number | null, question: string, steps:
       return toolNode(entry, taskId);
     case "failed": {
       const failed = timed(el("div", entry.reason, "msg error"), entry.at);
-      if (entry.result) failed.append(resultNode(entry.result));
+      if (entry.result && showRecordedResult(question, entry.result)) failed.append(resultNode(entry.result));
       return failed;
     }
   }
@@ -2331,9 +3402,12 @@ function addReplyResult(bubble: HTMLElement, result: Extract<TurnEvent, { type: 
   if (result.response_ms !== undefined) footer?.prepend(responseTime(result.response_ms));
 }
 
+// What the task record says came of a turn, drawn as nothing a reply's Markdown can
+// draw: a reply may write "Recorded result:" itself, under a rule.
 function resultNode(text: string): HTMLElement {
-  const result = el("p", `Recorded result: ${text}`, "runtime-result");
-  result.setAttribute("aria-label", "Recorded result");
+  const result = el("div", undefined, "runtime-result");
+  result.setAttribute("role", "note");
+  result.append(el("span", "Recorded by PR3", "runtime-result-label"), el("span", text));
   return result;
 }
 
@@ -2354,6 +3428,11 @@ async function openTask(id: number): Promise<void> {
   }
   await refreshContinuity();
   if (version !== detailVersion) return;
+  // The same task drawn again, after a turn or a change elsewhere, keeps the reader's
+  // place, where it is now after the load, unless they were at its end.
+  const before = !taskDetail.hidden && taskDetail.dataset.task === String(id)
+    ? taskDetail.querySelector<HTMLElement>(":scope > .body") : null;
+  const keep = before && before.scrollHeight - before.scrollTop - before.clientHeight >= 8 ? before.scrollTop : null;
   taskList.hidden = true;
   taskDetail.hidden = false;
   taskDetail.dataset.task = String(id);
@@ -2409,7 +3488,7 @@ async function openTask(id: number): Promise<void> {
   if (resume) { resume.className = "resume-thread"; taskDetail.append(resume); }
   // At its end as it opens, the chat stays there while it settles - as text reflows once
   // a font arrives - until the user scrolls it.
-  let atChatEnd = true;
+  let atChatEnd = keep === null;
   body.addEventListener("scroll", () => {
     atChatEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 8;
     markEnd();
@@ -2420,7 +3499,7 @@ async function openTask(id: number): Promise<void> {
   });
   settle.observe(chat);
   settle.observe(body);
-  body.scrollTop = body.scrollHeight;
+  body.scrollTop = keep ?? body.scrollHeight;
   markEnd();
 }
 
@@ -2566,7 +3645,7 @@ function backTo(id: number, next: Continued, after: Node[] = []): void {
   log.querySelector(`button.fold[data-task="${id}"]`)?.remove();
   log.querySelector("button.fold.following")?.remove();
   clearConversation();
-  for (const node of historyNodes(next.task.chat)) addToLog(node);
+  for (const node of historyNodes(next.task.chat, id)) addToLog(node);
   for (const node of after) addToLog(node);
   currentTask = id;
   void synchronizeChatScope(true);
@@ -2614,7 +3693,7 @@ async function startNewTopic(): Promise<void> {
     if (tasksSection.hidden) show("error", String(err));
     else historyList.prepend(el("p", String(err), "error-text"));
   } finally {
-    newThread.disabled = answering || storageLocked;
+    newThread.disabled = answering || storageLocked || voiceCall !== null || endingVoiceCall;
   }
 }
 

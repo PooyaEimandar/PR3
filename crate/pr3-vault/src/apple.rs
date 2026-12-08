@@ -9,6 +9,7 @@
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use pr3_core::trusted::{Receipt, SignedReceipt};
 use serde_json::Value;
@@ -102,6 +103,10 @@ pub(crate) struct SecureEnclaveVault {
 
 impl SecureEnclaveVault {
     pub(crate) fn open(wrapped: &Path) -> Result<Self, VaultError> {
+        // Two first opens at once must not each create a key, nor share the file that
+        // stages it.
+        static CREATING: Mutex<()> = Mutex::new(());
+        let _creating = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
         let wrapped = c_string(&wrapped.to_string_lossy());
         // SAFETY: `wrapped` is a valid C string for the duration of the call.
         let reply = unsafe { pr3_vault_enclave_public_key(wrapped.as_ptr()) };
@@ -203,6 +208,14 @@ mod tests {
             SecureEnclaveVault::open(&path).is_err(),
             "a damaged key is never replaced"
         );
+        // An empty file is one an earlier build created but never wrote.
+        std::fs::write(&path, b"").unwrap();
+        let fresh = SecureEnclaveVault::open(&path).unwrap();
+        assert_eq!(
+            fresh.public_key(),
+            SecureEnclaveVault::open(&path).unwrap().public_key()
+        );
+        assert!(!dir.join("vault.enclave.partial").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -91,6 +91,22 @@ impl History {
         self.get(usize::try_from(seq.checked_sub(self.front)?).ok()?)
     }
 
+    /// The message numbered `seq`, to change in place.
+    pub(crate) fn message_mut(&mut self, seq: u64) -> Option<&mut Message> {
+        let i = usize::try_from(seq.checked_sub(self.front)?).ok()?;
+        if i < self.len {
+            let at = self.slot(i);
+            self.slots.get_mut(at)
+        } else {
+            None
+        }
+    }
+
+    /// The number of the oldest message still kept.
+    pub(crate) fn front(&self) -> u64 {
+        self.front
+    }
+
     /// Call `index` of the message numbered `seq`.
     pub(crate) fn call(&self, seq: u64, index: usize) -> Option<&ToolCall> {
         self.message(seq)?.tool_calls.get(index)

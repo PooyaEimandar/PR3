@@ -9,6 +9,9 @@ pub(super) struct Results {
     review: usize,
     proposed: usize,
     failed: usize,
+    /// Of `saved` and `corrected`: what the user told PR3 in their own words, kept by
+    /// the host from a `remember` call (its row carries the kept memory).
+    told: usize,
     requested: bool,
     unknown: bool,
 }
@@ -25,8 +28,20 @@ impl Results {
                 name,
                 success,
                 output,
+                arguments,
                 ..
             } => match (name.as_str(), success) {
+                ("remember", true) if let Some(kept) = told(arguments) => match kept {
+                    Kept { pending: true, .. } => self.proposed += 1,
+                    Kept { replaced, .. } => {
+                        self.told += 1;
+                        if replaced.is_some() {
+                            self.corrected += 1
+                        } else {
+                            self.saved += 1
+                        }
+                    }
+                },
                 ("remember", true) if output.ends_with(", already confirmed by the user.") => {
                     self.known += 1
                 }
@@ -34,6 +49,7 @@ impl Results {
                 ("correct_memory", true) => self.corrected += 1,
                 ("review_memory", true) => self.review += 1,
                 ("remember", true) => self.proposed += 1,
+                ("remember", false) if output == crate::memory::STILL_WAITING => {}
                 ("save_memory" | "correct_memory" | "remember" | "review_memory", false) => {
                     self.failed += 1
                 }
@@ -67,7 +83,7 @@ impl Results {
                 if self.failed == 1 { "" } else { "s" }
             ));
         }
-        if parts.is_empty() {
+        if parts.is_empty() && self.requested {
             parts.push("No new memory saved".into());
         }
         if self.unknown {
@@ -96,17 +112,45 @@ impl Results {
     }
     pub fn completion(&self, asked: &str, generated: &str) -> Option<String> {
         if self.operations() > 0 {
+            // The model's answer stands beside the status line the runtime shows when
+            // nothing failed or waits on a choice, and it claims no completion beyond
+            // what the user told PR3 and PR3 kept. A proposal is not a completion.
+            let settled = self.failed == 0
+                && self.review == 0
+                && !self.unknown
+                && !generated.trim().is_empty();
+            if settled && (self.told == self.operations() || !completion_claim(generated)) {
+                return None;
+            }
             return Some(self.line());
         }
-        if memory_request(asked) || completion_claim(generated) {
+        if memory_request(asked) {
             return Some(format!(
                 "No action was completed for this request. {}",
                 self.line()
             ));
         }
-        None
+        completion_claim(generated).then(|| "No action was recorded for that claim.".into())
     }
 }
+#[derive(serde::Deserialize)]
+struct Kept {
+    #[serde(default)]
+    pending: bool,
+    replaced: Option<serde_json::Value>,
+}
+
+/// The memory a `remember` row says the host kept from the user's words, if any.
+fn told(arguments: &str) -> Option<Kept> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        kept: Kept,
+    }
+    serde_json::from_str::<Row>(arguments)
+        .ok()
+        .map(|row| row.kept)
+}
+
 fn memory_request(text: &str) -> bool {
     let text = text.trim().to_lowercase();
     let text = ["please ", "can you ", "could you ", "would you "]
@@ -174,6 +218,24 @@ fn completion_claim(text: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn failed_visual_and_requested_memory_have_different_status() {
+        let mut r = Results::default();
+        r.record(&Entry::User {
+            text: "Make a particle field".into(),
+        });
+        r.record(&Entry::Failed {
+            reason: "identical tool call".into(),
+        });
+        assert!(r.line().is_empty());
+        assert!(!r.completion("Yes", "Done!").unwrap().contains("memory"));
+        r.record(&Entry::User {
+            text: "Remember my deadline".into(),
+        });
+        assert_eq!(r.line(), "No new memory saved");
+        assert!(r.incomplete());
+    }
+
+    #[test]
     fn status_uses_current_results_and_never_mentions_removed_connectors() {
         let mut r = Results::default();
         for claim in [
@@ -187,7 +249,7 @@ mod tests {
                     .starts_with("No action")
             );
         }
-        assert_eq!(r.line(), "No new memory saved");
+        assert!(r.line().is_empty());
         assert!(
             r.completion("hello", "I've sent everything.")
                 .unwrap()
@@ -209,5 +271,41 @@ mod tests {
         });
         assert!(r.incomplete());
         assert!(!r.line().contains("email"));
+    }
+
+    #[test]
+    fn the_answer_to_what_the_user_told_stands_once_it_is_kept() {
+        let row = |kept: &str| Entry::Tool {
+            name: "remember".into(),
+            arguments: format!(r#"{{"kept":{kept}}}"#),
+            success: true,
+            output: "Saved to memory as #2.".into(),
+            sources: None,
+        };
+        let mut r = Results::default();
+        r.record(&Entry::User {
+            text: "Ryan is my son, not your sibling.".into(),
+        });
+        r.record(&row(r#"{"id":2,"text":"Ryan is the user's son.","pending":false,"replaced":{"id":1,"text":"Ryan is PR3's sibling."},"overlaps":[]}"#));
+        assert_eq!(r.line(), "1 memory note corrected");
+        assert_eq!(
+            r.completion("Ryan is my son.", "Got it, Ryan is your son."),
+            None
+        );
+        assert_eq!(
+            r.completion("Ryan is my son.", " ").unwrap(),
+            "1 memory note corrected"
+        );
+        r.record(&row(r#"{"id":3,"text":"Sara is the user's wife.","pending":true,"replaced":null,"overlaps":[]}"#));
+        // An answer stands beside a proposal; a claim of saving it does not.
+        assert_eq!(r.completion("Ryan is my son.", "Got it."), None);
+        assert_eq!(
+            r.completion("Ryan is my son.", "Saved.").unwrap(),
+            "1 memory note corrected · 1 memory note saved for review"
+        );
+        let mut r = Results::default();
+        r.record(&row(r#"{"id":2,"text":"Ryan is the user's son.","pending":false,"replaced":null,"overlaps":[]}"#));
+        assert_eq!(r.line(), "1 memory note saved");
+        assert_eq!(r.completion("Ryan is my son.", "Noted."), None);
     }
 }

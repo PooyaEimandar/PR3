@@ -28,6 +28,13 @@ pub struct Config {
     pub node: Node,
     #[serde(default)]
     pub web: Web,
+    /// PR3's speech pack; a configuration without one gets the built-in one.
+    #[serde(default)]
+    pub speech: Option<SpeechPack>,
+    /// The voice-to-voice call model (LFM3-Omni); a configuration without one gets the
+    /// built-in one.
+    #[serde(default)]
+    pub call: Option<SpeechPack>,
     /// Why the data folder's `pr3.toml` was not used, if it was not.
     #[serde(skip)]
     pub problem: Option<String>,
@@ -117,6 +124,15 @@ pub struct ModelChoice {
     pub mobile_min_memory_gb: f64,
 }
 
+/// PR3's speech pack (docs Sec. 4.3), and the call model: a speech model and its audio
+/// projector, both pinned like the models.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeechPack {
+    pub model: ModelEntry,
+    pub projector: ModelEntry,
+}
+
 /// One pinned GGUF file and where it comes from: a Hugging Face repository at a fixed
 /// revision. A download is kept only if it has exactly this size and SHA-256.
 #[derive(Debug, Clone, Deserialize)]
@@ -140,7 +156,7 @@ impl ModelEntry {
 
     /// A file name with no folders, a repository `owner/name` and a revision that stay
     /// inside the URL's path, and a SHA-256 in hex.
-    fn check(&self, id: &str) -> Result<(), String> {
+    fn check(&self, table: &str) -> Result<(), String> {
         let plain = |s: &str| {
             !s.is_empty()
                 && s != "."
@@ -161,7 +177,7 @@ impl ModelEntry {
             Ok(())
         } else {
             Err(format!(
-                "[models.\"{id}\"] needs a repo owner/name, a revision, a .gguf file name, \
+                "[{table}] needs a repo owner/name, a revision, a .gguf file name, \
                  a SHA-256 and a size"
             ))
         }
@@ -207,7 +223,14 @@ impl Config {
                 .map_err(|e| e.to_string())
                 .and_then(|text| Self::parse(&text))
             {
-                Ok(config) => return Ok(config),
+                Ok(mut config) => {
+                    if config.speech.is_none() || config.call.is_none() {
+                        let built_in = Self::built_in()?;
+                        config.speech = config.speech.or(built_in.speech);
+                        config.call = config.call.or(built_in.call);
+                    }
+                    return Ok(config);
+                }
                 Err(e) => {
                     eprintln!("PR3: ignoring {}: {e}", path.display());
                     let mut config = Self::built_in()?;
@@ -239,7 +262,15 @@ impl Config {
             }
         }
         for (id, entry) in &config.models {
-            entry.check(id)?;
+            entry.check(&format!("models.\"{id}\""))?;
+        }
+        if let Some(pack) = &config.speech {
+            pack.model.check("speech.model")?;
+            pack.projector.check("speech.projector")?;
+        }
+        if let Some(pack) = &config.call {
+            pack.model.check("call.model")?;
+            pack.projector.check("call.projector")?;
         }
         Ok(config)
     }
@@ -373,6 +404,73 @@ mod tests {
                 "{to}"
             );
         }
+    }
+
+    #[test]
+    fn the_speech_pack_is_pinned_and_an_older_override_gets_it() {
+        let pack = Config::built_in().unwrap().speech.unwrap();
+        assert!(
+            pack.model
+                .url()
+                .starts_with("https://huggingface.co/mradermacher/")
+        );
+        assert!(pack.projector.file.contains("mmproj"));
+        let broken = BUILT_IN.replace(
+            "file = \"Qwen3-ASR-0.6B.mmproj-Q8_0.gguf\"",
+            "file = \"../mmproj.gguf\"",
+        );
+        assert!(
+            Config::parse(&broken)
+                .unwrap_err()
+                .contains("speech.projector")
+        );
+
+        // A pr3.toml written before the speech pack still has it.
+        let dir = std::env::temp_dir().join(format!("pr3-config-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = BUILT_IN.find("[speech.model]").unwrap();
+        let end = BUILT_IN.find("# PR3's call model").unwrap();
+        let older = format!("{}{}", &BUILT_IN[..start], &BUILT_IN[end..]);
+        assert!(Config::parse(&older).unwrap().speech.is_none());
+        std::fs::write(dir.join(FILE_NAME), older).unwrap();
+        let loaded = Config::load(Some(&dir)).unwrap();
+        assert!(loaded.problem.is_none());
+        assert_eq!(loaded.speech.unwrap().model.sha256, pack.model.sha256);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_call_model_is_pinned_and_an_older_override_gets_it() {
+        let pack = Config::built_in().unwrap().call.unwrap();
+        assert!(
+            pack.model
+                .url()
+                .starts_with("https://huggingface.co/LiquidAI/LFM3-Omni-2B-GGUF/resolve/")
+        );
+        assert!(pack.projector.file.starts_with("mmproj-"));
+        let broken = BUILT_IN.replace(
+            "file = \"mmproj-LFM3-Omni-2B-Q8_0.gguf\"",
+            "file = \"../mmproj.gguf\"",
+        );
+        assert!(
+            Config::parse(&broken)
+                .unwrap_err()
+                .contains("call.projector")
+        );
+
+        // A pr3.toml written before calls still gets the call model.
+        let dir = std::env::temp_dir().join(format!("pr3-config-call-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = BUILT_IN.find("# PR3's call model").unwrap();
+        let end = BUILT_IN.find("# The models PR3 knows").unwrap();
+        let older = format!("{}{}", &BUILT_IN[..start], &BUILT_IN[end..]);
+        assert!(Config::parse(&older).unwrap().call.is_none());
+        std::fs::write(dir.join(FILE_NAME), older).unwrap();
+        let loaded = Config::load(Some(&dir)).unwrap();
+        assert!(loaded.problem.is_none());
+        assert_eq!(loaded.call.unwrap().model.sha256, pack.model.sha256);
+        assert!(loaded.speech.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

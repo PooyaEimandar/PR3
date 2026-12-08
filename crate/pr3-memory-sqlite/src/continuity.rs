@@ -234,7 +234,10 @@ impl SqliteMemory {
                     return Ok(None);
                 }
                 // Share the chosen fact, not the surrounding conversation.
-                if let Source::Conversation { excerpt, session } = &mut m.provenance.source {
+                if let Source::Conversation {
+                    excerpt, session, ..
+                } = &mut m.provenance.source
+                {
                     excerpt.clear();
                     session.0 = 0;
                 }
@@ -664,7 +667,10 @@ fn install_content(
             if matches!(m.provenance.retention,Retention::Until(t) if t<=now) {
                 return Ok(());
             }
-            if let Source::Conversation { excerpt, session } = &mut m.provenance.source {
+            if let Source::Conversation {
+                excerpt, session, ..
+            } = &mut m.provenance.source
+            {
                 excerpt.clear();
                 session.0 = 0;
             }

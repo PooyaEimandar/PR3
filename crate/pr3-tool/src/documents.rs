@@ -329,6 +329,7 @@ mod tests {
             session: pr3_core::SessionId(1),
             utterance: "What is the code?".into(),
             earlier: vec![],
+            read_untrusted: false,
         }
     }
     #[test]

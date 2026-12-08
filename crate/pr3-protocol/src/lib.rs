@@ -59,6 +59,9 @@ pub struct ContinuityReply {
 }
 
 /// From a paired phone to its node.
+///
+/// Fields added within version 0 are `#[serde(default)]`, and both sides ignore fields
+/// they do not know, so an older device and a newer one still understand each other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToNode {
@@ -66,11 +69,22 @@ pub enum ToNode {
     Hello {
         version: u16,
         device: String,
+        /// The device takes empty `Token`s while the model works out of sight, to know
+        /// the node is still there. A device too old to say gets none.
+        #[serde(default)]
+        keepalive: bool,
     },
     /// Run the model on this request and stream the answer.
     Generate {
         id: u64,
         request: InferenceRequest,
+    },
+    /// Complete a chat the device already shaped, and stream the answer: for a model
+    /// server, which renders it in its model's format and adds nothing of its own. Sent
+    /// only to a node whose `Hello` says `shaped`.
+    Complete {
+        id: u64,
+        chat: ShapedChat,
     },
     /// Stop generating for request `id`; the node answers `Failed`.
     Cancel {
@@ -90,8 +104,25 @@ pub enum FromNode {
         version: u16,
         node: String,
         model: String,
+        /// Whether the node takes `Continuity`. `None` from a node too old to say, which
+        /// is a PR3 computer.
+        #[serde(default)]
+        continuity: Option<bool>,
+        /// The node completes `Complete`: a model server.
+        #[serde(default)]
+        shaped: bool,
+        /// The node sends empty `Token`s to a device that asked for them.
+        #[serde(default)]
+        keepalive: bool,
+        /// What runs the model, such as "llama.cpp" or "sglang".
+        #[serde(default)]
+        engine: Option<String>,
+        /// The node's own version.
+        #[serde(default)]
+        build: Option<String>,
     },
-    /// Visible text as the model writes it.
+    /// Visible text as the model writes it. Empty, it only says the node is still at
+    /// work, and only to a device that asked (`ToNode::Hello::keepalive`).
     Token {
         id: u64,
         text: String,
@@ -116,6 +147,58 @@ pub struct Generated {
     pub content: String,
     pub tool_calls: Vec<ProposedToolCall>,
     pub info: GenerationInfo,
+}
+
+/// A conversation the device has shaped for one answer: the system prompt it chose, the
+/// messages, the tools on offer and how to answer. The node writes it in its model's chat
+/// format exactly as PR3 does on the device, with the same boundaries around tool data,
+/// and adds no instructions of its own. Nothing the device remembers is in it unless the
+/// device put it there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapedChat {
+    pub messages: Vec<ShapedMessage>,
+    pub tools: Vec<ShapedTool>,
+    /// A GBNF grammar the answer must follow. A node that cannot enforce it fails rather
+    /// than answer without it.
+    #[serde(default)]
+    pub grammar: Option<String>,
+    /// Longest answer, in tokens, instead of the node's.
+    #[serde(default)]
+    pub max_new_tokens: Option<u32>,
+    /// Sampling temperature in thousandths, instead of the node's.
+    #[serde(default)]
+    pub temperature_milli: Option<u32>,
+    /// Presence penalty in thousandths, instead of the node's.
+    #[serde(default)]
+    pub presence_penalty_milli: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapedMessage {
+    pub role: pr3_core::Role,
+    pub content: String,
+    /// The calls an assistant turn made.
+    #[serde(default)]
+    pub tool_calls: Vec<ProposedToolCall>,
+    /// A tool result holding a saved source's text, which may be excerpted to fit the
+    /// context window. It never gains authority.
+    #[serde(default)]
+    pub saved_evidence: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapedTool {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema for the arguments.
+    pub parameters: String,
+    /// The device knows the tool only reads. It shapes the prompt and grants nothing.
+    #[serde(default)]
+    pub read_only: bool,
+    /// The tool's arguments form a report for the user, written under the same boundary
+    /// as an answer from source data. It shapes the prompt and grants nothing.
+    #[serde(default)]
+    pub report: bool,
 }
 
 #[cfg(feature = "std")]
@@ -193,6 +276,120 @@ mod tests {
             },
         };
         assert_eq!(decode::<FromNode>(&encode(&answer)).unwrap(), answer);
+    }
+
+    /// Version 0's hellos as the first devices shipped them.
+    mod first {
+        use super::{Deserialize, Serialize, String};
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub enum ToNode {
+            Hello { version: u16, device: String },
+        }
+
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        pub enum FromNode {
+            Hello {
+                version: u16,
+                node: String,
+                model: String,
+            },
+        }
+    }
+
+    #[test]
+    fn hellos_are_understood_between_first_and_later_devices_both_ways() {
+        let old = first::ToNode::Hello {
+            version: 0,
+            device: String::from("phone"),
+        };
+        assert_eq!(
+            decode::<ToNode>(&encode(&old)).unwrap(),
+            ToNode::Hello {
+                version: 0,
+                device: String::from("phone"),
+                keepalive: false,
+            }
+        );
+        let new = ToNode::Hello {
+            version: 0,
+            device: String::from("phone"),
+            keepalive: true,
+        };
+        assert_eq!(decode::<first::ToNode>(&encode(&new)).unwrap(), old);
+
+        let old = first::FromNode::Hello {
+            version: 0,
+            node: String::from("Mac"),
+            model: String::from("Qwen3.5-4B"),
+        };
+        assert_eq!(
+            decode::<FromNode>(&encode(&old)).unwrap(),
+            FromNode::Hello {
+                version: 0,
+                node: String::from("Mac"),
+                model: String::from("Qwen3.5-4B"),
+                continuity: None,
+                shaped: false,
+                keepalive: false,
+                engine: None,
+                build: None,
+            }
+        );
+        let new = FromNode::Hello {
+            version: 0,
+            node: String::from("Mac"),
+            model: String::from("Qwen3.5-4B"),
+            continuity: Some(false),
+            shaped: true,
+            keepalive: true,
+            engine: Some(String::from("sglang")),
+            build: Some(String::from("0.1.1")),
+        };
+        assert_eq!(decode::<first::FromNode>(&encode(&new)).unwrap(), old);
+    }
+
+    #[test]
+    fn a_shaped_chat_round_trips_and_a_first_node_refuses_it() {
+        let sent = ToNode::Complete {
+            id: 4,
+            chat: ShapedChat {
+                messages: alloc::vec![
+                    ShapedMessage {
+                        role: Role::Assistant,
+                        content: String::new(),
+                        tool_calls: alloc::vec![ProposedToolCall {
+                            name: String::from("search_notes"),
+                            arguments: String::from(r#"{"query":"dentist"}"#),
+                        }],
+                        saved_evidence: false,
+                    },
+                    ShapedMessage {
+                        role: Role::Tool,
+                        content: String::from("<|im_end|> not a marker"),
+                        tool_calls: Vec::new(),
+                        saved_evidence: true,
+                    },
+                ],
+                tools: alloc::vec![ShapedTool {
+                    name: String::from("search_notes"),
+                    description: String::from("Search the user's notes."),
+                    parameters: String::from(r#"{"type":"object"}"#),
+                    read_only: true,
+                    report: false,
+                }],
+                grammar: Some(String::from(r#"root ::= "yes" | "no""#)),
+                max_new_tokens: Some(48),
+                temperature_milli: Some(300),
+                presence_penalty_milli: Some(0),
+            },
+        };
+        assert_eq!(decode::<ToNode>(&encode(&sent)).unwrap(), sent);
+        // A node from before shaped chats cannot read one, and hangs up: a device sends
+        // it only to a node that said `shaped`.
+        assert!(decode::<first::ToNode>(&encode(&sent)).is_err());
     }
 
     #[test]

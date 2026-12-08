@@ -6,13 +6,15 @@ members = [
     "crate/pr3-llamacpp",
     "crate/pr3-memory",
     "crate/pr3-memory-sqlite",
+    "crate/pr3-node",
+    "crate/pr3-prompt",
     "crate/pr3-protocol",
     "crate/pr3-speech",
     "crate/pr3-tool",
     "crate/pr3-vault",
     "app/pr3-app/src-tauri",
+    "app/pr3-web",
     "bench/agentdojo/bridge",
-    "bench/task",
     "bench/documents",
 ]
 exclude = ["vendor/snow"]
@@ -40,6 +42,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 # `pr3-core` is `no_std + alloc`; hosts opt into `std` explicitly (docs Sec. 4.2).
 pr3-core = { path = "crate/pr3-core", default-features = false }
 pr3-memory = { path = "crate/pr3-memory", default-features = false }
+pr3-prompt = { path = "crate/pr3-prompt" }
 pr3-protocol = { path = "crate/pr3-protocol", default-features = false }
 serde = { version = "1", default-features = false, features = [
     "alloc",

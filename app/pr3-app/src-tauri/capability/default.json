@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The shared UI listens to runtime events and sets the desktop appearance.",
+  "description": "Only what the UI uses: the app commands it calls (permission/ui.toml), runtime events and the desktop appearance.",
   "windows": ["main"],
-  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:app:allow-set-app-theme"]
+  "permissions": ["ui", "core:event:allow-listen", "core:event:allow-unlisten", "core:app:allow-set-app-theme"]
 }
