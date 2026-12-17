@@ -21,6 +21,7 @@ pub struct State {
 #[derive(Serialize)]
 pub struct Info {
     encrypted: bool,
+    can_show_recovery_code: bool,
     locked: bool,
     problem: Option<String>,
 }
@@ -162,17 +163,21 @@ pub fn storage_info(app: AppHandle) -> Info {
     match app.try_state::<State>() {
         Some(state) => Info {
             encrypted: state.key.is_some(),
+            can_show_recovery_code: cfg!(any(target_vendor = "apple", target_os = "android"))
+                || synthetic(&app),
             locked: state.key.is_none(),
             problem: state.problem.clone(),
         },
         // Synthetic E2E fixtures deliberately do not access the platform keychain.
         None if synthetic(&app) => Info {
             encrypted: false,
+            can_show_recovery_code: false,
             locked: false,
             problem: None,
         },
         None => Info {
             encrypted: false,
+            can_show_recovery_code: false,
             locked: true,
             problem: Some("Storage is unavailable".into()),
         },

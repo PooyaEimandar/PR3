@@ -199,7 +199,7 @@ raw ::= [^<\x00-\x08\x0B\x0C\x0E-\x1F]*
             )),
             literal("}\n</tool_call>")
         )),
-        PromptFormat::Qwen35 { .. } => grammar.push_str(&format!(
+        PromptFormat::Qwen35 { .. } | PromptFormat::Qwen4 => grammar.push_str(&format!(
             "report ::= {} {} findings {} raw {}\n",
             literal(&format!("<tool_call>\n<function={}>\n", report.name)),
             if conclusion {
@@ -229,7 +229,7 @@ raw ::= [^<\x00-\x08\x0B\x0C\x0E-\x1F]*
                 )),
                 literal("}\n</tool_call>")
             )),
-            PromptFormat::Qwen35 { .. } => {
+            PromptFormat::Qwen35 { .. } | PromptFormat::Qwen4 => {
                 let schema: Value = serde_json::from_str(&tool.parameters).ok()?;
                 let properties = schema["properties"].as_object()?;
                 if properties.is_empty() {
@@ -289,7 +289,7 @@ fn required_read(tools: &[ToolDef], format: PromptFormat) -> Option<String> {
                 literal(&tool.name),
                 literal(candidate)
             ),
-            PromptFormat::Qwen35 { .. } => format!(
+            PromptFormat::Qwen35 { .. } | PromptFormat::Qwen4 => format!(
                 "<tool_call>\n<function={}>\n<parameter=source>\n{candidate}\n</parameter>\n</function>\n</tool_call>",
                 tool.name
             ),
@@ -338,6 +338,7 @@ mod tests {
         };
         for format in [
             PromptFormat::Qwen3,
+            PromptFormat::Qwen4,
             PromptFormat::Qwen35 {
                 preserve_thinking: false,
             },
@@ -428,6 +429,7 @@ mod tests {
         let m = evidence();
         for format in [
             PromptFormat::Qwen3,
+            PromptFormat::Qwen4,
             PromptFormat::Qwen35 {
                 preserve_thinking: false,
             },

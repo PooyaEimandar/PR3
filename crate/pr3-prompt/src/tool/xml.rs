@@ -52,16 +52,19 @@ pub(crate) fn tools_section(tools: &[ToolDef]) -> String {
 
 /// Assistant text followed by its tool calls, as the model writes them. Names, keys and
 /// values are the model's, written raw, so they are [`Part::Written`].
-pub(crate) fn render_calls(content: &str, calls: &[ToolCallText]) -> Vec<Part> {
+pub(crate) fn render_calls(content: &str, calls: &[ToolCallText], qwen4: bool) -> Vec<Part> {
     let mut parts = Parts::default();
     parts.written(content);
     for (i, call) in calls.iter().enumerate() {
-        if i > 0 {
-            parts.template("\n");
-        } else if !content.trim().is_empty() {
-            parts.template("\n\n");
+        if !qwen4 {
+            if i > 0 {
+                parts.template("\n");
+            } else if !content.trim().is_empty() {
+                parts.template("\n\n");
+            }
         }
-        parts.template(&format!("{CALL_OPEN}\n{FUNCTION_OPEN}"));
+        parts.delimiter(CALL_OPEN, qwen4);
+        parts.template(&format!("\n{FUNCTION_OPEN}"));
         parts.written(&call.name);
         parts.template(">\n");
         if let Ok(Value::Object(arguments)) = serde_json::from_str::<Value>(&call.arguments) {
@@ -77,7 +80,8 @@ pub(crate) fn render_calls(content: &str, calls: &[ToolCallText]) -> Vec<Part> {
                 parts.template(&format!("\n{PARAMETER_CLOSE}\n"));
             }
         }
-        parts.template(&format!("{FUNCTION_CLOSE}\n{CALL_CLOSE}"));
+        parts.template(&format!("{FUNCTION_CLOSE}\n"));
+        parts.delimiter(CALL_CLOSE, qwen4);
     }
     parts.into_vec()
 }
@@ -292,7 +296,11 @@ mod tests {
             name: "remind".to_string(),
             arguments: r#"{"loud":true,"minutes":5}"#.to_string(),
         };
-        let text = Parts::text(&render_calls("Checking.", &[first.clone(), second.clone()]));
+        let text = Parts::text(&render_calls(
+            "Checking.",
+            &[first.clone(), second.clone()],
+            false,
+        ));
         assert_eq!(
             text,
             "Checking.\n\n<tool_call>\n<function=calculate>\n<parameter=expression>\n2+2\n\
@@ -307,6 +315,6 @@ mod tests {
             .collect();
         assert_eq!(parse_call(blocks[0], &tools()), first);
         assert_eq!(parse_call(blocks[1], &tools()), second);
-        assert!(Parts::text(&render_calls("", &[first])).starts_with(CALL_OPEN));
+        assert!(Parts::text(&render_calls("", &[first], false)).starts_with(CALL_OPEN));
     }
 }

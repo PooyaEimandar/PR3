@@ -5,7 +5,7 @@
 //! same way, under the same defences, on llama.cpp in the app and on a model server
 //! behind `pr3-node` (docs Sec. 4.3).
 //!
-//! Only the template's own turn markers are control text ([`Piece::control`]); an engine
+//! Only template delimiters are control text ([`Piece::control`]); an engine
 //! must tokenize every other piece as plain text, so words that spell a marker can never
 //! open a turn.
 

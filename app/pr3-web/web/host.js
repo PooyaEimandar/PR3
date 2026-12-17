@@ -35,6 +35,10 @@ function demoResponse(request) {
     return { content, tool_calls, info: { model: "No model loaded", engine: "scripted", prompt_tokens: 0, completion_tokens: 0 } };
 }
 
+function formatPassages(hits) {
+    return hits.map((hit, i) => "[" + (i + 1) + "] " + hit.title + "\n" + hit.excerpt).join("\n\n");
+}
+
 /** Drive each correlated action through the core, including tool errors and cancellation. */
 export async function runTurn(core, text, model, signal, show, search = null) {
     const step = input => JSON.parse(core.step(JSON.stringify({ ...input, at: Date.now() })));
@@ -47,6 +51,7 @@ export async function runTurn(core, text, model, signal, show, search = null) {
         : step({ type: "utterance", session: 1, content: text, notes: [] });
     let routePending = Boolean(search && model);
     let authorizedSearch = false, searched = false, searchError = "";
+    let evidence;
     try {
         while (actions.length) {
             signal.throwIfAborted();
@@ -68,10 +73,14 @@ export async function runTurn(core, text, model, signal, show, search = null) {
                     action.tools = searched ? [] : action.tools.filter(tool => tool.name !== "search_web");
                     const answer = routing?.search
                         ? { content: "", tool_calls: [{ name: "search_web", arguments: "{}" }], info: routing.info }
-                        : model ? await model.infer(action, signal, searched) : demoResponse(action);
+                        : model ? await model.infer(action, signal, evidence) : demoResponse(action);
                     if (routing && !routing.search) {
                         answer.info.prompt_tokens += routing.info.prompt_tokens;
                         answer.info.completion_tokens += routing.info.completion_tokens;
+                    }
+                    if (evidence) {
+                        show({ type: "sources", hits: evidence.hits });
+                        evidence = undefined;
                     }
                     if (searched && answer.tool_calls.length) throw Error("The model did not return a source-based answer.");
                     input = { type: "model_output", request: action.id, ...answer };
@@ -93,8 +102,8 @@ export async function runTurn(core, text, model, signal, show, search = null) {
                         show({ type: "searching" });
                         const hits = await search(text, signal);
                         sources = hits.map(hit => hit.url);
-                        output = hits.map((hit, i) => "[" + (i + 1) + "] " + hit.title + "\n" + hit.excerpt).join("\n\n");
-                        show({ type: "sources", hits });
+                        output = formatPassages(hits);
+                        evidence = { hits, format: formatPassages };
                         success = true;
                     } catch (error) {
                         signal.throwIfAborted();

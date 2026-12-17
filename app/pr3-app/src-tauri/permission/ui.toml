@@ -65,6 +65,7 @@ commands.allow = [
   "research_source",
   "retry_task",
   "retry_task_save",
+  "save_theme",
   "scan_document_folders",
   "search_documents",
   "send_message",

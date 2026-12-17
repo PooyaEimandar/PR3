@@ -259,7 +259,14 @@ impl Backend for Delegating {
             return Err("cancelled".to_string());
         }
         if let Some(client) = self.link.get() {
-            match client.generate_with_cancellation(request, on_token, &|| {
+            // Once a consumer has displayed or spoken the remote answer, a
+            // second generation cannot safely be appended to that same stream.
+            let mut published = false;
+            let mut forward = |text: &str| {
+                published |= !text.is_empty();
+                on_token(text);
+            };
+            match client.generate_with_cancellation(request, &mut forward, &|| {
                 cancel.load(Ordering::Acquire) || self.cancel.load(Ordering::Acquire)
             }) {
                 Ok(generated) => {
@@ -274,6 +281,10 @@ impl Backend for Delegating {
                     });
                 }
                 Err(HybridError::Cancelled) => return Err("cancelled".to_string()),
+                Err(e) if published => {
+                    self.unreachable.store(true, Ordering::Relaxed);
+                    return Err(format!("The computer stopped mid-answer. {e}"));
+                }
                 // The computer is fine; this request is too large to send it.
                 Err(HybridError::TooLarge) => {
                     eprintln!("PR3: request too large for the computer; answering on this phone");
@@ -318,6 +329,75 @@ impl Backend for Delegating {
 #[cfg(test)]
 mod memory_review_tests {
     use super::*;
+
+    #[test]
+    fn fallback_is_only_allowed_before_the_first_remote_piece() {
+        struct Interrupted;
+        impl Generator for Interrupted {
+            fn model(&self) -> String {
+                "interrupted".into()
+            }
+            fn generate(
+                &self,
+                request: &InferenceRequest,
+                emit: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<Generated, String> {
+                if request.messages[0].content == "after" {
+                    emit("Remote sentence.");
+                }
+                Err("generation interrupted".into())
+            }
+        }
+        struct Local;
+        impl Backend for Local {
+            fn label(&self) -> String {
+                "local".into()
+            }
+            fn generate(
+                &self,
+                _: &InferenceRequest,
+                emit: &mut dyn FnMut(&str),
+            ) -> Result<Generation, String> {
+                emit("Local sentence.");
+                Ok(Generation::default())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "pr3-interrupted-{}-{}",
+            std::process::id(),
+            crate::host::now().0
+        ));
+        let node = Node::open(&dir.join("node"), "Computer", Arc::new(Interrupted)).unwrap();
+        let address = node.serve("127.0.0.1:0").unwrap().to_string();
+        let link = Link::default();
+        link.pair(
+            &dir.join("phone"),
+            &address,
+            &node.start_pairing().unwrap().code,
+        )
+        .unwrap();
+        let backend = Delegating::new(link, Arc::new(Local));
+        for (when, expected, success) in [
+            ("before", "Local sentence.", true),
+            ("after", "Remote sentence.", false),
+        ] {
+            let request = InferenceRequest {
+                id: pr3_core::RequestId(1),
+                session: pr3_core::SessionId(1),
+                tools: vec![],
+                messages: vec![pr3_core::Message::new(
+                    pr3_core::Role::User,
+                    when.into(),
+                    crate::host::now(),
+                )],
+            };
+            let mut heard = String::new();
+            let answer = backend.generate(&request, &mut |piece| heard.push_str(piece));
+            assert_eq!(heard, expected);
+            assert_eq!(answer.is_ok(), success);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn paired_phones_never_delegate_private_memory_comparisons() {

@@ -276,10 +276,13 @@ mod tests {
         let config = Config::built_in().unwrap();
         let choice = &config.model;
         let mut tested = 0;
-        for id in [&choice.desktop, &choice.mobile, &choice.mobile_small] {
+        for id in [&choice.desktop, &choice.mobile, &choice.mobile_small]
+            .into_iter()
+            .chain(&choice.desktop_medium)
+        {
             let path = repo_models().join(&config.models[id].file);
-            if !path.is_file() {
-                eprintln!("{id}: {} missing, skipped", path.display());
+            if !config.models[id].installed_in(&repo_models()) {
+                eprintln!("{id}: model missing or incomplete, skipped");
                 continue;
             }
             let host = host(&path);
@@ -353,7 +356,7 @@ mod tests {
         if trying {
             std::fs::create_dir_all(out.join("first")).unwrap();
         }
-        // PR3_CANVAS_MODELS=qwen3.8-27b measures the computer's model instead.
+        // PR3_CANVAS_MODELS=qwen4-35b-a3b measures the computer's model instead.
         let ids: Vec<String> = std::env::var("PR3_CANVAS_MODELS")
             .map(|v| v.split(',').map(|id| id.trim().to_string()).collect())
             .unwrap_or_else(|_| {
@@ -365,8 +368,8 @@ mod tests {
         let mut tested = 0;
         for id in &ids {
             let path = repo_models().join(&config.models[id].file);
-            if !path.is_file() {
-                eprintln!("{id}: {} missing, skipped", path.display());
+            if !config.models[id].installed_in(&repo_models()) {
+                eprintln!("{id}: model missing or incomplete, skipped");
                 continue;
             }
             for seed in 1..=runs {
@@ -433,10 +436,13 @@ mod tests {
         let config = Config::built_in().unwrap();
         let choice = &config.model;
         let mut tested = 0;
-        for id in [&choice.desktop, &choice.mobile, &choice.mobile_small] {
+        for id in [&choice.desktop, &choice.mobile, &choice.mobile_small]
+            .into_iter()
+            .chain(&choice.desktop_medium)
+        {
             let path = repo_models().join(&config.models[id].file);
-            if !path.is_file() {
-                eprintln!("{id}: {} missing, skipped", path.display());
+            if !config.models[id].installed_in(&repo_models()) {
+                eprintln!("{id}: model missing or incomplete, skipped");
                 continue;
             }
             let file =

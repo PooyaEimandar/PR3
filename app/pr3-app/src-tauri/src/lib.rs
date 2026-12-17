@@ -46,8 +46,34 @@ use tauri::{Emitter, Manager};
 /// Event the UI listens to when the active model changes (e.g. loading finished).
 const MODEL_CHANGED: &str = "model-changed";
 
+// WebKit may still have a pending localStorage write when the process
+// exits. Keep the authoritative choice in the app's own data directory.
+struct ThemeFile(Option<std::path::PathBuf>);
+
+impl ThemeFile {
+    fn load(&self) -> Option<String> {
+        std::fs::read_to_string(self.0.as_ref()?.join("theme"))
+            .ok()
+            .filter(|value| matches!(value.as_str(), "system" | "white" | "dark"))
+    }
+}
+
+#[tauri::command]
+fn save_theme(theme: String, file: tauri::State<'_, ThemeFile>) -> Result<(), String> {
+    if !matches!(theme.as_str(), "system" | "white" | "dark") {
+        return Err("Invalid theme".into());
+    }
+    let dir = file.0.as_ref().ok_or("No data directory")?;
+    let pending = dir.join("theme.tmp");
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&pending, theme))
+        .and_then(|()| std::fs::rename(pending, dir.join("theme")))
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Serialize)]
 struct PlatformInfo {
+    theme: Option<String>,
     os: &'static str,
     arch: &'static str,
     /// A CI build's version (script/version.py), such as
@@ -57,8 +83,9 @@ struct PlatformInfo {
 }
 
 #[tauri::command]
-fn platform_info(host: tauri::State<'_, Host>) -> PlatformInfo {
+fn platform_info(host: tauri::State<'_, Host>, file: tauri::State<'_, ThemeFile>) -> PlatformInfo {
     PlatformInfo {
+        theme: file.load(),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         version: option_env!("PR3_VERSION"),
@@ -477,6 +504,14 @@ pub fn run() {
     let context = {
         let mut context = context;
         context.config_mut().identifier = "ai.pooya.pr3.e2e".into();
+        // The fixture microphone and WebDriver operate in real time. Keep
+        // their timers running if WebKit backgrounds the test window. The
+        // page still observes document.hidden and withholds recovery codes.
+        #[cfg(target_os = "macos")]
+        for window in &mut context.config_mut().app.windows {
+            window.background_throttling =
+                Some(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
+        }
         context
     };
     let app = builder
@@ -491,6 +526,7 @@ pub fn run() {
                 task::export::clear(&dir);
             }
             let data_dir = app.path().app_data_dir().ok();
+            app.manage(ThemeFile(data_dir.clone()));
             let config = config::Config::load(data_dir.as_deref());
             let tasks = config.as_ref().map(|c| c.tasks).unwrap_or_default();
             let reading = config.as_ref().map(|c| c.web).unwrap_or_default();
@@ -543,6 +579,7 @@ pub fn run() {
             research::set_research_provider,
             research::set_research_key,
             platform_info,
+            save_theme,
             send_message,
             program_checked,
             answer_approval,

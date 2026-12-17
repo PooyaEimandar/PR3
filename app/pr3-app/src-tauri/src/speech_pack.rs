@@ -149,9 +149,11 @@ impl SpeechPack {
         if let Some((_, transcribe)) = &self.scripted {
             return self.installed().then(|| Arc::clone(transcribe));
         }
-        let (model, projector) = self.files.paths()?;
         let engine = {
+            // Found under the engine's lock, which a removal holds until the files count
+            // as gone, so none loads them meanwhile.
             let mut engine = lock(&self.engine);
+            let (model, projector) = self.files.paths()?;
             let fresh = engine
                 .as_ref()
                 .is_none_or(|e| e.model != model || e.projector != projector);
@@ -212,10 +214,16 @@ impl SpeechPack {
     /// Removes the pack, and any unfinished download of it. The language in use goes
     /// back to the device's recognizer, or to none.
     pub fn remove(&self, app: &AppHandle) -> Result<(), String> {
-        *lock(&self.engine) = None;
-        // Deleted first, so the language is opened again without the pack; a model
-        // still loaded keeps its memory until its recognizer lets go of it.
-        let result = self.files.remove();
+        // The engine is let go first, as a file still open cannot be deleted on Windows,
+        // and its lock held until the files count as gone, even while a download being
+        // stopped still holds them, so nothing loads them meanwhile; the language is then
+        // opened again without the pack. A model a recognizer still holds keeps its
+        // memory until it lets go.
+        let result = {
+            let mut engine = lock(&self.engine);
+            *engine = None;
+            self.files.remove()
+        };
         crate::speech::reopen(app);
         result
     }

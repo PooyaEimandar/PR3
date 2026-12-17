@@ -203,7 +203,8 @@ test("catalog downloads resume, verify before use, survive reload and delete", a
     const bytes = Buffer.from("GGUF verified fixture");
     const entry = { repo: "PR3/test", revision: "1", file: "test.gguf", size: bytes.length,
         sha256: createHash("sha256").update(bytes).digest("hex") };
-    await page.route("**/models.json", route => route.fulfill({ json: { test: entry } }));
+    const split = { ...entry, file: "split-00001-of-00002.gguf", shards: [{ ...entry, file: "split-00002-of-00002.gguf" }] };
+    await page.route("**/models.json", route => route.fulfill({ json: { test: entry, split } }));
     let corrupt = false, requests = 0;
     await page.context().route("https://huggingface.co/PR3/test/resolve/1/test.gguf", async route => {
         const range = route.request().headers().range;
@@ -221,6 +222,8 @@ test("catalog downloads resume, verify before use, survive reload and delete", a
         await writer.close();
     }, entry);
     await openModels(page);
+    await page.locator("#model-catalog option").first().waitFor({ state: "attached" });
+    assert.equal(await page.locator("#model-catalog option").count(), 1);
     await page.getByRole("button", { name: "Resume", exact: true }).click();
     await page.getByText("Downloaded and verified.").waitFor();
     await page.reload();
@@ -320,3 +323,49 @@ test("only enabled, locally routed public questions send the current text to sea
     await page.locator("#message-sources > summary").click();
     assert.equal(await page.getByRole("switch").isChecked(), false);
 });
+
+for (const kind of ["prose", "timetable"]) {
+    test("a short question fits the context with three passages of " + kind, {
+        skip: !process.env.PR3_BROWSER_MODEL, timeout: 240000,
+    }, async t => {
+        const page = await open(t);
+        await openModels(page);
+        await page.locator("#model-file").setInputFiles(process.env.PR3_BROWSER_MODEL);
+        await page.getByText("Model ready", { exact: true }).waitFor({ timeout: 120000 });
+        await page.getByRole("button", { name: "Close settings" }).click();
+        const query = "Research online: When does the morning ferry depart?";
+        let resultCount = 0;
+        await page.route("https://api.tavily.com/search", route => {
+            const passages = [
+                "طبق مقررات اداره بندر اولین کشتی مسافربری ساعت هفت و سی و پنج دقیقه صبح به سمت جزیره حرکت می‌کند. مسافران باید نیم ساعت زودتر در بندر باشند. ",
+                "تغادر العبّارة صباحًا في السّاعة السابعة وخمس وثلاثين دقيقة، ويُنصح جميع المسافرين بالتواجد في الميناء قبل موعد المغادرة بنصف ساعةٍ على الأقل. ",
+                "港から島へ向かう最初のフェリーは毎朝七時三十五分に出発します。切符を事前に購入し、出港予定時刻の三十分前までに乗船手続きを済ませてください。"
+            ];
+            const time = (h, n) => String((h + Math.floor(n / 4)) % 24).padStart(2, "0")
+                + ":" + ["05", "20", "35", "50"][n % 4];
+            const schedule = Array.from({ length: 65 }, (_, j) => time(7, j) + " – " + time(8, j)).join(" | ");
+            const results = passages.map((content, i) => ({
+                title: "Harbor schedule", url: "https://example.org/" + i,
+                raw_content: "The morning ferry departs at 07:35. "
+                    + (kind === "prose" ? content.repeat(14) : schedule + content),
+            }));
+            resultCount = results.length;
+            return route.fulfill({ json: { results } });
+        });
+        await enableWeb(page, "example.org");
+        await send(page, query);
+        const answer = JSON.parse(await page.locator("details pre").last().textContent());
+        t.diagnostic(JSON.stringify({ query, resultCount, outcome: answer.outcome, result: answer.result }));
+        assert.equal(resultCount, 3);
+        assert.equal(answer.outcome, "success", answer.result);
+        const sources = page.getByRole("region", { name: "Web sources" });
+        assert.equal(await sources.locator("a").count(), 3);
+        for (const [i, title] of (await sources.locator("summary").allTextContents()).entries()) {
+            assert.equal(title, "[" + (i + 1) + "] Harbor schedule");
+        }
+        for (const excerpt of await sources.locator("p").allTextContents()) {
+            assert.match(excerpt, /07:35/);
+            if (kind === "timetable") assert.ok(excerpt.length < 700);
+        }
+    });
+}

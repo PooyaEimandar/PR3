@@ -8,8 +8,8 @@
 # Usage: script/live-call.sh             builds the e2e app, then opens it
 #        script/live-call.sh --no-build  opens the last build
 #        script/live-call.sh --chat FILE uses FILE as the chat model; by default
-#                                        model/Qwen3.8-27B-Q4_K_M.gguf, or Qwen3.5-4B
-#                                        without it ("none" for the call model alone)
+#                                        Qwen4 on 48 GiB+ Macs, then Qwen3.8 or
+#                                        Qwen3.5-4B ("none" for the call model alone)
 #
 # The build is wrapped in an app bundle, "PR3 Live Call", and opened as its own app, so
 # macOS asks it, not the terminal, for the microphone and speech recognition. Started
@@ -35,7 +35,13 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 if [[ -z "$CHAT" ]]; then
-  for file in Qwen3.8-27B-Q4_K_M.gguf Qwen3.5-4B-Q4_K_M.gguf; do
+  models=(Qwen3.8-27B-Q4_K_M.gguf Qwen3.5-4B-Q4_K_M.gguf)
+  qwen4="$ROOT/model/Qwen4-35B-A3B-Q4_K_M"
+  if (( $(sysctl -n hw.memsize) >= 48 * 1024**3 )) &&
+      [[ -f "$qwen4-00002-of-00003.gguf" && -f "$qwen4-00003-of-00003.gguf" ]]; then
+    models=(Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf "${models[@]}")
+  fi
+  for file in "${models[@]}"; do
     if [[ -f "$ROOT/model/$file" ]]; then
       CHAT="$ROOT/model/$file"
       break

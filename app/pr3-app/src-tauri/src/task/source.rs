@@ -9,6 +9,33 @@ const MAX_LABEL_CHARS: usize = 256;
 const UNKNOWN: &str = "a web result whose source was not saved";
 const MORE: &str = "additional sources in this task's retained history";
 
+impl super::Task {
+    // Fallback for memory-only hosts or a pending save. Keep trust independent
+    // of UI limits and omit inherited web addresses as in ORIGINS_MIGRATION.
+    pub(super) fn inherited_context(&self) -> Vec<String> {
+        let mut sources: std::collections::BTreeSet<_> = self.inherited.iter().cloned().collect();
+        for (_, entry) in &self.chat {
+            if let Entry::Tool {
+                name,
+                sources: origins,
+                ..
+            } = entry
+                && (origins.is_some() || name == pr3_tool::web::READ_WEB_PAGE)
+            {
+                sources.insert("external".into());
+                for label in origins.iter().flatten() {
+                    if label.starts_with("document:") {
+                        sources.insert(label.clone());
+                    } else if label.starts_with("research:") {
+                        sources.insert("research:".into());
+                    }
+                }
+            }
+        }
+        sources.into_iter().collect()
+    }
+}
+
 impl Tasks {
     // Runtime answer checks must not inherit the display's source/ancestor caps.
     pub(crate) fn has_document_sources(&self, id: SessionId) -> bool {
@@ -17,19 +44,25 @@ impl Tasks {
     pub(crate) fn has_research_sources(&self, id: SessionId) -> bool {
         self.has_source_prefix(id, "research:")
     }
-    fn has_source_prefix(&self, id: SessionId, prefix: &str) -> bool {
-        let mut seen = Vec::new();
+    pub(super) fn has_source_prefix(&self, id: SessionId, prefix: &str) -> bool {
+        let mut seen = std::collections::HashSet::new();
         let mut next = self.get(id);
         while let Some(task) = next {
-            if seen.contains(&task.id) {
+            if !seen.insert(task.id) {
                 break;
             }
-            seen.push(task.id);
-            if task.chat.iter().any(|(_, entry)| {
-                matches!(entry,
-                Entry::Tool { sources: Some(sources), .. }
-                if sources.iter().any(|s| s.starts_with(prefix)))
-            }) {
+            if task.inherited.iter().any(|s| s.starts_with(prefix))
+                || task.chat.iter().any(|(_, entry)| match entry {
+                    Entry::Tool { name, sources, .. } if prefix.is_empty() => {
+                        sources.is_some() || name == pr3_tool::web::READ_WEB_PAGE
+                    }
+                    Entry::Tool {
+                        sources: Some(labels),
+                        ..
+                    } => labels.iter().any(|s| s.starts_with(prefix)),
+                    _ => false,
+                })
+            {
                 return true;
             }
             next = task.parent.and_then(|parent| self.get(parent));
@@ -39,10 +72,36 @@ impl Tasks {
 
     // Privacy deletion must not use the bounded UI source list. Scan every retained
     // result and then all descendants, including chains longer than PARENTS.
-    pub(crate) fn document_dependents(&self, document: i64) -> Vec<SessionId> {
+    pub(crate) fn document_dependents(
+        &self,
+        document: i64,
+        library: &pr3_memory_sqlite::SqliteMemory,
+    ) -> Result<Vec<SessionId>, String> {
+        // A synced task can cite a different file with the same local row ID.
+        // Resolve the complete passage ID, including its content fingerprint.
         let prefix = format!("document:{document}:");
-        let ids: Vec<_> = self.tasks.iter().filter(|task| task.chat.iter().any(|(_,entry)| matches!(entry, Entry::Tool { sources: Some(sources), .. } if sources.iter().any(|s| s.starts_with(&prefix))))).map(|task| task.id).collect();
-        self.with_descendants(ids)
+        let mut ids = Vec::new();
+        for task in &self.tasks {
+            let direct = task.chat.iter().filter_map(|(_, entry)| match entry {
+                Entry::Tool {
+                    sources: Some(labels),
+                    ..
+                } => Some(labels),
+                _ => None,
+            });
+            for source in task.inherited.iter().chain(direct.flatten()) {
+                if source.starts_with(&prefix)
+                    && library
+                        .document_passage(source)
+                        .map_err(|e| e.to_string())?
+                        .is_some()
+                {
+                    ids.push(task.id);
+                    break;
+                }
+            }
+        }
+        Ok(ids)
     }
 
     pub(crate) fn with_descendants(&self, mut ids: Vec<SessionId>) -> Vec<SessionId> {
@@ -149,12 +208,25 @@ mod tests {
     #[test]
     fn document_deletion_covers_sources_beyond_ui_limits_and_all_descendants() {
         let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
-        let mut tasks = Tasks::load(db, 30, at(0)).unwrap();
+        let mut tasks = Tasks::load(db.clone(), 30, at(0)).unwrap();
+        let doc = db
+            .lock()
+            .unwrap()
+            .import_document("source.txt", "A local passage")
+            .unwrap();
+        let source = db
+            .lock()
+            .unwrap()
+            .document_openings(&[doc.id])
+            .unwrap()
+            .remove(0)
+            .passage
+            .source;
         let (root, _) = tasks.begin("Read documents", at(1));
         for n in 0..70 {
             read(&mut tasks, root, &format!("site{n}.example"), 2);
         }
-        read(&mut tasks, root, "document:42:1:trusted-fingerprint", 2);
+        read(&mut tasks, root, &source, 2);
         tasks.end(root, Ok("Read".into()), at(3));
         let mut parent = root;
         for n in 0..20 {
@@ -169,12 +241,28 @@ mod tests {
                 .iter()
                 .any(|s| s.starts_with("document:"))
         );
-        assert_eq!(tasks.document_dependents(42).len(), 21);
+        let affected = tasks
+            .document_dependents(doc.id, &db.lock().unwrap())
+            .unwrap();
+        assert_eq!(tasks.with_descendants(affected).len(), 21);
         assert!(tasks.has_document_sources(root));
         assert!(tasks.has_document_sources(parent));
         tasks.new_topic(at(40)).unwrap();
         let (unrelated, _) = tasks.begin("Unrelated", at(40));
         assert!(!tasks.has_document_sources(unrelated));
+        // A legacy source from another device can have the same local ID.
+        read(
+            &mut tasks,
+            unrelated,
+            &format!("document:{}:1:other-fingerprint", doc.id),
+            41,
+        );
+        let affected = tasks
+            .document_dependents(doc.id, &db.lock().unwrap())
+            .unwrap();
+        assert_eq!(affected.len(), 21);
+        assert!(affected.contains(&root) && affected.contains(&parent));
+        assert!(!affected.contains(&unrelated));
     }
 
     #[test]
@@ -220,6 +308,7 @@ mod tests {
         assert_eq!(tasks.sources(child), ["actual.example", "child.example"]);
         tasks.delete(id, at(14)).unwrap();
         assert_eq!(tasks.sources(child), ["child.example"]);
+        assert!(tasks.read_untrusted(child));
         tasks.delete(child, at(15)).unwrap();
         drop(tasks);
         let tasks = Tasks::load(

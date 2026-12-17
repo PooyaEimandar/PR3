@@ -15,6 +15,8 @@
 
 #[cfg(target_vendor = "apple")]
 mod apple;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod desktop;
 
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
@@ -107,7 +109,11 @@ pub fn storage_key(service: &str) -> Result<Option<String>, VaultError> {
     {
         apple::storage_key(service)
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        desktop::storage_key(service)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
     {
         let _ = service;
         Err(VaultError::Platform(
@@ -121,7 +127,11 @@ pub fn save_storage_key(service: &str, key: &str) -> Result<(), VaultError> {
     {
         apple::save_storage_key(service, key)
     }
-    #[cfg(not(target_vendor = "apple"))]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        desktop::save_storage_key(service, key)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "windows")))]
     {
         let _ = (service, key);
         Err(VaultError::Platform(

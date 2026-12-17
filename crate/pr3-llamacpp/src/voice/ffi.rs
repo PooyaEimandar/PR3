@@ -4,7 +4,7 @@
 //!
 //! The functions of `mtmd-helper.h` that drive the model's speech (`mtmd_helper_gen_audio_*`)
 //! are compiled into the bindings' `mtmd` library but not in their generated Rust, so they
-//! are declared here, against the header of the pinned llama.cpp (v0.9.0).
+//! are declared here, against the header of the pinned llama.cpp (1579b02).
 
 #![allow(unsafe_code)]
 
@@ -25,10 +25,16 @@ struct GenAudioInp {
     n_past: i32,
     out_mode: u32,
     speaker_ref: *mut sys::mtmd_bitmap,
+    speaker_ref_text: *const c_char,
     lang: *const c_char,
     top_k: i32,
     top_p: f32,
+    temp: f32,
     seed: u32,
+    speed: f32,
+    loudness: f32,
+    cfg_scale: f32,
+    flow_steps: i32,
     out_type: u32,
 }
 
@@ -204,11 +210,13 @@ impl Loaded {
             {
                 return Err("not LFM3-Omni: no streamed speech in and 24 kHz speech out".into());
             }
+            let vocab = NonNull::new(sys::llama_model_get_vocab(model.as_ptr()).cast_mut())
+                .ok_or("the model has no vocabulary")?;
+            // Made last, as `partial` cannot free it: nothing may fail between it and
+            // `loaded`, which does.
             let generator =
                 NonNull::new(mtmd_helper_gen_audio_init(context.as_ptr(), mtmd.as_ptr()))
                     .ok_or("no speech generator for the model")?;
-            let vocab = NonNull::new(sys::llama_model_get_vocab(model.as_ptr()).cast_mut())
-                .ok_or("the model has no vocabulary")?;
             let loaded = Self {
                 model,
                 context,
@@ -627,9 +635,12 @@ mod tests {
         // The library's own defaults, read through this declaration: a field out of
         // place would show here as garbage.
         assert_eq!((inp.top_k, inp.top_p, inp.seed), (50, 1.0, u32::MAX));
+        assert!(inp.speaker_ref.is_null() && inp.speaker_ref_text.is_null());
+        assert_eq!((inp.temp, inp.speed, inp.loudness), (-1.0, 1.0, 0.0));
+        assert_eq!((inp.cfg_scale, inp.flow_steps), (0.0, 0));
         assert_eq!((inp.out_type, inp.out_mode, inp.n_past), (1, 0, 0));
         assert!(!inp.stream && inp.prompt.is_null() && inp.lang.is_null());
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(std::mem::size_of::<GenAudioInp>(), 64);
+        assert_eq!(std::mem::size_of::<GenAudioInp>(), 96);
     }
 }

@@ -5,7 +5,7 @@
 //! blocking worker thread with the lock released, so the UI thread never waits on a
 //! model or a web page.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -273,9 +273,6 @@ pub struct Host {
     /// Held by a turn until the core has its message, and by [`Host::settle`], so the two
     /// never sum up or fold a task at once.
     settling: tauri::async_runtime::Mutex<()>,
-    /// Tasks that were answering when a memory was forgotten or corrected, whose memory
-    /// notes come out before any task's next message ([`Host::settle_notes`]).
-    stale_notes: Mutex<BTreeSet<SessionId>>,
     /// Stops the summary [`Host::settle`] writes in the background, for anything the
     /// user waits on that needs `settling`: a message, or a memory or document edit.
     /// Every summary started since the last stop holds the same one.
@@ -312,7 +309,6 @@ impl Host {
             shutting_down: AtomicBool::new(false),
             tasks: Arc::new(Mutex::new(Tasks::default())),
             settling: tauri::async_runtime::Mutex::new(()),
-            stale_notes: Mutex::new(BTreeSet::new()),
             background: Mutex::new(Arc::default()),
             tries_programs: false,
             program_checks: Mutex::new(BTreeMap::new()),
@@ -625,42 +621,28 @@ impl Host {
         self.forget_summaries()
     }
 
-    /// After a memory is forgotten, which erased every task's summary in the store: drops
-    /// them here too, and the runtime's history of the tasks that had one, so their next
-    /// turn goes on from their chat. Every other task's history loses the memory notes
-    /// on its earlier messages, which could carry the forgotten memory.
+    /// Rebuild summarized histories from their chat after Forget. A running
+    /// session keeps its turn and invalidates its context when that turn ends.
     pub fn forget_summaries(&self) -> Result<(), String> {
-        let summed = self.tasks().map_err(|e| e.to_string())?.forget_summaries();
-        let mut core = self.core().map_err(|e| e.to_string())?;
-        for id in summed {
-            // Refused for a task answering now, which keeps the history it has.
-            let _ = core.forget(id);
-        }
-        let running = core.forget_notes();
-        drop(core);
-        self.notes_stale(running);
-        Ok(())
+        self.clear_memory_context(true)
     }
 
     fn invalidate_memory_summaries(&self) -> Result<(), String> {
-        let summed = self.tasks().map_err(|e| e.to_string())?.forget_summaries();
-        let mut core = self.core().map_err(|e| e.to_string())?;
-        for id in summed {
-            // Keep the history and its web provenance; only the obsolete brief goes.
-            core.set_brief(id, None).map_err(|e| e.to_string())?;
-        }
-        // Nor may an earlier message's memory notes keep the old fact beside the new.
-        let running = core.forget_notes();
-        drop(core);
-        self.notes_stale(running);
-        Ok(())
+        self.clear_memory_context(false)
     }
 
-    /// Notes `running` kept because their turn was running: taken out later.
-    fn notes_stale(&self, running: Vec<SessionId>) {
-        if let Ok(mut stale) = self.stale_notes.lock() {
-            stale.extend(running);
+    fn clear_memory_context(&self, restore_chat: bool) -> Result<(), String> {
+        let summed = self.tasks().map_err(|e| e.to_string())?.forget_summaries();
+        let mut core = self.core().map_err(|e| e.to_string())?;
+        if restore_chat {
+            for id in summed {
+                if !core.in_turn(id) {
+                    core.forget(id).map_err(|e| e.to_string())?;
+                }
+            }
         }
+        core.invalidate_context(&[pr3_tool::memory::RECALL, pr3_tool::memory::REMEMBER]);
+        Ok(())
     }
 
     /// Stops the summary [`Host::settle`] may be writing, for something the user waits on.
@@ -669,29 +651,6 @@ impl Host {
         if let Ok(background) = self.background.lock() {
             background.store(true, Ordering::Release);
         }
-    }
-
-    /// Takes the memory notes out of tasks whose turn ran when a memory was forgotten or
-    /// corrected, as far as their turns have ended. Under `settling`, before a turn gets
-    /// its message, so no notes the user forgot reach the model again.
-    fn settle_notes(&self) -> Result<(), HostError> {
-        let stale = std::mem::take(
-            &mut *self
-                .stale_notes
-                .lock()
-                .map_err(|_| HostError::Host("runtime state is unavailable".to_string()))?,
-        );
-        if stale.is_empty() {
-            return Ok(());
-        }
-        let mut core = self.core()?;
-        let running: Vec<SessionId> = stale
-            .into_iter()
-            .filter(|&session| core.forget_session_notes(session).is_err())
-            .collect();
-        drop(core);
-        self.notes_stale(running);
-        Ok(())
     }
 
     pub async fn correct_memory(&self, id: i64, text: &str) -> Result<i64, String> {
@@ -783,18 +742,19 @@ impl Host {
         }) {
             return Err("Stop the current task before removing a document.".into());
         }
-        let mut affected = tasks.document_dependents(id);
-        for task in library
-            .lock()
-            .map_err(|_| "Document library is unavailable")?
-            .research_document_tasks(id)
-            .map_err(|e| e.to_string())?
-        {
-            let task = SessionId(task);
-            if !affected.contains(&task) {
-                affected.push(task);
+        let affected = {
+            let db = library
+                .lock()
+                .map_err(|_| "Document library is unavailable")?;
+            let mut ids = tasks.document_dependents(id, &db)?;
+            for task in db.research_document_tasks(id).map_err(|e| e.to_string())? {
+                let task = SessionId(task);
+                if !ids.contains(&task) {
+                    ids.push(task);
+                }
             }
-        }
+            ids
+        };
         let affected = tasks.with_descendants(affected);
         for task in &affected {
             tasks.deletable(*task)?;
@@ -1305,7 +1265,6 @@ impl Host {
     {
         self.preempt_background();
         let settled = self.settling.lock().await;
-        self.settle_notes()?;
         self.cancelled(session)?;
         let stop = self.tasks()?.cancellation(session).unwrap_or_default();
         let restoring = self.core()?.history(session).next().is_none();
@@ -1528,7 +1487,6 @@ impl Host {
             Err(_) => Arc::new(AtomicBool::new(false)),
         };
         let settled = self.settling.lock().await;
-        self.settle_notes()?;
         let on_event = Arc::new(Mutex::new(on_event));
         let follows = self.tasks()?.follows();
         let (mut request, opening) = if let Some(parent) = follows {
@@ -4122,9 +4080,7 @@ mod tests {
                 at: now(),
             })
             .unwrap();
-        host.settle_notes().unwrap();
         assert!(!noted(&host));
-        assert!(host.stale_notes.lock().unwrap().is_empty());
     }
 
     /// What the user's memory holds leaves the device only by a per-item share, so a

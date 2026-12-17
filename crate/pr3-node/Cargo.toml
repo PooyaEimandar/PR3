@@ -40,4 +40,4 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 # Plain HTTP to SGLang on this machine: no TLS, no proxy.
 ureq = { version = "3", default-features = false }
 # The devices' llama.cpp, at pr3-llamacpp's pin, for the parity test only.
-llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "d94c59486926bfbaa2e7ebfcf142fcfc3be24ede", default-features = false, optional = true }
+llama-cpp-2 = { git = "https://github.com/utilityai/llama-cpp-rs", rev = "e01797fea638ce54d2bea1ea10bcf5c0f0e8fcc1", default-features = false, optional = true }

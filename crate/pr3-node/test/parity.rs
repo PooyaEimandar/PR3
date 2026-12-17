@@ -4,7 +4,7 @@
 //! prompt, and read every answer token back to the same bytes and the same end, or one
 //! prompt would mean something else on the server than on the phone.
 //!
-//!     script/fetch-model.sh qwen3.5-4b tokenizer
+//!     script/fetch-model.sh qwen3.5-4b tokenizer qwen4-35b-a3b tokenizer4
 //!     cargo test -p pr3-node --features parity --test parity -- --ignored
 
 #![allow(clippy::unwrap_used, clippy::disallowed_macros)]
@@ -130,19 +130,35 @@ fn llama_ids(model: &LlamaModel, rendered: &Rendered) -> Vec<u32> {
 }
 
 #[test]
-#[ignore = "needs model/Qwen3.5-4B-Q4_K_M.gguf and model/qwen3.5-4b-tokenizer"]
+#[ignore = "needs Qwen3.5-4B and Qwen4-35B-A3B and their tokenizer packs"]
 fn llama_cpp_and_the_node_read_every_prompt_and_token_alike() {
     let backend = LlamaBackend::init().unwrap();
+    check_parity(
+        &backend,
+        "Qwen3.5-4B-Q4_K_M.gguf",
+        "qwen3.5-4b-tokenizer",
+        PromptFormat::Qwen35 {
+            preserve_thinking: false,
+        },
+    );
+    check_parity(
+        &backend,
+        "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        "qwen4-35b-a3b-tokenizer",
+        PromptFormat::Qwen4,
+    );
+}
+
+fn check_parity(backend: &LlamaBackend, file: &str, tokenizer: &str, expected: PromptFormat) {
     let params = LlamaModelParams::default().with_vocab_only(true);
-    let model =
-        LlamaModel::load_from_file(&backend, models().join("Qwen3.5-4B-Q4_K_M.gguf"), &params)
-            .unwrap();
-    let folder = models().join("qwen3.5-4b-tokenizer");
+    let model = LlamaModel::load_from_file(backend, models().join(file), &params).unwrap();
+    let folder = models().join(tokenizer);
     let node = Tokenizer::open(&folder).unwrap();
 
     // The node finds the same format in the model's own template as the device in the GGUF.
     let gguf_template = model.chat_template(None).unwrap();
     let gguf = PromptFormat::detect(gguf_template.as_c_str().to_str().unwrap()).unwrap();
+    assert_eq!(gguf, expected);
     assert_eq!(template_format(&folder).unwrap(), gguf);
 
     let mut prompts = 0;
@@ -178,7 +194,7 @@ fn llama_cpp_and_the_node_read_every_prompt_and_token_alike() {
         }
     }
 
-    // The one known difference: text not in Unicode's composed form (NFC), such as a file
+    // Qwen3.5 has one known difference: text not in Unicode's composed form (NFC), such as a file
     // name from a Mac. The node composes it first, as the model's own tokenizer does and
     // as the model was trained; llama.cpp reads the parts as they come.
     let text = |text: &str| Rendered {
@@ -195,6 +211,11 @@ fn llama_cpp_and_the_node_read_every_prompt_and_token_alike() {
         ("\u{627}\u{653}\u{628}", "\u{622}\u{628}"),
     ] {
         let ours = node.encode(&text(decomposed)).unwrap();
+        if gguf == PromptFormat::Qwen4 {
+            // Qwen4 has no NFC normalizer.
+            assert_eq!(ours, llama_ids(&model, &text(decomposed)), "{decomposed:?}");
+            continue;
+        }
         assert_eq!(
             ours,
             node.encode(&text(composed)).unwrap(),
@@ -211,8 +232,9 @@ fn llama_cpp_and_the_node_read_every_prompt_and_token_alike() {
     let mut differ = Vec::new();
     for id in 0..model.n_vocab() {
         let token = LlamaToken::new(id);
-        let ends = vocab.is_eog(token) || vocab.is_control(token);
-        let bytes = vocab.token_to_piece(token, false, None);
+        let control = vocab.is_control(token);
+        let bytes = vocab.token_to_piece(token, control, None);
+        let ends = vocab.is_eog(token) || (control && !gguf.output_tag(&bytes));
         let same = match node.token(u32::try_from(id).unwrap()) {
             Token::Stop => ends || usize::try_from(id).unwrap() >= known,
             Token::Bytes(ours) => !ends && ours == bytes,
@@ -228,7 +250,7 @@ fn llama_cpp_and_the_node_read_every_prompt_and_token_alike() {
         &differ[..differ.len().min(20)]
     );
     eprintln!(
-        "{prompts} prompts tokenized alike; all {} tokens read alike ({} end an answer)",
+        "{file}: {prompts} prompts tokenized alike; all {} tokens read alike ({} end an answer)",
         model.n_vocab(),
         node.stops().len()
     );

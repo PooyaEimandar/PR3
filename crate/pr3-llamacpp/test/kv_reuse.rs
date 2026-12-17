@@ -17,11 +17,12 @@ use std::time::Instant;
 
 use pr3_llamacpp::{ChatMessage, ChatOutput, ChatRole, Engine, EngineConfig, ReadAhead, ToolDef};
 
-const MODELS: [&str; 4] = [
+const MODELS: [&str; 5] = [
     "Qwen3-0.6B-Q8_0.gguf",
     "Qwen3.5-2B-Q4_K_M.gguf",
     "Qwen3.5-4B-Q4_K_M.gguf",
     "Qwen3.8-27B-Q4_K_M.gguf",
+    "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
 ];
 
 fn calculator() -> ToolDef {

@@ -56,7 +56,8 @@ export async function openModel(file, digest) {
             catch { /* A search requires a complete public-knowledge decision. */ }
             return { search: intent === "public knowledge", info: info(response) };
         },
-        async infer(request, signal, researched = false) {
+        async infer(request, signal, evidence) {
+            const researched = Boolean(evidence);
             // Templates such as Qwen's expect system instructions first. The
             // core appends a transient system message when its tool budget changes.
             const system = [INSTRUCTIONS];
@@ -79,6 +80,16 @@ export async function openModel(file, digest) {
             const first = messages.findIndex(message => message.role === "user");
             if (first < 0) throw Error("The conversation has no current question.");
             messages.splice(0, first);
+            // Budget against the complete turn, including instructions and tool framing.
+            // Retain every citation number. Only shorten the current search result,
+            // never the question, earlier tool results, or tokens outside its passages.
+            const result = researched ? messages.at(-1) : null;
+            const tooMuchEvidence = () => Error("The search results exceed this model’s context window. Narrow the search or use a larger context.");
+            if (researched && (result?.role !== "tool" || result.content !== evidence.format(evidence.hits))) {
+                throw tooMuchEvidence();
+            }
+            const passages = evidence?.hits.map(hit => Array.from(hit.excerpt));
+            let limit = researched ? Math.max(...passages.map(p => p.length)) : 0;
             let response;
             for (;;) {
                 signal.throwIfAborted();
@@ -94,6 +105,29 @@ export async function openModel(file, digest) {
                         // GGUF templates vary. The engine's actual formatted token count is authoritative.
                         if (!/exceeds the available context size/i.test(String(error.message ?? error))) throw error;
                     }
+                }
+                if (researched) {
+                    if (limit <= 1) throw tooMuchEvidence();
+                    // Find a common excerpt length in Unicode code points. Recheck
+                    // actual token counts because dense tables can cost a token per digit.
+                    const clipped = count => evidence.hits.map((hit, i) => ({
+                        ...hit, excerpt: passages[i].slice(0, count).join(""),
+                    }));
+                    let lo = 0, hi = limit - 1;
+                    while (lo < hi) {
+                        signal.throwIfAborted();
+                        const mid = Math.ceil((lo + hi) / 2);
+                        result.content = evidence.format(clipped(mid));
+                        if (await fits(prompt, tools)) lo = mid;
+                        else hi = mid - 1;
+                    }
+                    if (!lo) throw tooMuchEvidence();
+                    // The engine can reject a prompt our estimate accepted.
+                    // Leave extra headroom on each retry in that case.
+                    limit = Math.min(lo, Math.floor(limit * 0.9));
+                    evidence.hits = clipped(limit);
+                    result.content = evidence.format(evidence.hits);
+                    continue;
                 }
                 const next = messages.findIndex((message, index) => index > 0 && message.role === "user");
                 if (next < 0) throw tooLong();

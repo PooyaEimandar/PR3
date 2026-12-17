@@ -3,8 +3,9 @@
 export async function catalog() {
     const res = await fetch(new URL("./models.json", import.meta.url));
     if (!res.ok) throw Error("Could not load the model catalog.");
-    // This host runs the single-thread engine with one Wasm address space.
-    return Object.values(await res.json()).filter(entry => entry.size < 2 ** 32)
+    // The browser loads one file in one Wasm address space. The first shard
+    // of a large model can be small enough to look like a standalone model.
+    return Object.values(await res.json()).filter(entry => !entry.shards?.length && entry.size < 2 ** 32)
         .sort((a, b) => a.size - b.size);
 }
 

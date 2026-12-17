@@ -16,7 +16,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,10 @@ pub fn download(
         hash_file(&partial, have, &mut hasher, stop)?;
     }
     progress(have);
+    // Stopped between files, or while the partial one was hashed: no new connection.
+    if stop() {
+        return Err(DownloadError::Cancelled);
+    }
 
     let mut request = agent.get(url);
     if have > 0 {
@@ -204,17 +208,17 @@ pub fn download(
         }
     }
 
-    let digest = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let digest = hex_digest(&hasher.finalize());
     if !digest.eq_ignore_ascii_case(sha256) {
         fs::remove_file(&partial)?;
         return Err(DownloadError::Mismatch);
     }
     fs::rename(&partial, dest)?;
     Ok(())
+}
+
+fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Feeds the first `len` bytes of `path` to `hasher`, stopping early if told to.
@@ -301,7 +305,179 @@ fn turns_costly(cancel: &AtomicBool, costly: &dyn Fn() -> bool) -> bool {
     }
 }
 
-/// Whether a model file of `size` bytes leaves this device room to run it.
+// Cache verification only for the lifetime of this process. A new pin, replacement
+// or write invalidates the result. Never hold the cache lock during a large read.
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn file_stamp(path: &Path, size: u64) -> Option<FileStamp> {
+    let m = path.metadata().ok()?;
+    if !m.is_file() || m.len() != size {
+        return None;
+    }
+    Some(FileStamp {
+        size,
+        modified: m.modified().ok()?,
+        created: m.created().ok(),
+        #[cfg(unix)]
+        identity: {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+        },
+    })
+}
+
+struct Verification {
+    stamp: FileStamp,
+    revision: String,
+    sha: String,
+    valid: bool,
+}
+
+static VERIFIED: LazyLock<Mutex<HashMap<PathBuf, Verification>>> = LazyLock::new(Mutex::default);
+
+fn verified_file(
+    path: &Path,
+    size: u64,
+    sha: &str,
+    revision: &str,
+    stop: &dyn Fn() -> bool,
+) -> Result<bool, DownloadError> {
+    let Some(stamp) = file_stamp(path, size) else {
+        return Ok(false);
+    };
+    if let Some(v) = lock(&VERIFIED).get(path)
+        && v.stamp == stamp
+        && v.sha == sha
+        && v.revision == revision
+    {
+        return Ok(v.valid);
+    }
+    let mut hash = Sha256::new();
+    hash_file(path, size, &mut hash, stop)?;
+    if file_stamp(path, size).as_ref() != Some(&stamp) {
+        return Err(DownloadError::Io(io::Error::other(
+            "Model file changed during verification",
+        )));
+    }
+    let valid = hex_digest(&hash.finalize()).eq_ignore_ascii_case(sha);
+    lock(&VERIFIED).insert(
+        path.to_owned(),
+        Verification {
+            stamp,
+            revision: revision.to_owned(),
+            sha: sha.to_owned(),
+            valid,
+        },
+    );
+    Ok(valid)
+}
+
+impl ModelEntry {
+    fn verified_in(&self, dir: &Path, stop: &dyn Fn() -> bool) -> bool {
+        self.files_present(dir)
+            && self.files().all(|(name, size, sha)| {
+                !stop()
+                    && verified_file(&dir.join(name), size, sha, &self.revision, stop)
+                        .unwrap_or(false)
+            })
+    }
+
+    pub fn installed_in(&self, dir: &Path) -> bool {
+        self.verified_in(dir, &|| false)
+    }
+}
+
+// The first file of a split GGUF can contain just metadata. Progress,
+// admission and removal must account for every file llama.cpp will open.
+fn partial_bytes(path: &Path, size: u64, sha: &str) -> u64 {
+    fs::metadata(partial_path(path, sha)).map_or(0, |m| m.len().min(size))
+}
+
+fn downloaded_bytes(dir: &Path, entry: &ModelEntry) -> u64 {
+    entry
+        .files()
+        .map(|(name, size, sha)| {
+            let path = dir.join(name);
+            if verified_file(&path, size, sha, &entry.revision, &|| false).unwrap_or(false) {
+                size
+            } else {
+                partial_bytes(&path, size, sha)
+            }
+        })
+        .sum()
+}
+
+fn download_model_files(
+    entry: &ModelEntry,
+    dir: &Path,
+    cancel: &AtomicBool,
+    costly: &dyn Fn() -> bool,
+    waiting: &mut dyn FnMut(bool),
+    progress: &mut dyn FnMut(u64),
+) -> Result<(), DownloadError> {
+    let agent = agent();
+    let mut held = 0;
+    let mut missing = Vec::new();
+    for (file, size, sha) in entry.files() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        let dest = dir.join(file);
+        if verified_file(&dest, size, sha, &entry.revision, &|| {
+            cancel.load(Ordering::Relaxed)
+        })? {
+            held += size;
+        } else {
+            let partial = partial_bytes(&dest, size, sha);
+            held += partial;
+            missing.push((file, dest, size, sha, partial));
+        }
+    }
+    for (file, dest, size, sha, partial) in missing {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DownloadError::Cancelled);
+        }
+        let other = held.saturating_sub(partial);
+        download_when_free(
+            &agent,
+            &entry.file_url(file),
+            &dest,
+            size,
+            sha,
+            cancel,
+            costly,
+            waiting,
+            &mut |bytes| progress(other + bytes),
+        )?;
+        held = other + size;
+    }
+    Ok(())
+}
+
+fn remove_model_files(dir: &Path, entry: &ModelEntry) -> Result<(), String> {
+    let mut problem = None;
+    for (name, _, sha) in entry.files() {
+        let dest = dir.join(name);
+        for path in [partial_path(&dest, sha), dest] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    problem = Some(format!("could not delete {}: {e}", path.display()));
+                }
+                _ => {}
+            }
+        }
+    }
+    problem.map_or(Ok(()), Err)
+}
+
+/// Whether the whole model of `size` bytes leaves this device room to run it.
 pub fn fits(device: Device, size: u64) -> bool {
     let (memory, share) = match device {
         Device::Desktop { memory } => (memory, DESKTOP_SHARE),
@@ -311,6 +487,7 @@ pub fn fits(device: Device, size: u64) -> bool {
 }
 
 /// A download in progress, or one that failed.
+#[derive(Clone)]
 struct Download {
     bytes: u64,
     running: bool,
@@ -497,24 +674,23 @@ impl Models {
             .ok_or_else(|| "this device has no data folder".to_string())
     }
 
-    /// The downloaded file, in the app's model folder.
-    fn downloaded(&self, entry: &ModelEntry) -> Option<PathBuf> {
-        let path = self.dir.as_ref()?.join(&entry.file);
-        path.is_file().then_some(path)
-    }
-
-    /// The file to load: downloaded, or in debug builds the repository's copy.
-    fn locate(&self, entry: &ModelEntry) -> Option<PathBuf> {
-        self.downloaded(entry).or_else(|| {
-            #[cfg(debug_assertions)]
-            {
-                let path = llama::repo_models().join(&entry.file);
-                if path.is_file() {
-                    return Some(path);
+    // Startup must stay responsive. Its candidate is verified in the loader,
+    // while Settings and explicit selections use the verified result directly.
+    fn locate(&self, entry: &ModelEntry, check: fn(&ModelEntry, &Path) -> bool) -> Option<PathBuf> {
+        self.dir
+            .as_ref()
+            .filter(|dir| check(entry, dir))
+            .map(|dir| dir.join(&entry.file))
+            .or_else(|| {
+                #[cfg(debug_assertions)]
+                {
+                    let dir = llama::repo_models();
+                    if check(entry, &dir) {
+                        return Some(dir.join(&entry.file));
+                    }
                 }
-            }
-            None
-        })
+                None
+            })
     }
 
     fn selected(&self) -> Option<String> {
@@ -553,8 +729,8 @@ impl Models {
         };
         let chosen = self.selected().and_then(|id| {
             let entry = config.models.get(&id)?;
-            let path = self.locate(entry)?;
-            fits(self.device, entry.size).then_some((id, path))
+            let path = self.locate(entry, ModelEntry::files_present)?;
+            fits(self.device, entry.total_size()).then_some((id, path))
         });
         if let Some((id, path)) = chosen {
             eprintln!("PR3: runs {id}, as chosen in Settings");
@@ -565,8 +741,21 @@ impl Models {
             self.install_stand_in(app, MockBackend::failed_model("no model for this device"));
             return;
         };
+        // A new recommendation must not strand a working installation on
+        // upgrade. Keep using an installed medium model until its replacement
+        // is complete, without overwriting the user's Settings selection.
+        if id == config.model.desktop
+            && self.locate(entry, ModelEntry::files_present).is_none()
+            && let Some(medium) = &config.model.desktop_medium
+            && let Some(fallback) = config.models.get(medium)
+            && fits(self.device, fallback.total_size())
+            && let Some(path) = self.locate(fallback, ModelEntry::files_present)
+        {
+            self.load(app, Some(medium.clone()), path);
+            return;
+        }
         eprintln!("PR3: {:?} runs {id} ({})", self.device, entry.file);
-        match self.locate(entry) {
+        match self.locate(entry, ModelEntry::files_present) {
             Some(path) => self.load(app, Some(id.to_string()), path),
             None => {
                 eprintln!("PR3: no {} found; using the stand-in", entry.file);
@@ -589,7 +778,10 @@ impl Models {
         let ticket = {
             let mut running = lock(&self.running);
             let ticket = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            *running = Running { id, real: true };
+            *running = Running {
+                id: id.clone(),
+                real: true,
+            };
             let model = path
                 .file_stem()
                 .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
@@ -610,7 +802,24 @@ impl Models {
             if host.is_shutting_down() {
                 return;
             }
-            let loaded = llama::LlamaBackend::load(&path).map(|b| b.freeing(resident));
+            let loaded = (|| {
+                // PR3_MODEL is an explicit user path with no catalog pin.
+                if let Some(id) = id {
+                    let entry = models.entry(&id)?;
+                    let stop = || stale() || host.is_shutting_down();
+                    if !path
+                        .parent()
+                        .is_some_and(|dir| entry.verified_in(dir, &stop))
+                    {
+                        return Err(format!(
+                            "Verification failed for {id}. Download it again in Settings."
+                        ));
+                    }
+                }
+                llama::LlamaBackend::load(&path)
+                    .map(|b| b.freeing(resident))
+                    .map_err(|e| e.to_string())
+            })();
             let mut running = lock(&models.running);
             if models.generation.load(Ordering::SeqCst) != ticket {
                 // Another choice came meanwhile; this model is dropped unused.
@@ -624,10 +833,7 @@ impl Models {
                 Err(e) => {
                     eprintln!("PR3: {e}");
                     *running = Running::default();
-                    crate::set_backend(
-                        &handle,
-                        Arc::new(MockBackend::failed_model(&e.to_string())),
-                    );
+                    crate::set_backend(&handle, Arc::new(MockBackend::failed_model(&e)));
                 }
             }
         });
@@ -655,31 +861,46 @@ impl Models {
             }
         };
         let recommended = config.model_for(self.device).map(|(id, _)| id);
-        let running = lock(&self.running);
-        let downloads = lock(&self.downloads);
+        let running = lock(&self.running).id.clone();
+        let downloads = lock(&self.downloads).clone();
         let models = config
             .models
             .iter()
             .map(|(id, entry)| {
                 let download = downloads.get(id);
-                let downloaded = self.downloaded(entry).is_some();
-                let partial = self.dir.as_ref().map_or(0, |dir| {
-                    fs::metadata(partial_path(&dir.join(&entry.file), &entry.sha256))
-                        .map_or(0, |m| m.len())
-                });
+                let location = self.locate(entry, ModelEntry::installed_in);
+                let downloaded = location
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .is_some_and(|p| Some(p) == self.dir.as_deref());
+                let partial = if downloaded {
+                    0
+                } else {
+                    self.dir
+                        .as_ref()
+                        .map_or(0, |dir| downloaded_bytes(dir, entry))
+                };
                 ModelView {
                     id: id.clone(),
-                    file: entry.file.clone(),
-                    size: entry.size,
+                    file: if entry.shards.is_empty() {
+                        entry.file.clone()
+                    } else {
+                        let base = entry
+                            .file
+                            .rsplit_once("-00001-of-")
+                            .map_or(entry.file.as_str(), |(base, _)| base);
+                        format!("{base} ({} files)", entry.shards.len() + 1)
+                    },
+                    size: entry.total_size(),
                     recommended: recommended == Some(id.as_str()),
-                    fits: fits(self.device, entry.size),
+                    fits: fits(self.device, entry.total_size()),
                     downloaded,
-                    in_repository: !downloaded && self.locate(entry).is_some(),
+                    in_repository: !downloaded && location.is_some(),
                     partial: download.filter(|d| d.running).map_or(partial, |d| d.bytes),
                     downloading: download.is_some_and(|d| d.running),
                     waiting: download.is_some_and(|d| d.running && d.waiting),
                     error: download.and_then(|d| d.error.clone()),
-                    active: running.id.as_deref() == Some(id.as_str()),
+                    active: running.as_deref() == Some(id.as_str()),
                 }
             })
             .collect();
@@ -724,7 +945,7 @@ impl Models {
     /// runs at once if the device had no model yet.
     pub fn download(&self, app: &tauri::AppHandle, id: &str) -> Result<(), String> {
         let entry = self.entry(id)?.clone();
-        if !fits(self.device, entry.size) {
+        if !fits(self.device, entry.total_size()) {
             return Err(format!(
                 "{} is too large for this device's memory",
                 entry.file
@@ -732,7 +953,8 @@ impl Models {
         }
         let dir = self.dir()?.to_path_buf();
         let dest = dir.join(&entry.file);
-        if dest.is_file() {
+        let bytes = downloaded_bytes(&dir, &entry);
+        if bytes == entry.total_size() && entry.installed_in(&dir) {
             return Err(format!("{} is already downloaded", entry.file));
         }
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -745,7 +967,7 @@ impl Models {
             downloads.insert(
                 id.to_string(),
                 Download {
-                    bytes: fs::metadata(partial_path(&dest, &entry.sha256)).map_or(0, |m| m.len()),
+                    bytes,
                     running: true,
                     waiting: false,
                     error: None,
@@ -763,12 +985,9 @@ impl Models {
                     && !models.mobile_data.load(Ordering::Relaxed)
                     && network::metered(&handle)
             };
-            let result = download_when_free(
-                &agent(),
-                &entry.url(),
-                &dest,
-                entry.size,
-                &entry.sha256,
+            let result = download_model_files(
+                &entry,
+                &dir,
                 &cancel,
                 &costly,
                 &mut |waiting| {
@@ -785,7 +1004,7 @@ impl Models {
                         Progress {
                             id: id.clone(),
                             bytes,
-                            size: entry.size,
+                            size: entry.total_size(),
                             done: false,
                             waiting,
                             error: None,
@@ -803,7 +1022,7 @@ impl Models {
                             Progress {
                                 id: id.clone(),
                                 bytes,
-                                size: entry.size,
+                                size: entry.total_size(),
                                 done: false,
                                 waiting: false,
                                 error: None,
@@ -845,7 +1064,7 @@ impl Models {
                 Progress {
                     id,
                     bytes: 0,
-                    size: entry.size,
+                    size: entry.total_size(),
                     done: true,
                     waiting: false,
                     error,
@@ -868,14 +1087,14 @@ impl Models {
             return Err("PR3_MODEL chooses the model; unset it to choose here".to_string());
         }
         let entry = self.entry(id)?;
-        if !fits(self.device, entry.size) {
+        if !fits(self.device, entry.total_size()) {
             return Err(format!(
                 "{} is too large for this device's memory",
                 entry.file
             ));
         }
         let path = self
-            .locate(entry)
+            .locate(entry, ModelEntry::installed_in)
             .ok_or_else(|| format!("{} is not downloaded", entry.file))?;
         self.select(Some(id))?;
         self.load(app, Some(id.to_string()), path);
@@ -886,7 +1105,7 @@ impl Models {
     /// was running, the device goes back to the model it would start with.
     pub fn delete(&self, app: &tauri::AppHandle, id: &str) -> Result<(), String> {
         let entry = self.entry(id)?.clone();
-        let dest = self.dir()?.join(&entry.file);
+        let dir = self.dir()?;
         self.cancel(id);
         lock(&self.downloads).remove(id);
         let was_running = lock(&self.running).id.as_deref() == Some(id);
@@ -900,34 +1119,26 @@ impl Models {
         if self.selected().as_deref() == Some(id) {
             self.select(None)?;
         }
-        let mut problem = None;
-        for path in [partial_path(&dest, &entry.sha256), dest] {
-            match fs::remove_file(&path) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    problem = Some(format!("could not delete {}: {e}", path.display()));
-                }
-                _ => {}
-            }
-        }
+        let result = remove_model_files(dir, &entry);
         if was_running {
             self.start(app);
         }
-        problem.map_or(Ok(()), Err)
+        result
     }
 }
 
 #[tauri::command]
-pub fn list_models(models: tauri::State<'_, Models>) -> ModelsInfo {
-    models.info()
+pub async fn list_models(app: tauri::AppHandle) -> Result<ModelsInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Models>().info())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn download_model(
-    app: tauri::AppHandle,
-    id: String,
-    models: tauri::State<'_, Models>,
-) -> Result<(), String> {
-    models.download(&app, &id)
+pub async fn download_model(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Models>().download(&app, &id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -941,12 +1152,10 @@ pub fn set_mobile_data(allowed: bool, models: tauri::State<'_, Models>) -> Resul
 }
 
 #[tauri::command]
-pub fn use_model(
-    app: tauri::AppHandle,
-    id: String,
-    models: tauri::State<'_, Models>,
-) -> Result<(), String> {
-    models.choose(&app, &id)
+pub async fn use_model(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Models>().choose(&app, &id))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Off the main thread: deleting the running model waits for an answer still using it.
@@ -1036,10 +1245,7 @@ mod tests {
 
     fn body() -> (Vec<u8>, String) {
         let body: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
-        let digest = Sha256::digest(&body)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let digest = hex_digest(&Sha256::digest(&body));
         (body, digest)
     }
 
@@ -1062,6 +1268,74 @@ mod tests {
             &mut |bytes| last = bytes,
         )
         .map(|()| last)
+    }
+
+    #[test]
+    fn split_gguf_requires_all_files_and_counts_resumable_progress() {
+        let dir = folder("shards");
+        let mut model = Config::built_in().unwrap().models["qwen4-35b-a3b"].clone();
+        model.sha256 = hex_digest(&Sha256::digest(b"one"));
+        model.shards[0].sha256 = hex_digest(&Sha256::digest(b"four"));
+        model.shards[1].sha256 = hex_digest(&Sha256::digest(b"three"));
+        model.size = 3;
+        model.shards[0].size = 4;
+        model.shards[1].size = 5;
+        let first = dir.join(&model.file);
+        let second = dir.join(&model.shards[0].file);
+        let third = dir.join(&model.shards[1].file);
+        fs::write(&first, b"one").unwrap();
+        fs::write(&second, b"four").unwrap();
+        let partial = partial_path(&third, &model.shards[1].sha256);
+        fs::write(&partial, b"ab").unwrap();
+        assert!(!model.installed_in(&dir));
+        assert_eq!(downloaded_bytes(&dir, &model), 9);
+        fs::rename(&partial, &third).unwrap();
+        assert!(!model.installed_in(&dir));
+        fs::write(&third, b"three").unwrap();
+        assert!(model.installed_in(&dir));
+        assert_eq!(downloaded_bytes(&dir, &model), 12);
+        fs::write(&partial, b"old").unwrap();
+        remove_model_files(&dir, &model).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn same_length_wrong_shard_is_not_an_installed_model() {
+        let dir = folder("stale-shard");
+        let mut e = Config::built_in().unwrap().models["qwen4-35b-a3b"].clone();
+        e.size = 3;
+        e.sha256 = hex_digest(&Sha256::digest(b"one"));
+        for (i, body) in [b"two", b"end"].into_iter().enumerate() {
+            e.shards[i].size = 3;
+            e.shards[i].sha256 = hex_digest(&Sha256::digest(body));
+        }
+        for ((name, _, _), bytes) in e.files().zip([b"one", b"old", b"end"]) {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        assert!(!e.installed_in(&dir));
+        assert_eq!(downloaded_bytes(&dir, &e), 6);
+        // Stop at the first required network access without contacting the repository.
+        let cancel = AtomicBool::new(false);
+        let completed = download_model_files(
+            &e,
+            &dir,
+            &cancel,
+            &|| {
+                cancel.store(true, Ordering::Relaxed);
+                true
+            },
+            &mut |_| {},
+            &mut |_| {},
+        );
+        assert!(matches!(completed, Err(DownloadError::Cancelled)));
+        let second = dir.join(&e.shards[0].file);
+        fs::write(&second, b"two").unwrap();
+        assert!(e.installed_in(&dir));
+        fs::write(&second, b"old").unwrap();
+        assert!(!e.installed_in(&dir));
+        remove_model_files(&dir, &e).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
@@ -1365,7 +1639,7 @@ mod tests {
     #[test]
     fn a_model_must_leave_room_to_run() {
         let config = Config::built_in().unwrap();
-        let size = |id: &str| config.models[id].size;
+        let size = |id: &str| config.models[id].total_size();
         let phone = |gb| Device::Mobile {
             memory: Some(gb * GB),
         };
@@ -1375,6 +1649,9 @@ mod tests {
         // The config's picks fit the devices it picks them for.
         assert!(fits(phone(8), size("qwen3.5-4b")));
         assert!(fits(phone(4), size("qwen3.5-2b")));
+        assert_eq!(size("qwen4-35b-a3b"), 32_897_838_496);
+        assert!(fits(computer(48), size("qwen4-35b-a3b")));
+        assert!(!fits(computer(32), size("qwen4-35b-a3b")));
         assert!(fits(computer(32), size("qwen3.8-27b")));
         assert!(!fits(phone(12), size("qwen3.8-27b")));
         assert!(!fits(phone(4), size("qwen3.5-4b")));

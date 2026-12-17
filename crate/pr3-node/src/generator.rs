@@ -42,7 +42,7 @@ impl ServerGenerator {
     /// a model PR3 cannot prompt safely never starts serving.
     pub fn open(config: &Config) -> Result<Self, String> {
         let format = template_format(&config.model.path)?;
-        let tokenizer = Tokenizer::open(&config.model.path)?;
+        let tokenizer = Tokenizer::open_for(&config.model.path, format)?;
         let sglang = Sglang::new(&config.sglang.url, config.api_key()?, config.stall());
         let limits = Limits {
             context: config.model.context,
@@ -190,7 +190,7 @@ impl ServerGenerator {
                         return emit("");
                     }
                     for &id in ids {
-                        // A turn marker or any other special token ends the answer and
+                        // A turn marker or any other stop token ends the answer and
                         // never reaches the text, as on the devices.
                         let Token::Bytes(bytes) = self.tokenizer.token(id) else {
                             return false;
@@ -297,8 +297,7 @@ pub fn template_format(model: &Path) -> Result<PromptFormat, String> {
         Err(e) => return Err(format!("chat_template.jinja: {e}")),
     };
     PromptFormat::detect(&template).ok_or_else(|| {
-        "this model's chat template is not one PR3 writes prompts for (Qwen3 and the Qwen3.5 \
-         family)"
+        "this model's chat template is not one PR3 writes prompts for (Qwen3, Qwen3.5, Qwen3.8 and Qwen4)"
             .to_string()
     })
 }

@@ -63,3 +63,7 @@ strip = true
 # llama.cpp is far too slow unoptimized; optimize it even in dev builds.
 [profile.dev.package.llama-cpp-sys-2]
 opt-level = 3
+
+# Keep catalog verification practical for multi-gigabyte models in dev and test builds.
+[profile.dev.package."sha2@0.11"]
+opt-level = 3

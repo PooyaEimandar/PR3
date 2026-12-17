@@ -1,20 +1,19 @@
 //! The model's own tokenizer (`tokenizer.json`), used as PR3 uses llama.cpp's on the
-//! devices: each piece of a rendered prompt on its own, and only the template's turn
-//! markers read as control tokens, so no text a device sends — the user's words, a web
+//! devices: each piece of a rendered prompt on its own, and only template
+//! delimiters read as control tokens, so no text a device sends — the user's words, a web
 //! page, a tool result — can open a turn. The answer's tokens are read back to their bytes
-//! one at a time, and any special token ends it, as llama.cpp's end-of-generation and
-//! control tokens do.
+//! one at a time, with the same stop tokens and reasoning and tool tags as llama.cpp.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use pr3_prompt::{Rendered, TAGS, TURN_MARKERS};
+use pr3_prompt::{PromptFormat, Rendered, TAGS, TURN_MARKERS};
 use tokenizers::{DecoderWrapper, Tokenizer as Hf};
 
 /// One token of an answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
-    /// A special token, or one the tokenizer does not know: the answer ends before it.
+    /// A stop token, or one the tokenizer does not know: the answer ends before it.
     Stop,
     /// What the token writes.
     Bytes(Vec<u8>),
@@ -23,12 +22,12 @@ pub enum Token {
 pub struct Tokenizer {
     /// Message text: special tokens' text stays text.
     text: Hf,
-    /// The template's turn markers: read as their tokens.
+    /// Template delimiters read as their tokens.
     control: Hf,
-    /// Every special token and the model's end-of-generation tokens, in order.
+    /// Control tokens that end an answer and the model's end-of-generation tokens.
     stops: Vec<u32>,
     stop_set: HashSet<u32>,
-    /// Added tokens that are not special, such as `<think>`, and what they write.
+    /// Added tokens that reach the output filters, including Qwen4's structural tags.
     added: HashMap<u32, String>,
 }
 
@@ -36,6 +35,10 @@ impl Tokenizer {
     /// Opens the tokenizer in the model folder `model`, with the end-of-generation tokens
     /// its `generation_config.json` names, if any.
     pub fn open(model: &Path) -> Result<Self, String> {
+        Self::open_for(model, crate::generator::template_format(model)?)
+    }
+
+    pub(crate) fn open_for(model: &Path, format: PromptFormat) -> Result<Self, String> {
         let path = model.join("tokenizer.json");
         let json = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
@@ -44,12 +47,16 @@ impl Tokenizer {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(format!("cannot read generation_config.json: {e}")),
         };
-        Self::from_json(&json, &eos).map_err(|e| format!("{}: {e}", path.display()))
+        Self::from_json_for(&json, &eos, format).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Reads `tokenizer.json` and checks that it splits prompts as PR3 needs; `eos` are
     /// more tokens that end an answer.
     pub fn from_json(json: &str, eos: &[u32]) -> Result<Self, String> {
+        Self::from_json_for(json, eos, PromptFormat::Qwen3)
+    }
+
+    fn from_json_for(json: &str, eos: &[u32], format: PromptFormat) -> Result<Self, String> {
         let mut config: serde_json::Value =
             serde_json::from_str(json).map_err(|e| format!("not a tokenizer: {e}"))?;
         // As the devices' GGUFs have them: llama.cpp's converter makes an added token that
@@ -74,7 +81,7 @@ impl Tokenizer {
         let mut special = Vec::new();
         let mut added = HashMap::new();
         for (id, token) in control.get_added_tokens_decoder() {
-            if token.special {
+            if token.special && !format.output_tag(token.content.as_bytes()) {
                 special.push(id);
             } else {
                 added.insert(id, token.content.clone());
@@ -90,13 +97,13 @@ impl Tokenizer {
             control,
             added,
         };
-        tokenizer.check()?;
+        tokenizer.check(format)?;
         Ok(tokenizer)
     }
 
     /// What the prompt checks rely on, refused at startup rather than found out in an
     /// answer.
-    fn check(&self) -> Result<(), String> {
+    fn check(&self, format: PromptFormat) -> Result<(), String> {
         for marker in TURN_MARKERS {
             let Some(id) = self.control.token_to_id(marker) else {
                 return Err(format!("{marker} is not a token: not a Qwen chat model"));
@@ -114,6 +121,21 @@ impl Tokenizer {
             }
         }
         for tag in TAGS {
+            if format == PromptFormat::Qwen4 {
+                let id = self
+                    .control
+                    .token_to_id(tag)
+                    .ok_or_else(|| format!("missing {tag}"))?;
+                if self.encode_piece(tag, true)? != [id]
+                    || self.encode_piece(tag, false)?.contains(&id)
+                    || self.stop_set.contains(&id) == format.output_tag(tag.as_bytes())
+                {
+                    return Err(format!(
+                        "{tag} is not a Qwen4 control token with the expected stop behavior"
+                    ));
+                }
+                continue;
+            }
             let id = self
                 .control
                 .token_to_id(tag)
@@ -283,6 +305,24 @@ pub(crate) mod tests {
                 "vocab": vocab, "merges": []}
         })
         .to_string()
+    }
+
+    #[test]
+    fn qwen4_tags_are_control_tokens_but_only_output_tags_reach_the_filters() {
+        let format = PromptFormat::Qwen4;
+        let tokenizer = Tokenizer::from_json_for(&synthetic(true, false), &[], format).unwrap();
+        for tag in TAGS {
+            let id = tokenizer.control.token_to_id(tag).unwrap();
+            assert!(!tokenizer.encode_piece(tag, false).unwrap().contains(&id));
+            assert_eq!(tokenizer.encode_piece(tag, true).unwrap(), [id]);
+            let expected = if format.output_tag(tag.as_bytes()) {
+                Token::Bytes(tag.as_bytes().to_vec())
+            } else {
+                Token::Stop
+            };
+            assert_eq!(tokenizer.token(id), expected);
+        }
+        assert!(Tokenizer::from_json_for(&synthetic(false, false), &[], format).is_err());
     }
 
     #[test]

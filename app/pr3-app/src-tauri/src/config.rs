@@ -113,7 +113,12 @@ impl Default for Tasks {
 #[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     pub desktop: String,
-    /// For computers with less than `desktop_min_memory_gb` of memory.
+    /// Optional intermediate tier for computers below desktop_min_memory_gb.
+    #[serde(default)]
+    pub desktop_medium: Option<String>,
+    #[serde(default)]
+    pub desktop_medium_min_memory_gb: f64,
+    /// The smallest desktop tier.
     #[serde(default)]
     pub desktop_small: Option<String>,
     #[serde(default)]
@@ -133,7 +138,7 @@ pub struct SpeechPack {
     pub projector: ModelEntry,
 }
 
-/// One pinned GGUF file and where it comes from: a Hugging Face repository at a fixed
+/// A GGUF and any additional shards from the same Hugging Face repository at a fixed
 /// revision. A download is kept only if it has exactly this size and SHA-256.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,14 +148,50 @@ pub struct ModelEntry {
     pub file: String,
     pub sha256: String,
     pub size: u64,
+    #[serde(default)]
+    pub shards: Vec<Shard>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shard {
+    pub file: String,
+    pub sha256: String,
+    pub size: u64,
 }
 
 impl ModelEntry {
+    pub fn files(&self) -> impl Iterator<Item = (&str, u64, &str)> {
+        std::iter::once((self.file.as_str(), self.size, self.sha256.as_str())).chain(
+            self.shards
+                .iter()
+                .map(|s| (s.file.as_str(), s.size, s.sha256.as_str())),
+        )
+    }
+
+    pub fn total_size(&self) -> u64 {
+        // check() rejects overflow before any entry can be selected.
+        self.files().map(|(_, size, _)| size).sum()
+    }
+
+    /// Cheap preflight only. The background loader verifies the pinned digests.
+    pub(crate) fn files_present(&self, dir: &Path) -> bool {
+        self.files().all(|(file, size, _)| {
+            dir.join(file)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == size)
+        })
+    }
+
     /// Where the file is downloaded from.
     pub fn url(&self) -> String {
+        self.file_url(&self.file)
+    }
+
+    pub fn file_url(&self, file: &str) -> String {
         format!(
-            "https://huggingface.co/{}/resolve/{}/{}",
-            self.repo, self.revision, self.file
+            "https://huggingface.co/{}/resolve/{}/{file}",
+            self.repo, self.revision
         )
     }
 
@@ -170,9 +211,43 @@ impl ModelEntry {
             && repo.len() == 2
             && repo.iter().all(|part| plain(part))
             && plain(&self.revision)
-            && self.sha256.len() == 64
-            && self.sha256.chars().all(|c| c.is_ascii_hexdigit())
-            && self.size > 0;
+            && self.files().all(|(file, size, sha)| {
+                plain(file)
+                    && size > 0
+                    && sha.len() == 64
+                    && sha.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            && self
+                .files()
+                .try_fold(0u64, |total, (_, size, _)| total.checked_add(size))
+                .is_some();
+        // llama.cpp infers sibling names from the first path. Never let it
+        // open a sibling missing from the pinned manifest.
+        let count = self.shards.len() + 1;
+        let stem = self.file.trim_end_matches(".gguf");
+        let split = stem.rsplit_once("-of-").and_then(|(head, n)| {
+            let (base, index) = head.rsplit_once('-')?;
+            (index.len() == 5
+                && n.len() == 5
+                && index.parse::<u32>().is_ok()
+                && n.parse::<u32>().is_ok())
+            .then_some(base)
+        });
+        if let Some(base) = split {
+            if count > 99999
+                || !self.files().enumerate().all(|(i, (file, _, _))| {
+                    file == format!("{base}-{:05}-of-{count:05}.gguf", i + 1)
+                })
+            {
+                return Err(format!(
+                    "[{table}] must list every numbered GGUF shard in order, starting at 00001"
+                ));
+            }
+        } else if count != 1 {
+            return Err(format!(
+                "[{table}] needs numbered GGUF file names for shards"
+            ));
+        }
         if fine {
             Ok(())
         } else {
@@ -253,12 +328,23 @@ impl Config {
         let choice = &config.model;
         let named = [&choice.desktop, &choice.mobile, &choice.mobile_small]
             .into_iter()
-            .chain(choice.desktop_small.as_ref());
+            .chain(choice.desktop_small.as_ref())
+            .chain(choice.desktop_medium.as_ref());
         for id in named {
             if !config.models.contains_key(id) {
                 return Err(format!(
                     "[model] names '{id}', which [models] does not list"
                 ));
+            }
+        }
+        if choice.desktop_medium.is_some()
+            && !(0.0..=choice.desktop_min_memory_gb).contains(&choice.desktop_medium_min_memory_gb)
+        {
+            return Err("invalid desktop memory thresholds".into());
+        }
+        for pack in config.speech.iter().chain(&config.call) {
+            if !pack.model.shards.is_empty() || !pack.projector.shards.is_empty() {
+                return Err("speech and call models require single files".into());
             }
         }
         for (id, entry) in &config.models {
@@ -281,15 +367,20 @@ impl Config {
         let choice = &self.model;
         let gb = |n: f64| n * 1024.0 * 1024.0 * 1024.0;
         let id = match device {
-            // A computer whose memory is unknown gets the large model.
-            Device::Desktop { memory } => match &choice.desktop_small {
-                Some(small)
-                    if memory.is_some_and(|m| (m as f64) < gb(choice.desktop_min_memory_gb)) =>
+            Device::Desktop { memory } => {
+                let medium = choice.desktop_medium.as_ref();
+                if memory.is_some_and(|m| m as f64 >= gb(choice.desktop_min_memory_gb)) {
+                    &choice.desktop
+                } else if let Some(id) = medium
+                    && memory.is_none_or(|m| m as f64 >= gb(choice.desktop_medium_min_memory_gb))
                 {
-                    small
+                    id
+                } else if memory.is_some() {
+                    choice.desktop_small.as_ref().unwrap_or(&choice.desktop)
+                } else {
+                    &choice.desktop
                 }
-                _ => &choice.desktop,
-            },
+            }
             // A phone whose memory is unknown gets the small one.
             Device::Mobile { memory } => {
                 if memory.is_some_and(|m| m as f64 >= gb(choice.mobile_min_memory_gb)) {
@@ -304,7 +395,7 @@ impl Config {
 }
 
 /// Physical memory in bytes, from the kernel.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 fn physical_memory() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find(|l| l.starts_with("MemTotal:"))?;
@@ -331,7 +422,23 @@ fn physical_memory() -> Option<u64> {
     (status == 0 && len == std::mem::size_of::<u64>()).then_some(bytes)
 }
 
-#[cfg(not(any(target_os = "android", target_vendor = "apple")))]
+#[cfg(target_os = "windows")]
+fn physical_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: status is writable and carries the size required by Win32.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys)
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "windows",
+    target_vendor = "apple"
+)))]
 fn physical_memory() -> Option<u64> {
     None
 }
@@ -356,7 +463,11 @@ mod tests {
         let desktop = |gb| Device::Desktop {
             memory: Some(gb * GB),
         };
-        assert_eq!(config.model_for(desktop(96)).unwrap().0, "qwen3.8-27b");
+        assert_eq!(config.model_for(desktop(96)).unwrap().0, "qwen4-35b-a3b");
+        assert_eq!(config.model_for(desktop(48)).unwrap().0, "qwen4-35b-a3b");
+        assert_eq!(config.model_for(desktop(47)).unwrap().0, "qwen3.8-27b");
+        assert_eq!(config.model_for(desktop(30)).unwrap().0, "qwen3.8-27b");
+        assert_eq!(config.model_for(desktop(29)).unwrap().0, "qwen3.5-4b");
         assert_eq!(config.model_for(desktop(16)).unwrap().0, "qwen3.5-4b");
         let phone = |gb| Device::Mobile {
             memory: Some(gb * GB),
@@ -480,8 +591,29 @@ mod tests {
     }
 
     #[test]
+    fn rejects_incomplete_or_unpinned_gguf_shards() {
+        let entry = &Config::built_in().unwrap().models["qwen4-35b-a3b"];
+        assert_eq!(entry.files().count(), 3);
+        let mut invalid = entry.clone();
+        invalid.shards.pop();
+        assert!(invalid.check("test").is_err());
+        let mut invalid = entry.clone();
+        invalid.shards.swap(0, 1);
+        assert!(invalid.check("test").is_err());
+        let mut invalid = entry.clone();
+        invalid.shards[1].sha256.clear();
+        assert!(invalid.check("test").is_err());
+        let mut invalid = entry.clone();
+        invalid.shards[0].size = u64::MAX;
+        assert!(invalid.check("test").is_err());
+        let mut invalid = entry.clone();
+        invalid.shards[0].file = "../other.gguf".into();
+        assert!(invalid.check("test").is_err());
+    }
+
+    #[test]
     fn unknown_model_id_is_rejected() {
-        let text = BUILT_IN.replace("desktop = \"qwen3.8-27b\"", "desktop = \"qwen9\"");
+        let text = BUILT_IN.replace("desktop = \"qwen4-35b-a3b\"", "desktop = \"qwen9\"");
         assert!(Config::parse(&text).unwrap_err().contains("qwen9"));
     }
 
@@ -489,12 +621,17 @@ mod tests {
     fn data_folder_override_wins_and_broken_one_is_ignored() {
         let dir = std::env::temp_dir().join(format!("pr3-config-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let text = BUILT_IN.replace("desktop = \"qwen3.8-27b\"", "desktop = \"qwen3.8-27b-q8\"");
+        let text = BUILT_IN.replace(
+            "desktop = \"qwen4-35b-a3b\"",
+            "desktop = \"qwen3.8-27b-q8\"",
+        );
         std::fs::write(dir.join(FILE_NAME), text).unwrap();
         let config = Config::load(Some(&dir)).unwrap();
         assert_eq!(
             config
-                .model_for(Device::Desktop { memory: None })
+                .model_for(Device::Desktop {
+                    memory: Some(96 * GB)
+                })
                 .unwrap()
                 .0,
             "qwen3.8-27b-q8"

@@ -8,11 +8,12 @@ use std::path::Path;
 
 use pr3_llamacpp::{ChatMessage, ChatRole, Engine, EngineConfig, PromptFormat, ToolDef};
 
-const MODELS: [&str; 4] = [
+const MODELS: [&str; 5] = [
     "Qwen3-0.6B-Q8_0.gguf",
     "Qwen3.5-2B-Q4_K_M.gguf",
     "Qwen3.5-4B-Q4_K_M.gguf",
     "Qwen3.8-27B-Q4_K_M.gguf",
+    "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
 ];
 
 fn calculator() -> ToolDef {
@@ -42,7 +43,9 @@ fn each_model_calls_a_tool_in_its_own_format() {
             ..EngineConfig::default()
         };
         let engine = Engine::load(&path, config).expect("model loads");
-        let expected = if engine.label().starts_with("Qwen3-") {
+        let expected = if engine.label().starts_with("Qwen4-") {
+            PromptFormat::Qwen4
+        } else if engine.label().starts_with("Qwen3-") {
             PromptFormat::Qwen3
         } else {
             PromptFormat::Qwen35 {
@@ -77,6 +80,25 @@ fn each_model_calls_a_tool_in_its_own_format() {
             "calls are hidden from the stream"
         );
         assert!(out.prompt_tokens > 0 && out.completion_tokens > 0);
+
+        if expected == PromptFormat::Qwen4 {
+            // Exercise the sampler and streaming filters together. The special
+            // reasoning tags must neither end the generation nor become visible.
+            let mut visible = String::new();
+            let out = engine
+                .chat_with_grammar_until(
+                    &messages,
+                    r#"root ::= "<think>checking</think>7006652""#,
+                    &mut |s| {
+                        visible.push_str(s);
+                        true
+                    },
+                )
+                .unwrap();
+            assert_eq!(out.text, "7006652");
+            assert_eq!(visible, out.text);
+            assert!(out.tool_calls.is_empty());
+        }
     }
 }
 

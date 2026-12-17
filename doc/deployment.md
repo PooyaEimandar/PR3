@@ -35,7 +35,7 @@ The core’s embedded-target checks cover compilation. An OEM deployment would a
 | Android | Tauri app, local GGUF inference and a paired computer | Physical-device acceptance for document research, latency and continuity |
 | iOS / iPadOS | Tauri app and simulator build | Physical-device release validation |
 | macOS | Tauri app, local GGUF inference and serving paired devices | Controlled-power benchmarks and recovery testing |
-| Windows / Linux | Desktop packages | Secure database-key adapters are required for persistent tasks. See [storage recovery](storage-recovery.md). |
+| Windows / Linux | Desktop packages | Requires Windows Credential Manager or a Linux desktop Secret Service with a persistent default keyring. See [storage recovery](storage-recovery.md). |
 | Browser | Standalone Wasm core, verified GGUF downloads, on-device chat, opt-in Tavily search, calculator and approval previews | Downloaded weights are cached per site. Reload clears messages, tool traces and the search credential. Native approvals and device pairing require additional host integrations. See [browser workspace](development.md#browser-workspace). |
 | Embedded hosts | Core portability checks | Host bindings, C client and platform integration are roadmap work. See the [milestones](roadmap.md). |
 

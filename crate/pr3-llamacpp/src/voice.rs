@@ -394,16 +394,23 @@ fn wants_current_facts(draft: &str) -> bool {
 /// facts, the news or the weather, go to the writer only when the model turns them
 /// down. Recognized in English only for now.
 fn asks_current_facts(heard: &str) -> bool {
+    asks_about_markets(heard)
+        || heard.split(|c: char| !c.is_alphanumeric()).any(|word| {
+            matches!(
+                word.to_lowercase().as_str(),
+                "forecast" | "forecasts" | "predict" | "prediction" | "predictions"
+            )
+        })
+}
+
+/// The market-specific subset of current-fact questions. A weather forecast
+/// should not receive the financial cautions when a search is unavailable.
+pub fn asks_about_markets(heard: &str) -> bool {
     let text = heard.to_lowercase();
     text.split(|c: char| !c.is_alphanumeric()).any(|word| {
         matches!(
             word,
-            "forecast"
-                | "forecasts"
-                | "predict"
-                | "prediction"
-                | "predictions"
-                | "price"
+            "price"
                 | "prices"
                 | "market"
                 | "markets"

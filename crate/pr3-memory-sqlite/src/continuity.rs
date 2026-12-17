@@ -31,8 +31,10 @@ CREATE TRIGGER continuity_task_erase AFTER DELETE ON tasks BEGIN
  UPDATE continuity_records SET payload=NULL, digest='' WHERE kind='task' AND local_id=old.id;
 END;
 ";
+const MAX_CHAT: usize = 4096;
+const TOO_LONG: &str = "This task exceeds the 4,096-entry sync limit. Its latest changes remain on this device. Other items can still sync.";
 const MAX_ITEM: usize = 192 * 1024;
-const TOO_LARGE: &str = "This item exceeds the 192 KiB sync limit. Its latest changes remain on this device; other items can still sync.";
+const TOO_LARGE: &str = "This item exceeds the 192 KiB sync limit. Its latest changes remain on this device. Other items can still sync.";
 const MAX_PAGE: usize = 512 * 1024;
 const MAX_CHANGES: usize = 64;
 pub const RECOVERY_UNKNOWN: &str = "Outcome unknown: the other device may have acted since the last sync. Review its results before continuing this recovered task.";
@@ -43,6 +45,16 @@ const REVIEW: &str = "Moved from another device. Review the conversation and ask
 enum Content {
     Memory(Memory),
     Task(StoredTask),
+}
+
+// Enforce both limits before handing off ownership or assigning a new sequence.
+// Otherwise a page rejected by the receiver blocks every later change.
+fn transfer_problem(payload: &str) -> Result<Option<&'static str>, MemoryError> {
+    if payload.len() > MAX_ITEM {
+        return Ok(Some(TOO_LARGE));
+    }
+    let content: Content = serde_json::from_str(payload).map_err(|e| fail(e.to_string()))?;
+    Ok(matches!(content, Content::Task(t) if t.chat.len() > MAX_CHAT).then_some(TOO_LONG))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,6 +73,65 @@ pub struct Item {
     pub owned: bool,
     pub deleted: bool,
     pub problem: Option<String>,
+}
+
+// A task transfer includes conversation and provenance, but memory records are
+// shared separately. Keep a tool boundary so the reply isn't treated as plain
+// chat, and never recreate a local memory action/card from a peer's IDs.
+fn redact_memory_tools(task: &mut StoredTask) {
+    for (_, said) in &mut task.chat {
+        if let crate::Said::Tool {
+            name,
+            arguments,
+            output,
+            ..
+        } = said
+            && matches!(
+                name.as_str(),
+                "recall" | "remember" | "save_memory" | "correct_memory" | "review_memory"
+            )
+        {
+            *name = "private_memory".into();
+            *arguments = "{}".into();
+            *output = "Memory details stay on the original device.".into();
+        }
+    }
+}
+
+// Old outboxes can include a pending ownership transfer. Its former owner
+// cannot recapture it from the live task, so filter the stored payload as well.
+fn safe_payload(payload: &str) -> Result<String, MemoryError> {
+    let mut content: Content = serde_json::from_str(payload).map_err(|e| fail(e.to_string()))?;
+    if let Content::Task(task) = &mut content {
+        redact_memory_tools(task);
+        task.summary = None;
+        return serde_json::to_string(&content).map_err(|e| fail(e.to_string()));
+    }
+    Ok(payload.into())
+}
+
+// Only the source device may resolve these document IDs locally. Preserve the
+// document prefix for provenance checks and restore local IDs on a return trip.
+fn scope_documents(task: &mut StoredTask, device: &str, sending: bool) {
+    let local = format!("document:origin:{device}:");
+    let direct = task.chat.iter_mut().filter_map(|(_, entry)| match entry {
+        crate::Said::Tool {
+            sources: Some(sources),
+            ..
+        } => Some(sources),
+        _ => None,
+    });
+    for source in task.inherited.iter_mut().chain(direct.flatten()) {
+        if sending {
+            if let Some(rest) = source.strip_prefix("document:")
+                && !rest.starts_with("origin:")
+            {
+                *source = format!("{local}{rest}");
+            }
+        } else if let Some(rest) = source.strip_prefix(&local) {
+            *source = format!("document:{rest}");
+        }
+    }
 }
 
 fn fail(s: impl Into<String>) -> MemoryError {
@@ -138,13 +209,28 @@ impl SqliteMemory {
             .collect::<Result<_, _>>()
             .map_err(error)?;
         for item in &mut info.items {
-            if item.owned
-                && !item.deleted
-                && self
-                    .content(&item.kind, item.id, Timestamp(0))?
-                    .is_some_and(|p| p.len() > MAX_ITEM)
-            {
-                item.problem = Some(TOO_LARGE.into());
+            if item.deleted {
+                continue;
+            }
+            if item.owned {
+                if let Some(payload) = self.content(&item.kind, item.id, Timestamp(0))? {
+                    item.problem = transfer_problem(&payload)?.map(str::to_owned);
+                }
+            } else if item.kind == "task" {
+                // An older sender could queue a move the peer would never accept.
+                let pending: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT payload FROM continuity_records WHERE kind='task' AND local_id=?1",
+                        [item.id],
+                        |r| r.get(0),
+                    )
+                    .map_err(error)?;
+                if let Some(payload) = pending
+                    && transfer_problem(&payload)?.is_some()
+                {
+                    item.problem = Some("This transfer exceeds the sync limit. Unpair and recover a separate copy on this device to keep the full conversation.".into());
+                }
             }
         }
         Ok(info)
@@ -253,6 +339,8 @@ impl SqliteMemory {
                 task.record.id = 0;
                 task.record.parent = None;
                 task.summary = None;
+                redact_memory_tools(&mut task);
+                scope_documents(&mut task, &self.identity()?, true);
                 Content::Task(task)
             }
             _ => return Err(fail("Unknown continuity item")),
@@ -277,8 +365,8 @@ impl SqliteMemory {
         let payload = self.content(kind, id, now)?.ok_or_else(|| {
             fail("Only an existing task or confirmed, non-sensitive memory can be shared.")
         })?;
-        if payload.len() > MAX_ITEM {
-            return Err(fail(TOO_LARGE));
+        if let Some(problem) = transfer_problem(&payload)? {
+            return Err(fail(problem));
         }
         if kind == "task" {
             let c: Content = serde_json::from_str(&payload).map_err(|e| fail(e.to_string()))?;
@@ -337,7 +425,9 @@ impl SqliteMemory {
         let me = self.identity()?;
         let records = self.records()?;
         for (mut c, id, digest, deleted) in records {
-            if deleted {
+            // Sequence zero reserves an auto-expired legacy replica's mapping.
+            // Wait for its owner to send the next revision or a real deletion.
+            if deleted || c.sequence == 0 {
                 continue;
             }
             // A local deletion is allowed on either device and wins over every version.
@@ -365,7 +455,9 @@ impl SqliteMemory {
             // A growing chat must not starve unrelated updates or tombstones.
             // Keep its previous replica and ownership unchanged; Info exposes the
             // per-item problem, and an explicit move still refuses this payload.
-            if payload.as_ref().is_some_and(|p| p.len() > MAX_ITEM) {
+            if let Some(payload) = &payload
+                && transfer_problem(payload)?.is_some()
+            {
                 continue;
             }
             let next_digest = payload.as_ref().map(|s| hash(s)).unwrap_or_default();
@@ -404,9 +496,19 @@ impl SqliteMemory {
     fn page(&self, after: u64) -> Result<Page, MemoryError> {
         let mut page = Page::default();
         let mut bytes = 0;
-        for (c, _, _, _) in self.records()? {
+        for (mut c, _, _, _) in self.records()? {
             if c.sequence <= after {
                 continue;
+            }
+            if c.kind == "task" {
+                c.payload = c.payload.as_deref().map(safe_payload).transpose()?;
+                // Skip legacy oversized moves without granting ownership back.
+                // A later explicit recovery/deletion gets a fresh sequence.
+                if let Some(payload) = &c.payload
+                    && transfer_problem(payload)?.is_some()
+                {
+                    continue;
+                }
             }
             let n = c.payload.as_ref().map_or(0, String::len) + 512;
             if bytes + n > MAX_PAGE || page.changes.len() == MAX_CHANGES {
@@ -524,6 +626,16 @@ impl SqliteMemory {
             if c.sequence <= cursor {
                 continue;
             }
+            // Apply the same projection to legacy incoming records and duplicate
+            // version comparisons so a redacted echo is idempotent.
+            let mut cleaned;
+            let c = if c.kind == "task" {
+                cleaned = c.clone();
+                cleaned.payload = c.payload.as_deref().map(safe_payload).transpose()?;
+                &cleaned
+            } else {
+                c
+            };
             let old:Option<(i64,String,u64,u64,bool,String)>=tx.query_row("SELECT local_id,owner,epoch,revision,deleted,kind FROM continuity_records WHERE gid=?1",[&c.id],|r|Ok((r.get(0)?,r.get(1)?,r.get::<_,i64>(2)? as u64,r.get::<_,i64>(3)? as u64,r.get(4)?,r.get(5)?))).optional().map_err(error)?;
             let mut install = true;
             let local = if let Some((id, owner, epoch, revision, deleted, kind)) = old {
@@ -541,6 +653,11 @@ impl SqliteMemory {
                                 |r| r.get(0),
                             )
                             .map_err(error)?;
+                        let saved = if c.kind == "task" {
+                            saved.as_deref().map(safe_payload).transpose()?
+                        } else {
+                            saved
+                        };
                         if c.owner != owner || c.payload != saved {
                             return Err(fail("Conflicting record version; no changes applied."));
                         }
@@ -561,16 +678,11 @@ impl SqliteMemory {
                 }
                 // Stable global ids map to independent local ids; collisions never
                 // overwrite a task or memory already on the receiving device.
-                let table = if c.kind == "memory" {
-                    "memories"
-                } else {
-                    "tasks"
-                };
                 // Task ids must remain nonnegative; reserve a distant safe JS-integer range.
                 if c.kind == "task" {
                     tx.query_row("SELECT MAX(4000000000000000, COALESCE((SELECT MAX(local_id)+1 FROM continuity_records WHERE kind='task'),0), COALESCE((SELECT MAX(id)+1 FROM tasks),0))",[],|r|r.get(0)).map_err(error)?
                 } else {
-                    tx.query_row(&format!("SELECT MAX(1,COALESCE((SELECT MAX(id)+1 FROM {table}),1),COALESCE((SELECT MAX(local_id)+1 FROM continuity_records WHERE kind='memory'),1))"),[],|r|r.get(0)).map_err(error)?
+                    crate::next_memory_id(&tx)?
                 }
             };
             if install {
@@ -630,7 +742,7 @@ fn validate(c: &Change, me: &str, peer: &str) -> Result<(), MemoryError> {
                     && m.status == Status::Confirmed
                     && m.provenance.privacy == Privacy::Personal
                     && !m.text.trim().is_empty() => {}
-            Content::Task(t) if c.kind == "task" && t.chat.len() <= 4096 => {}
+            Content::Task(t) if c.kind == "task" && t.chat.len() <= MAX_CHAT => {}
             _ => return Err(fail("Invalid shared content")),
         }
     }
@@ -685,12 +797,25 @@ fn install_content(
             tx.execute("INSERT INTO memories(id,text,normalized,status,source_id,principal,created_at,valid_at,confidence,privacy,consent,retain_until) VALUES(?1,?2,?3,'confirmed',?4,?5,?6,?7,?8,'personal','device_only',?9) ON CONFLICT(id) DO UPDATE SET text=excluded.text,normalized=excluded.normalized,status='confirmed',source_id=excluded.source_id,principal=excluded.principal,created_at=excluded.created_at,valid_at=excluded.valid_at,confidence=excluded.confidence,retain_until=excluded.retain_until,superseded_by=NULL,deleted_at=NULL",params![id,m.text,crate::normalize(&m.text),source,m.provenance.principal,crate::db_time(m.provenance.created_at)?,crate::db_time(m.provenance.valid_at)?,m.provenance.confidence.min(100),until]).map_err(error)?;
         }
         Content::Task(mut t) => {
+            let device: String = tx
+                .query_row("SELECT device FROM continuity_state WHERE id=1", [], |r| {
+                    r.get(0)
+                })
+                .map_err(error)?;
+            scope_documents(&mut t, &device, false);
             t.record.id = id as u64;
             t.record.parent = None;
             if matches!(t.record.state, TaskState::Working | TaskState::Waiting(_)) {
                 t.record.state = TaskState::Failed(REVIEW.into());
             }
             crate::task::upsert(tx, &t.record)?;
+            let inherited = serde_json::to_string(&t.inherited).map_err(|e| fail(e.to_string()))?;
+            let resume = c.owner == device && c.epoch > 0 && t.record.state == TaskState::Done;
+            tx.execute(
+                "UPDATE tasks SET inherited=?2, resume_after_move=?3 WHERE id=?1",
+                params![id, inherited, resume],
+            )
+            .map_err(error)?;
             for (at, said) in t.chat {
                 let (kind, text, tool, args, success, sources) = match said {
                     crate::Said::User(v) => ("user", v, None, None, None, None),
@@ -760,9 +885,8 @@ impl SqliteMemory {
                 .push((now, crate::Said::Failed(RECOVERY_UNKNOWN.into())));
         }
         let payload = serde_json::to_string(&content).map_err(|e| fail(e.to_string()))?;
-        if payload.len() > MAX_ITEM {
-            return Err(fail("Recovered task is too large to share"));
-        }
+        // The copy stays private. The recovery warning may take it beyond
+        // either wire limit, which is checked if the user later tries to share.
         let me = self.identity()?;
         let original = self
             .records()?
@@ -777,7 +901,7 @@ impl SqliteMemory {
         let next: i64 = if kind == "task" {
             tx.query_row("SELECT MAX(4000000000000000,COALESCE((SELECT MAX(id)+1 FROM tasks),0),COALESCE((SELECT MAX(local_id)+1 FROM continuity_records WHERE kind='task'),0))",[],|r|r.get(0)).map_err(error)?
         } else {
-            tx.query_row("SELECT MAX(COALESCE((SELECT MAX(id)+1 FROM memories),1),COALESCE((SELECT MAX(local_id)+1 FROM continuity_records WHERE kind='memory'),1))",[],|r|r.get(0)).map_err(error)?
+            crate::next_memory_id(&tx)?
         };
         let random: String = tx
             .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
@@ -839,6 +963,258 @@ mod tests {
         })
         .unwrap()
     }
+    #[test]
+    fn a_moved_task_recognizes_its_own_document_only_on_the_originating_device() {
+        let (mut phone, mut desktop) = pair();
+        let now = Timestamp(1);
+        let source = "document:1:1:shared-fingerprint";
+        phone
+            .save_task(&crate::TaskRecord {
+                id: 7,
+                title: "Original".into(),
+                state: TaskState::Done,
+                parent: None,
+                updated_at: now,
+            })
+            .unwrap();
+        let tool = crate::Said::Tool {
+            name: "search_documents".into(),
+            arguments: "{}".into(),
+            success: true,
+            output: "Result".into(),
+            sources: Some(vec![source.into()]),
+        };
+        phone.add_said(7, now, &tool).unwrap();
+        phone
+            .save_task(&crate::TaskRecord {
+                id: 8,
+                title: "Follow-up".into(),
+                state: TaskState::Done,
+                parent: Some(7),
+                updated_at: now,
+            })
+            .unwrap();
+        phone.add_said(8, now, &tool).unwrap();
+        phone.delete_task(7, now).unwrap();
+        phone.continuity_share("task", 8, true, now).unwrap();
+        exchange(&mut phone, &mut desktop);
+        let moved = desktop.tasks().unwrap().remove(0);
+        assert!(
+            matches!(&moved.chat[0].1, crate::Said::Tool { sources: Some(labels), .. }
+            if labels[0].starts_with("document:origin:") && *labels == moved.inherited)
+        );
+        desktop
+            .continuity_share("task", moved.record.id as i64, true, now)
+            .unwrap();
+        exchange(&mut phone, &mut desktop);
+        let returned = phone.tasks().unwrap().remove(0);
+        assert_eq!(returned.chat[0].1, tool);
+        assert_eq!(returned.inherited, [source]);
+    }
+
+    #[test]
+    fn old_queued_moves_and_echoes_never_transfer_memory_tool_contents() {
+        let (mut phone, mut desktop) = pair();
+        let now = Timestamp(1);
+        phone
+            .save_task(&crate::TaskRecord {
+                id: 3,
+                title: "Memory".into(),
+                state: TaskState::Done,
+                parent: None,
+                updated_at: now,
+            })
+            .unwrap();
+        for name in [
+            "recall",
+            "remember",
+            "save_memory",
+            "correct_memory",
+            "review_memory",
+        ] {
+            phone
+                .add_said(
+                    3,
+                    now,
+                    &crate::Said::Tool {
+                        name: name.into(),
+                        arguments: "private input".into(),
+                        success: true,
+                        output: "private output".into(),
+                        sources: None,
+                    },
+                )
+                .unwrap();
+        }
+        phone.continuity_share("task", 3, true, now).unwrap();
+        // An earlier version queued this move while offline. Capture cannot
+        // regenerate its payload because the peer already owns the task.
+        let mut task = phone.tasks().unwrap().remove(0);
+        task.record.id = 0;
+        let old = serde_json::to_string(&Content::Task(task)).unwrap();
+        phone
+            .conn
+            .execute(
+                "UPDATE continuity_records SET payload=?1, digest=?2",
+                params![old, hash(&old)],
+            )
+            .unwrap();
+        let outgoing = phone
+            .continuity_request(&desktop.identity().unwrap(), now)
+            .unwrap();
+        let sent = outgoing.page.changes[0].payload.as_deref().unwrap();
+        assert!(!sent.contains("private input") && !sent.contains("private output"));
+        exchange(&mut phone, &mut desktop);
+        let received = desktop.tasks().unwrap().remove(0);
+        assert_eq!(received.chat.len(), 5);
+        assert!(received.chat.iter().all(
+            |(_, said)| matches!(said, crate::Said::Tool { name, arguments, output, .. }
+            if name == "private_memory" && arguments == "{}" && !output.contains("private output"))
+        ));
+    }
+
+    fn legacy_database(version: usize) -> SqliteMemory {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for migration in &crate::MIGRATIONS[..version] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.pragma_update(None, "user_version", version as i64)
+            .unwrap();
+        SqliteMemory {
+            conn,
+            _storage_lock: None,
+        }
+    }
+
+    #[test]
+    fn upgrade_preserves_grandchild_provenance_after_ancestor_expiry() {
+        let mut db = legacy_database(16);
+        for id in 1..=3 {
+            db.save_task(&crate::TaskRecord {
+                id,
+                title: "Follow-up".into(),
+                state: TaskState::Done,
+                updated_at: Timestamp(id),
+                parent: (id > 1).then_some(id - 1),
+            })
+            .unwrap();
+        }
+        db.add_said(
+            1,
+            Timestamp(1),
+            &crate::Said::Tool {
+                name: "search_documents".into(),
+                arguments: "{}".into(),
+                success: true,
+                output: "private text".into(),
+                sources: Some(vec![
+                    "document:8:1:fingerprint".into(),
+                    "private.example".into(),
+                ]),
+            },
+        )
+        .unwrap();
+        let mut db = SqliteMemory::init(db.conn).unwrap();
+        assert_eq!(
+            db.erase_tasks_finished_before(Timestamp(3), Timestamp(10))
+                .unwrap(),
+            [1, 2]
+        );
+        let tasks = db.tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert!(
+            tasks[0]
+                .inherited
+                .contains(&"document:8:1:fingerprint".to_string())
+        );
+        assert!(tasks[0].inherited.contains(&"external".to_string()));
+        assert_eq!(tasks[0].inherited.len(), 2);
+    }
+
+    #[test]
+    fn upgrade_withdraws_only_automatic_offline_replica_deletions() {
+        for event in ["erased", "deleted"] {
+            let (mut owner, _) = pair();
+            let mut replica = legacy_database(16);
+            let (a, b) = identities();
+            replica.continuity_init(&b).unwrap();
+            replica.continuity_pairing(&[a]).unwrap();
+            let record = crate::TaskRecord {
+                id: 1,
+                title: "Plan".into(),
+                state: TaskState::Done,
+                updated_at: Timestamp(1),
+                parent: None,
+            };
+            owner.save_task(&record).unwrap();
+            owner
+                .continuity_share("task", 1, false, Timestamp(2))
+                .unwrap();
+            let request = owner.continuity_request(&b, Timestamp(3)).unwrap();
+            let change = &request.page.changes[0];
+            {
+                let tx = replica.conn.transaction().unwrap();
+                crate::task::upsert(&tx, &record).unwrap();
+                put(&tx, change, 1).unwrap();
+                crate::task::remove(&tx, 1, 4, event).unwrap();
+                tx.commit().unwrap();
+            }
+            // An old client could already have queued the deletion before going offline.
+            replica.capture(Timestamp(5)).unwrap();
+            let mut replica = SqliteMemory::init(replica.conn).unwrap();
+            owner
+                .add_said(1, Timestamp(6), &crate::Said::Reply("New work".into()))
+                .unwrap();
+            exchange(&mut owner, &mut replica);
+            if event == "erased" {
+                assert_eq!(
+                    owner.tasks().unwrap()[0].chat,
+                    replica.tasks().unwrap()[0].chat
+                );
+                assert_eq!(replica.tasks().unwrap()[0].record.id, 1);
+            } else {
+                assert!(owner.tasks().unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn upgrade_releases_a_local_memory_colliding_with_an_incoming_deletion() {
+        let (mut phone, _) = pair();
+        let mut desktop = legacy_database(15);
+        let (a, b) = identities();
+        desktop.continuity_init(&b).unwrap();
+        desktop.continuity_pairing(&[a]).unwrap();
+        let note = remember(&mut phone, "A remote note");
+        phone
+            .continuity_share("memory", note.0, false, Timestamp(2))
+            .unwrap();
+        phone.forget(note, Timestamp(3)).unwrap();
+        exchange(&mut phone, &mut desktop);
+        let local = remember(&mut desktop, "Unrelated local note");
+        assert_ne!(local.0, note.0);
+        // Recreate the conflicting v15 mapping without changing any text.
+        desktop
+            .conn
+            .execute(
+                "UPDATE continuity_records SET local_id=?1 WHERE deleted=1",
+                [local.0],
+            )
+            .unwrap();
+        let mut desktop = SqliteMemory::init(desktop.conn).unwrap();
+        let corrected = desktop
+            .correct(local, "Edited local note", Timestamp(4))
+            .unwrap();
+        exchange(&mut phone, &mut desktop);
+        assert_eq!(
+            desktop.get(corrected).unwrap().unwrap().text,
+            "Edited local note"
+        );
+        assert!(phone.recent(10, Timestamp(5)).unwrap().is_empty());
+        assert!(desktop.continuity_info().unwrap().items[0].deleted);
+    }
+
     #[test]
     fn selected_task_sources_cross_devices_without_restoring_pending_approval() {
         let (mut phone, mut desktop) = pair();
@@ -977,6 +1353,126 @@ mod tests {
         );
         drop(p);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn chat_entry_limit_preserves_the_last_good_copy_and_allows_explicit_delete() {
+        let (mut owner, mut replica) = pair();
+        owner
+            .save_task(&crate::TaskRecord {
+                id: 1,
+                title: "Short turns".into(),
+                parent: None,
+                state: TaskState::Done,
+                updated_at: Timestamp(1),
+            })
+            .unwrap();
+        owner
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+            INSERT INTO messages(task_id,at,kind,text) SELECT 1,i,'user','A' FROM n;",
+            )
+            .unwrap();
+        owner
+            .continuity_share("task", 1, false, Timestamp(5000))
+            .unwrap();
+        exchange(&mut owner, &mut replica);
+        owner
+            .add_said(1, Timestamp(5001), &crate::Said::User("One more".into()))
+            .unwrap();
+        assert!(
+            owner
+                .continuity_share("task", 1, true, Timestamp(5002))
+                .is_err()
+        );
+        owner.continuity_writable("task", 1).unwrap();
+        assert_eq!(
+            owner.continuity_info().unwrap().items[0].problem.as_deref(),
+            Some(TOO_LONG)
+        );
+        let note = remember(&mut owner, "Next item");
+        owner
+            .continuity_share("memory", note.0, false, Timestamp(5003))
+            .unwrap();
+        exchange(&mut owner, &mut replica);
+        let received = replica.tasks().unwrap();
+        assert_eq!(received[0].chat.len(), MAX_CHAT);
+        assert_eq!(
+            replica.recent(10, Timestamp(5004)).unwrap()[0].text,
+            "Next item"
+        );
+        replica
+            .delete_task(received[0].record.id, Timestamp(5005))
+            .unwrap();
+        exchange(&mut owner, &mut replica);
+        assert!(owner.tasks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_oversize_move_can_be_recovered_without_blocking_new_items() {
+        let (mut from, mut to) = pair();
+        from.save_task(&crate::TaskRecord {
+            id: 1,
+            title: "Legacy move".into(),
+            parent: None,
+            state: TaskState::Done,
+            updated_at: Timestamp(1),
+        })
+        .unwrap();
+        from.continuity_share("task", 1, true, Timestamp(2))
+            .unwrap();
+        from.conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4097)
+            INSERT INTO messages(task_id,at,kind,text) SELECT 1,i,'user','A' FROM n;",
+            )
+            .unwrap();
+        // Even when the queued transfer just fits the byte limit, recovery adds
+        // a required warning. That must not strand a private copy.
+        let bytes = from
+            .content("task", 1, Timestamp(5000))
+            .unwrap()
+            .unwrap()
+            .len();
+        from.conn
+            .execute(
+                "UPDATE messages SET text=text||?1 WHERE task_id=1 AND at=1",
+                ["a".repeat(MAX_ITEM - bytes)],
+            )
+            .unwrap();
+        let payload = from.content("task", 1, Timestamp(5000)).unwrap().unwrap();
+        assert_eq!(payload.len(), MAX_ITEM);
+        from.conn
+            .execute(
+                "UPDATE continuity_records SET payload=?1 WHERE kind='task'",
+                [payload],
+            )
+            .unwrap();
+        assert!(from.continuity_info().unwrap().items[0].problem.is_some());
+        let note = remember(&mut from, "Unrelated");
+        from.continuity_share("memory", note.0, false, Timestamp(5001))
+            .unwrap();
+        exchange(&mut from, &mut to);
+        assert_eq!(to.recent(10, Timestamp(5002)).unwrap()[0].text, "Unrelated");
+        assert!(to.tasks().unwrap().is_empty());
+        assert!(from.continuity_writable("task", 1).is_err());
+        from.continuity_pairing(&[]).unwrap();
+        let local = from.continuity_recover("task", 1, Timestamp(5003)).unwrap();
+        from.continuity_writable("task", local).unwrap();
+        let copy = from.tasks().unwrap().remove(0);
+        assert_eq!(copy.chat.len(), MAX_CHAT + 2);
+        assert_eq!(
+            copy.record.state,
+            TaskState::Failed(RECOVERY_UNKNOWN.into())
+        );
+        assert!(
+            from.content("task", local, Timestamp(5004))
+                .unwrap()
+                .unwrap()
+                .len()
+                > MAX_ITEM
+        );
     }
 
     #[test]

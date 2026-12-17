@@ -10,6 +10,7 @@
 #        script/fetch-model.sh tokenizer  Qwen3.5-4B's Hugging Face tokenizer and chat
 #                                         template, into model/qwen3.5-4b-tokenizer/, for
 #                                         pr3-node's tokenizer parity test
+#        script/fetch-model.sh tokenizer4 Qwen4-35B-A3B tokenizer for the same test
 #        script/fetch-model.sh --list     every model the config knows
 # PR3_MODELS_DIR overrides the destination folder.
 set -euo pipefail
@@ -44,9 +45,18 @@ packs["tokenizer"] = ({
     "template": {**qwen, "file": "chat_template.jinja", "size": 7756,
         "sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715"},
 }, "qwen3.5-4b-tokenizer")
+qwen4 = {"repo": "Qwen/Qwen4-35B-A3B", "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+         "subdir": "tokenizer-compat/"}
+packs["tokenizer4"] = ({
+    "tokenizer": {**qwen4, "file": "tokenizer.json", "size": 13305274,
+        "sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"},
+    "template": {**qwen4, "file": "chat_template.jinja", "size": 11897,
+        "sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"},
+}, "qwen4-35b-a3b-tokenizer")
 if args == ["--list"]:
     for id, m in known.items():
-        print(f"{id:16} {m['file']:28} {m['size'] / 1e9:6.2f} GB  {m['repo']}", file=sys.stderr)
+        size = m["size"] + sum(s["size"] for s in m.get("shards", []))
+        print(f"{id:16} {m['file']:36} {size / 1e9:6.2f} GB  {m['repo']}", file=sys.stderr)
     for name, (pack, _) in packs.items():
         size = sum(m["size"] for m in pack.values())
         parts = " and ".join(pack)
@@ -57,17 +67,20 @@ if args:
     ids = args
 else:
     selected = config["model"]
-    ids = list(dict.fromkeys(selected[k] for k in ("desktop", "desktop_small", "mobile", "mobile_small") if k in selected))
+    ids = list(dict.fromkeys(selected[k] for k in ("desktop", "desktop_medium", "desktop_small", "mobile", "mobile_small") if k in selected))
 for id in ids:
     if id in packs:
         pack, folder = packs[id]
         for m in pack.values():
-            print(id, m["repo"], m["revision"], m["file"], m["sha256"], m["size"], folder)
+            print(id, m["repo"], m["revision"], m["file"], m["sha256"], m["size"], folder, m.get("subdir", ""))
         continue
     if id not in known:
         sys.exit(f"unknown model '{id}'; see script/fetch-model.sh --list")
     m = known[id]
-    print(id, m["repo"], m["revision"], m["file"], m["sha256"], m["size"], ".")
+    # Publish the entry point last so an interrupted fetch cannot leave
+    # a new split model looking ready to a file-based client.
+    for part in [*m.get("shards", []), m]:
+        print(id, m["repo"], m["revision"], part["file"], part["sha256"], part["size"], ".")
 EOF
 }
 
@@ -75,7 +88,7 @@ listing="$(models "$@")"
 [ -z "$listing" ] && exit 0
 mkdir -p "$DEST_DIR"
 
-while read -r id repo revision file sha256 size folder; do
+while read -r id repo revision file sha256 size folder subdir; do
   mkdir -p "$DEST_DIR/$folder"
   dest="$DEST_DIR/$folder/$file"
   if [ -f "$dest" ] && echo "$sha256  $dest" | shasum -a 256 -c --status -; then
@@ -86,7 +99,7 @@ while read -r id repo revision file sha256 size folder; do
   partial="$dest.$sha256.partial"
   echo "$id: downloading $file ($((size / 1000000)) MB) from $repo@${revision:0:7}"
   curl -fL --retry 3 -C - -o "$partial" \
-    "https://huggingface.co/$repo/resolve/$revision/$file"
+    "https://huggingface.co/$repo/resolve/$revision/$subdir$file"
   if ! echo "$sha256  $partial" | shasum -a 256 -c -; then
     rm -f "$partial"
     echo "$id: checksum mismatch; the partial download was removed, run again" >&2

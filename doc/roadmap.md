@@ -37,7 +37,7 @@ Email and contacts are **retired from the shipped app**: no address-book permiss
 | Matched OpenJarvis comparison | [Recorded comparisons and their scope](openjarvis-parity.md#measured-results) | Compare native retrieval on fresh questions and repeat latency measurements under controlled power |
 | Memory and task continuity | Capture/correction, explicit New task, restart recovery, Stop/retry, ownership, tombstones and paired-device transport | Physical Android↔computer acceptance, key/replacement-device recovery, interrupted transfer and deletion convergence. Imported document bytes are device-local; source inspection on another device requires the identical source snapshot there |
 | Trustworthy results | Recorded memory outcomes; document answers consist of quotations verified against a live source; fabricated/stale quotations fail closed; existing action recovery remains non-executing | Measure usefulness and latency of buffered answers; semantic relevance and completeness of selected quotations; broader multilingual requests |
-| Security and release | Encrypted storage/recovery on Apple/Android; core policy/approval regressions; native UI workflow tests; historical benchmark evidence retained | Windows/Linux key custody, independent review, release signing/hardening, refreshed full security evaluation on the document build |
+| Security and release | Encrypted storage/recovery on Apple/Android; core policy/approval regressions; native UI workflow tests; historical benchmark evidence retained | Windows/Linux platform acceptance and authenticated recovery-code display, independent review, release signing/hardening, refreshed full security evaluation on the document build |
 | Sustained usefulness | Trial design exists | Run the 30-day user-zero diary after Android acceptance: useful completed tasks, corrections, interruptions, time saved and failures. This is a user study, not a paid subscription trial |
 
 **Next implementation order**
@@ -113,7 +113,7 @@ Scope note: M1 was trimmed in v1.4 to fit five weeks. iOS prebuilts move to M4 (
 **Deliverables:** encrypted personal memory, provenance, limited cross-device synchronization, trace-based routing (including backend-class routing) and held-out evaluation.
 
 **Epics/issues:**
-- M3-E1: SQLCipher/keychain/keystore integration with key recovery design. **Partial:** Apple/Android database encryption, verified plaintext migration, locked-state handling and existing-database recovery codes are implemented. [Scope, acceptance and remaining gates](storage-recovery.md): physical-device validation, Windows/Linux key custody, portable backup/import and replacement-device recovery.
+- M3-E1 covers SQLCipher and OS credential storage. The app implements desktop and mobile database encryption, verified plaintext migration, locked-state handling and existing-database recovery. [Remaining acceptance work](storage-recovery.md) includes Windows and Linux platform validation and authenticated recovery-code display, physical-device validation, portable backup and replacement-device recovery.
 - M3-E2: append-only sync log, conflict reconciliation and tombstones.
 - M3-E3: trace evaluation, policy routing across platform/bundled/node, rollback and held-out test harness.
 - M3-E4: privacy egress tests, prompt-injection attacks, hostile-protocol-frame tests and redaction audit; Kani harnesses on the policy, capability and approval-receipt state machines (moved from M1, [Sec. 12](quality-gates.md#12-build-cicd--quality-gates)).

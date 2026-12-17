@@ -172,6 +172,113 @@ fn deletion_after_restart_erases_dependent_chats_and_preserves_unrelated_tasks()
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
+fn live_followup_keeps_research_evidence_even_without_a_tool_message() {
+    let db = Arc::new(Mutex::new(
+        pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+    ));
+    let doc = db
+        .lock()
+        .unwrap()
+        .import_document("permit.md", "The permit code is JN-371.")
+        .unwrap();
+    let host = setup(db.clone(), false);
+    let parent = {
+        let mut tasks = host.tasks().unwrap();
+        let (id, _) = tasks.begin("Find the permit", now());
+        // Research saves evidence before the tool result reaches the chat.
+        let mut library = db.lock().unwrap();
+        let p = library.search_documents("permit code").unwrap().remove(0);
+        library
+            .begin_research(id.0, "Find the permit", false)
+            .unwrap();
+        library
+            .save_research_sources(
+                id.0,
+                &[pr3_memory_sqlite::research::Evidence {
+                    source: p.source,
+                    title: p.name,
+                    location: "line 1".into(),
+                    text: p.text,
+                    captured_at: now().0,
+                    document: Some(doc.id),
+                }],
+            )
+            .unwrap();
+        drop(library);
+        tasks.end(id, Ok("JN-371".into()), now());
+        id
+    };
+    host.follow_up(parent).unwrap();
+    let child = {
+        let mut tasks = host.tasks().unwrap();
+        let (id, _) = tasks.begin("Repeat the code", now());
+        tasks.end(id, Ok("JN-371".into()), now());
+        id
+    };
+    host.delete_task(parent).unwrap();
+    assert!(host.tasks().unwrap().has_document_sources(child));
+    tauri::async_runtime::block_on(host.remove_document(&db, doc.id)).unwrap();
+    assert!(host.task(child).is_err());
+    assert!(db.lock().unwrap().tasks().unwrap().is_empty());
+}
+
+#[test]
+fn removing_a_document_cleans_followups_after_the_root_is_gone() {
+    for expired in [false, true] {
+        let db = Arc::new(Mutex::new(
+            pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+        ));
+        let doc = db
+            .lock()
+            .unwrap()
+            .import_document("permit.md", "The permit code is JN-371.")
+            .unwrap();
+        let host = setup(db.clone(), false);
+        assert!(ask(&host).0.contains("JN-371"));
+        let parent = SessionId(host.current_task().unwrap().unwrap().card.id);
+        host.follow_up(parent).unwrap();
+        let day = 86_400_000;
+        let start = now().0;
+        let child = {
+            let mut tasks = host.tasks().unwrap();
+            let later = Timestamp(start + 2 * day);
+            let (id, _) = tasks.begin("Repeat the code", later);
+            tasks.end(id, Ok("JN-371".into()), later);
+            let fold = tasks.fold(id, 0).unwrap();
+            assert!(tasks.summed_up(&fold, "The code is JN-371."));
+            id
+        };
+        if expired {
+            assert_eq!(
+                host.tasks()
+                    .unwrap()
+                    .erase_expired(Timestamp(start + 31 * day))
+                    .unwrap(),
+                [parent]
+            );
+        } else {
+            host.delete_task(parent).unwrap();
+        }
+        assert!(host.tasks().unwrap().read_untrusted(child));
+        drop(host);
+
+        let host = setup(db.clone(), false);
+        assert!(
+            host.tasks()
+                .unwrap()
+                .brief(child)
+                .unwrap()
+                .contains("JN-371")
+        );
+        assert!(host.tasks().unwrap().read_untrusted(child));
+        tauri::async_runtime::block_on(host.remove_document(&db, doc.id)).unwrap();
+        let db = db.lock().unwrap();
+        assert!(db.documents().unwrap().is_empty());
+        assert!(db.tasks().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn document_removal_is_refused_during_a_running_turn() {
     let db = Arc::new(Mutex::new(
         pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),

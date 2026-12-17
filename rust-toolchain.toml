@@ -2,7 +2,8 @@
 # full run on every target.
 [toolchain]
 channel = "1.99.0"
-components = ["rustfmt", "clippy"]
+# swift-rs uses llvm-objcopy to expose Swift entry points on Xcode 27.
+components = ["rustfmt", "clippy", "llvm-tools"]
 targets = [
     "aarch64-apple-ios",
     "aarch64-apple-ios-sim",

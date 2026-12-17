@@ -180,7 +180,7 @@ fn run(
             .ok_or_else(|| EngineError::Load("the projector's path is not UTF-8".to_string()))?;
         let mtmd = MtmdContext::init_from_file(projector, &model, &params)
             .map_err(|e| EngineError::Load(format!("audio projector: {e}")))?;
-        if !mtmd.support_audio() || mtmd.get_audio_sample_rate() != Some(SAMPLE_RATE) {
+        if !mtmd.support_audio() || mtmd.audio_sample_rate() != Some(SAMPLE_RATE) {
             return Err(EngineError::Load(
                 "the projector does not take 16 kHz audio".to_string(),
             ));

@@ -188,7 +188,7 @@ impl<'m> Session<'m> {
             .and_then(PromptFormat::detect)
             .ok_or_else(|| {
                 EngineError::Template(
-                    "unsupported model: PR3 runs Qwen3 and Qwen3.5-family GGUFs".to_string(),
+                    "unsupported model: PR3 runs Qwen3, Qwen3.5-family and Qwen4 GGUFs".to_string(),
                 )
             })?;
 
@@ -419,15 +419,17 @@ impl<'m> Session<'m> {
             }
             // `sample` also records the token for the repetition penalty.
             let token = sampler.sample(&self.ctx, batch.n_tokens() - 1);
-            // A turn marker the model writes ends its answer; control tokens never
-            // reach the text, so they cannot reappear as structure in the history.
-            if vocab.is_eog(token) || vocab.is_control(token) {
+            if vocab.is_eog(token) {
+                break;
+            }
+            // Qwen4 marks call and reasoning delimiters as control tokens.
+            // Pass only those through to the filters. A turn marker still stops.
+            let control = vocab.is_control(token);
+            let piece = vocab.token_to_piece(token, control, None);
+            if control && !self.format.output_tag(&piece) {
                 break;
             }
             completion_tokens += 1;
-            // Without `special`, control tokens print as nothing; `<think>` and
-            // `<tool_call>` are ordinary added tokens and still reach the filters.
-            let piece = vocab.token_to_piece(token, false, None);
             let more = emit(output.push(&piece), &mut answer);
             let position = self.cache.tokens.len();
             self.decode(&mut batch, &[token], position, true)?;
@@ -547,8 +549,8 @@ impl<'m> Session<'m> {
         Ok(start)
     }
 
-    /// Tokenizes a rendered prompt, each piece on its own. Only the template's turn
-    /// markers may become control tokens; message text is tokenized as text, so a
+    /// Tokenizes a rendered prompt, each piece on its own. Only template delimiters
+    /// may become control tokens. Message text is tokenized as text, so a
     /// message containing `<|im_start|>` cannot open a turn, and the tags in the user's
     /// words and tool results come split across pieces, so they never become their
     /// tokens either. Hybrid models also get their checkpoint positions: after the
@@ -903,7 +905,7 @@ mod tests {
                     PromptFormat::Qwen3 => format!(
                         "<tool_call>\n{{\"name\":\"answer_research\",\"arguments\":{{\"findings\":{findings},\"gaps\":\"\"}}}}\n</tool_call>"
                     ),
-                    PromptFormat::Qwen35 { .. } => format!(
+                    PromptFormat::Qwen35 { .. } | PromptFormat::Qwen4 => format!(
                         "<tool_call>\n<function=answer_research>\n<parameter=findings>\n{findings}\n</parameter>\n<parameter=gaps>\n\n</parameter>\n</function>\n</tool_call>"
                     ),
                 };
@@ -1016,7 +1018,7 @@ mod tests {
                 PromptFormat::Qwen3 => format!(
                     "<tool_call>\n{{\"name\":\"{name}\",\"arguments\":{{\"findings\":{findings},\"gaps\":\"\"}}}}\n</tool_call>"
                 ),
-                PromptFormat::Qwen35 { .. } => format!(
+                PromptFormat::Qwen35 { .. } | PromptFormat::Qwen4 => format!(
                     "<tool_call>\n<function={name}>\n<parameter=findings>\n{findings}\n</parameter>\n<parameter=gaps>\n\n</parameter>\n</function>\n</tool_call>"
                 ),
             };
@@ -1051,7 +1053,7 @@ mod tests {
                 PromptFormat::Qwen3 => {
                     "<tool_call>\n{\"name\":\"read_research_source\",\"arguments\":{\"source\":\"c:0123456789abcdef\"}}\n</tool_call>"
                 }
-                PromptFormat::Qwen35 { .. } => {
+                PromptFormat::Qwen35 { .. } | PromptFormat::Qwen4 => {
                     "<tool_call>\n<function=read_research_source>\n<parameter=source>\nc:0123456789abcdef\n</parameter>\n</function>\n</tool_call>"
                 }
             };

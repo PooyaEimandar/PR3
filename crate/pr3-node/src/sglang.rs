@@ -1,6 +1,6 @@
 //! SGLang's native HTTP API on this machine: `/generate` with the prompt as token ids,
 //! streamed, and `/abort_request` when a device stops. Only token ids are read from the
-//! stream: the node turns them into text itself, so a special token always ends an answer
+//! stream: the node turns them into text itself, so a stop token always ends an answer
 //! and never reaches it as text.
 
 use std::io::{BufRead, BufReader, Read};
@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 /// How often a quiet stream asks whether the device still wants the answer.
 pub const POLL: Duration = Duration::from_millis(250);
 /// The longest an error body is read and quoted.
-const ERROR_BYTES: u64 = 4_096;
+const ERROR_BYTES: usize = 4_096;
 
 pub struct Sglang {
     agent: ureq::Agent,
@@ -41,7 +41,7 @@ pub struct Request<'a> {
 pub struct Finish {
     /// Prompt tokens SGLang already had in its cache.
     pub cached_tokens: u32,
-    /// The caller stopped it; SGLang was asked to abort.
+    /// The caller stopped it. If generation was active we requested an abort.
     pub stopped: bool,
 }
 
@@ -55,6 +55,7 @@ enum Ids {
 }
 
 enum Event {
+    Stalled,
     Data(Value),
     Done,
     Failed(String),
@@ -68,6 +69,9 @@ impl Sglang {
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(5)))
             .timeout_recv_response(Some(stall))
+            // A total body deadline would interrupt a healthy long generation.
+            // Bound each idle read, including diagnostics and metadata responses.
+            .timeout_per_read(Some(stall))
             .no_delay(true)
             .build();
         Self {
@@ -93,7 +97,12 @@ impl Sglang {
 
     /// GETs `path` and reads its JSON.
     pub fn get(&self, path: &str) -> Result<Value, String> {
-        let mut request = self.agent.get(format!("{}{path}", self.url));
+        let mut request = self
+            .agent
+            .get(format!("{}{path}", self.url))
+            .config()
+            .timeout_recv_body(Some(self.stall))
+            .build();
         if let Some(key) = &self.api_key {
             request = request.header("authorization", format!("Bearer {key}"));
         }
@@ -106,7 +115,7 @@ impl Sglang {
             .with_config()
             .limit(1 << 20)
             .read_to_string()
-            .map_err(|e| format!("SGLang {path}: {e}"))?;
+            .map_err(|e| format!("SGLang {path}: {status}: {e}"))?;
         if !status.is_success() {
             return Err(format!("SGLang {path}: {status}: {}", message(&text)));
         }
@@ -146,25 +155,41 @@ impl Sglang {
         });
         let response = self.post("/generate", &body)?;
         let status = response.status();
-        if !status.is_success() {
-            let mut text = String::new();
-            let _ = response
-                .into_body()
-                .into_reader()
-                .take(ERROR_BYTES)
-                .read_to_string(&mut text);
-            return Err(format!(
-                "SGLang refused the request: {status}: {}",
-                message(&text)
-            ));
-        }
         let (events, received) = mpsc::channel();
         let reader = BufReader::new(response.into_body().into_reader());
-        // Reads the stream as it comes; ends with it, or at the first event no one takes.
+        let stall = self.stall;
+        let started = Instant::now();
         std::thread::Builder::new()
             .name("pr3-node-sglang".to_string())
-            .spawn(move || read_events(reader, &mut |event| events.send(event).is_ok()))
+            .spawn(move || {
+                if status.is_success() {
+                    read_events(reader, &mut |event| events.send(event).is_ok());
+                } else {
+                    let detail = error_detail(reader, started, stall);
+                    let _ = events.send(Event::Failed(detail));
+                }
+            })
             .map_err(|e| format!("cannot read SGLang's answer: {e}"))?;
+        if !status.is_success() {
+            // A rejected request needs no abort. Preserve its status even if the
+            // optional diagnostic trickles in below the socket's idle timeout.
+            let detail = loop {
+                let remaining = stall.saturating_sub(started.elapsed());
+                match received.recv_timeout(remaining.min(POLL)) {
+                    Ok(Event::Failed(text)) => break text,
+                    Err(RecvTimeoutError::Timeout) if started.elapsed() < stall => {
+                        if !on_ids(&[]) {
+                            return Ok(Finish {
+                                stopped: true,
+                                ..Finish::default()
+                            });
+                        }
+                    }
+                    _ => break "no reason given".into(),
+                }
+            };
+            return Err(format!("SGLang refused the request: {status}: {detail}"));
+        }
 
         let mut seen: Vec<u32> = Vec::new();
         let mut mode = Ids::Unknown;
@@ -195,6 +220,10 @@ impl Sglang {
             };
             heard = Instant::now();
             let chunk = match event {
+                Event::Stalled => {
+                    self.abort(&rid);
+                    return Err(format!("SGLang wrote nothing for {:?}", self.stall));
+                }
                 Event::Data(chunk) => chunk,
                 Event::Done => {
                     return Ok(Finish {
@@ -274,6 +303,11 @@ fn new_ids<'a>(
         *mode = match completion {
             Some(n) if n == seen.len() + chunk.len() => Ids::Incremental,
             Some(n) if n == chunk.len() && extends => Ids::Cumulative,
+            // Everything so far again, and nothing new, as an older SGLang's finishing
+            // chunk after a one-token answer: it adds nothing and decides nothing.
+            // Without a count it cannot be told from the same tokens streamed again, which
+            // it is taken for; SGLang counts every chunk.
+            Some(n) if n == seen.len() && chunk == seen => return Ok(&[]),
             Some(_) => return Err("SGLang's token counts do not add up".into()),
             None if extends => Ids::Cumulative,
             None => Ids::Incremental,
@@ -293,7 +327,18 @@ fn read_events(reader: impl BufRead, send: &mut dyn FnMut(Event) -> bool) {
         let line = match line {
             Ok(line) => line,
             Err(e) => {
-                send(Event::Failed(format!("SGLang's answer broke off: {e}")));
+                // The socket timeout may win the race with the polling loop.
+                // Both paths must cancel the generation on the server.
+                let timeout = e.kind() == std::io::ErrorKind::TimedOut
+                    || matches!(
+                        e.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()),
+                        Some(ureq::Error::Timeout(_))
+                    );
+                send(if timeout {
+                    Event::Stalled
+                } else {
+                    Event::Failed(format!("SGLang's answer broke off: {e}"))
+                });
                 return;
             }
         };
@@ -314,6 +359,19 @@ fn read_events(reader: impl BufRead, send: &mut dyn FnMut(Event) -> bool) {
             return;
         }
     }
+}
+
+// Limit the worker's lifetime too. A blocked read has its own socket timeout.
+fn error_detail(mut reader: impl Read, started: Instant, stall: Duration) -> String {
+    let mut bytes = [0; ERROR_BYTES];
+    let mut count = 0;
+    while count < bytes.len() && started.elapsed() < stall {
+        match reader.read(&mut bytes[count..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => count += n,
+        }
+    }
+    message(&String::from_utf8_lossy(&bytes[..count]))
 }
 
 /// What an error body says: its `message`, or the start of its text.
@@ -376,6 +434,23 @@ mod tests {
         // Without counts, a chunk that extends what came is taken as cumulative.
         let mut mode = Ids::Unknown;
         assert_eq!(new_ids(&mut mode, &[1], &[1, 2], None).unwrap(), [2]);
+        // Older SGLang finishing a one-token answer: the same id again, counted once.
+        let mut mode = Ids::Unknown;
+        let mut seen = Vec::new();
+        for (chunk, n) in [(&[42][..], 1), (&[42], 1)] {
+            let new = new_ids(&mut mode, &seen, chunk, Some(n)).unwrap().to_vec();
+            seen.extend(new);
+        }
+        assert_eq!((mode, seen), (Ids::Unknown, vec![42]));
+        // Without counts, the same tokens again are new ones: a run streamed one at a
+        // time keeps every token, the last included.
+        let mut mode = Ids::Unknown;
+        let mut seen = Vec::new();
+        for chunk in [&[7][..], &[7], &[7]] {
+            let new = new_ids(&mut mode, &seen, chunk, None).unwrap().to_vec();
+            seen.extend(new);
+        }
+        assert_eq!((mode, seen), (Ids::Incremental, vec![7, 7, 7]));
         let mut mode = Ids::Unknown;
         assert!(new_ids(&mut mode, &[1, 2], &[3], Some(9)).is_err());
         let mut mode = Ids::Cumulative;
@@ -390,6 +465,7 @@ mod tests {
             got.push(match event {
                 Event::Data(v) => v.to_string(),
                 Event::Done => "done".into(),
+                Event::Stalled => "stalled".into(),
                 Event::Failed(e) => e,
             });
             true
@@ -427,5 +503,104 @@ mod tests {
         let a = request_id().unwrap();
         assert!(a.starts_with("pr3-") && a.len() == 28);
         assert_ne!(a, request_id().unwrap());
+    }
+
+    #[test]
+    fn stalled_error_body_respects_the_stall_setting() {
+        delayed_error_body(Diagnostic::Silent);
+    }
+
+    #[test]
+    fn slow_error_body_cannot_extend_the_deadline_with_single_bytes() {
+        delayed_error_body(Diagnostic::Trickle);
+    }
+
+    #[test]
+    fn a_rejected_request_can_be_cancelled_while_waiting_for_details() {
+        delayed_error_body(Diagnostic::Cancel);
+    }
+
+    #[test]
+    fn stalled_metadata_body_respects_the_stall_setting() {
+        delayed_error_body(Diagnostic::Metadata);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Diagnostic {
+        Silent,
+        Trickle,
+        Cancel,
+        Metadata,
+    }
+
+    fn delayed_error_body(case: Diagnostic) {
+        use std::{io::Write, net::TcpListener, thread};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = BufReader::new(&stream);
+            let mut line = String::new();
+            let mut len = 0;
+            loop {
+                line.clear();
+                if header.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length: ") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            header.read_exact(&mut vec![0; len]).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            if matches!(case, Diagnostic::Trickle) {
+                for _ in 0..20 {
+                    if stream.write_all(b".").is_err() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            } else {
+                thread::sleep(Duration::from_millis(1100));
+            }
+        });
+        let cancel = matches!(case, Diagnostic::Cancel);
+        let stall = if cancel {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(150)
+        };
+        let client = Sglang::new(&url, None, stall);
+        let now = Instant::now();
+        if matches!(case, Diagnostic::Metadata) {
+            assert!(client.get("/get_model_info").unwrap_err().contains("503"));
+        } else {
+            let result = client.generate(
+                &Request {
+                    input_ids: &[1],
+                    max_new_tokens: 12,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 1,
+                    presence_penalty: 0.0,
+                    stop_token_ids: &[2],
+                    grammar: None,
+                },
+                &mut |_| !cancel,
+            );
+            if cancel {
+                assert!(result.unwrap().stopped);
+            } else {
+                assert!(result.unwrap_err().contains("503"));
+            }
+        }
+        let elapsed = now.elapsed();
+        server.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "generation waited for an unresponsive body well past its deadline"
+        );
     }
 }

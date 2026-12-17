@@ -38,7 +38,9 @@ and use one cell size for both drawing and taps: col = Math.floor(x / size), row
 draw each mark at its cell's center, col * size + size / 2. \
 Two players take turns on this device unless a computer player is asked for. \
 A tap on an empty cell places the current player's mark, then checks every winning line and a full board, and only then passes the turn. \
-When the game ends, set state.over and draw the result in large text that names the winner, such as 'X wins', or says 'Draw'. \
+When the game ends, set state.over and draw the result over the board in large text that names the winner, such as 'X wins', or says 'Draw'. \
+Keep every label and the full board inside the 360 by 360 canvas. The next tap anywhere must reset the game without placing a mark. \
+Use the pointerdown handler above for this and omit a separate restart button. \\
 Things that move by themselves move at a speed a person can follow: step moves them only once enough time has passed, \
 such as every 150 milliseconds for a snake (compare performance.now() with the time of the last move). \
 Phones have no keys, so steer by taps too: a tap left of, right of, above or below the center turns that way. \

@@ -40,6 +40,8 @@ pub const CALL_CLOSE: &str = "</tool_call>";
 pub(crate) enum Part {
     /// The template's own call syntax, whose tags are tokens.
     Template(String),
+    /// A template delimiter that must be encoded as a control token.
+    Control(&'static str),
     /// What the model wrote: its answer, a tool's name, an argument. It may quote a
     /// source, so the prompt never lets a tag in it become a token.
     Written(String),
@@ -54,6 +56,14 @@ impl Parts {
         match self.0.last_mut() {
             Some(Part::Template(last)) => last.push_str(text),
             _ => self.0.push(Part::Template(text.to_string())),
+        }
+    }
+
+    pub(crate) fn delimiter(&mut self, tag: &'static str, control: bool) {
+        if control {
+            self.0.push(Part::Control(tag));
+        } else {
+            self.template(tag);
         }
     }
 
@@ -81,6 +91,7 @@ impl Parts {
             .iter()
             .map(|p| match p {
                 Part::Template(t) | Part::Written(t) => t.as_str(),
+                Part::Control(tag) => *tag,
             })
             .collect()
     }

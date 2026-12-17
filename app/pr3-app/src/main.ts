@@ -22,7 +22,12 @@ function find<T extends Element>(selector: string, type: { new (): T; prototype:
 const log = find("#log", HTMLElement);
 // What a screen reader hears of the conversation: each finished line once, not the log
 // itself, which streaming and day lines change all the time.
-const announce = announcer(find("#announcer", HTMLElement), requestAnimationFrame);
+const announce = announcer(find("#announcer", HTMLElement), (run) => {
+  // A hidden WebView suspends animation frames. Flush the live region so
+  // old messages do not pile up and play together when the window returns.
+  if (document.hidden) queueMicrotask(run);
+  else requestAnimationFrame(run);
+});
 const form = find("#composer", HTMLFormElement);
 const input = find("#text", HTMLInputElement);
 const button = find("button[type=submit]", HTMLButtonElement, form);
@@ -1477,6 +1482,7 @@ async function sendInCall(current: Call): Promise<void> {
 
 // This build and the model answering (lib.rs's PlatformInfo).
 interface PlatformInfo {
+  theme: string | null;
   os: string;
   arch: string;
   /** A CI build's version, such as 2026.10.27.30184-dev+fd9a2875dc06; null for a local build. */
@@ -1487,7 +1493,17 @@ interface PlatformInfo {
 // Marks the page with its OS, for the insets and defaults that differ.
 function markPlatform(): void {
   invoke<PlatformInfo>("platform_info")
-    .then((p) => { document.body.classList.add(p.os); syncNativeTheme(); })
+    .then((p) => {
+      document.body.classList.add(p.os);
+      // A selection made while this request was in flight wins.
+      const saved = themes.find(option => option.value === p.theme);
+      if (!themeChanged && saved) {
+        saved.checked = true;
+        remember("pr3.theme", saved.value);
+        applyTheme();
+      }
+      syncNativeTheme();
+    })
     .catch((err) => show("error", String(err)));
 }
 
@@ -2137,6 +2153,9 @@ interface FilesStatus {
   bytes: number;
   waiting: boolean;
   error: string | null;
+  // A removal waits for the download it stopped to end; why one left files behind.
+  removing: boolean;
+  remove_error: string | null;
 }
 
 interface FilesProgress { bytes: number; size: number; done: boolean; waiting: boolean; error: string | null }
@@ -2152,18 +2171,26 @@ interface FilesView {
   remove: () => Promise<void>;
   refresh: (problem?: string) => Promise<void>;
   render: (problem?: string) => void;
+  // Whether it last showed a removal waiting for a stopped download; its buttons' labels.
+  wasRemoving?: boolean;
+  shownChoices?: string;
 }
 
 function renderFiles(view: FilesView, p: FilesStatus, problem?: string): void {
+  if (p.removing !== Boolean(view.wasRemoving)) {
+    announce(p.removing ? "Removing…" : p.remove_error ? "Not all removed." : "Removed.");
+    view.wasRemoving = p.removing;
+  }
   view.bar.hidden = !p.downloading;
   view.bar.max = p.size;
   view.bar.value = p.bytes;
-  if (p.installed) view.state.textContent = `On this device · ${amount(p.size)}`;
+  if (p.removing) view.state.textContent = "Removed; waiting for the stopped download to let go, which takes a while on a stalled connection…";
+  else if (p.installed) view.state.textContent = `On this device · ${amount(p.size)}`;
   else if (p.downloading && p.waiting) view.state.textContent = `Waiting for Wi-Fi · ${amount(p.bytes)} of ${amount(p.size)}. To go on now, allow mobile data under Models.`;
   else if (p.downloading) view.state.textContent = `Downloading · ${progressText(p.bytes, p.size)}`;
   else if (p.bytes > 0) view.state.textContent = `${amount(p.size)} · ${Math.floor((100 * p.bytes) / p.size)}% downloaded`;
   else view.state.textContent = `${amount(p.size)}, downloaded only when you ask`;
-  const error = problem ?? (p.error ? `Stopped: ${p.error}` : "");
+  const error = problem ?? (p.remove_error ? `Not all removed: ${p.remove_error}` : p.error ? `Stopped: ${p.error}` : "");
   view.error.textContent = error;
   view.error.hidden = !error;
   const act = (command: string) => () => {
@@ -2171,15 +2198,33 @@ function renderFiles(view: FilesView, p: FilesStatus, problem?: string): void {
       .then(() => view.refresh())
       .catch((err) => view.render(String(err)));
   };
-  if (p.installed) {
-    view.choices.replaceChildren(makeButton("Remove", () => void view.remove(), "secondary small"));
+  const remove = () => void view.remove();
+  // Settings hears when a removal is done, so it has none then.
+  const choices: [string, () => void, string][] = [];
+  if (p.removing) {
+    // None.
+  } else if (p.installed) {
+    choices.push(["Remove", remove, "secondary small"]);
   } else if (p.downloading) {
-    view.choices.replaceChildren(makeButton("Cancel", act(view.cancel), "secondary small"));
+    choices.push(["Cancel", act(view.cancel), "secondary small"]);
   } else {
-    const label = p.error ? "Try again" : p.bytes > 0 ? "Resume" : "Download";
-    view.choices.replaceChildren(makeButton(label, act(view.download), "small"));
-    if (p.bytes > 0) {
-      view.choices.append(makeButton("Discard download", () => void view.remove(), "secondary small"));
+    choices.push([p.error ? "Try again" : p.bytes > 0 ? "Resume" : "Download", act(view.download), "small"]);
+    if (p.remove_error) choices.push(["Remove", remove, "secondary small"]);
+    else if (p.bytes > 0) choices.push(["Discard download", remove, "secondary small"]);
+  }
+  // Replaced only when they change, as progress renders this several times a second:
+  // focus on one then moves to what replaces it.
+  const shown = choices.map(([label]) => label).join("\n");
+  if (shown === view.shownChoices) return;
+  view.shownChoices = shown;
+  const hadFocus = view.choices.contains(document.activeElement);
+  view.choices.replaceChildren(...choices.map(([label, run, kind]) => makeButton(label, run, kind)));
+  if (hadFocus) {
+    const next = view.choices.querySelector("button");
+    if (next) next.focus();
+    else {
+      view.state.tabIndex = -1;
+      view.state.focus();
     }
   }
 }
@@ -2192,7 +2237,8 @@ function followFiles(event: string, status: () => FilesStatus | null, set: (p: F
       return;
     }
     const current = status();
-    if (!current) return;
+    // One that arrives after a removal began, as events and replies are not ordered.
+    if (!current || current.removing) return;
     set({ ...current, downloading: true, bytes: p.bytes, waiting: p.waiting, error: null });
     render();
   });
@@ -2216,10 +2262,13 @@ const packView: FilesView = {
   remove: async () => {
     const partial = packStatus && !packStatus.installed ? packStatus : null;
     const size = packStatus ? ` (${amount(packStatus.size)})` : "";
-    const description = partial
-      ? `This frees ${amount(partial.bytes)} used by the unfinished speech pack download.`
-      : `This removes PR3's speech pack${size} from this device. Talking in languages only it hears stops working until you download it again.`;
-    if (!(await confirmItemRemoval(partial ? "Discard the partial download?" : "Remove the speech pack?", description, partial ? "Discard" : "Remove"))) return;
+    const description = partial?.remove_error
+      ? `The last removal left some of the speech pack's files: ${partial.remove_error}. PR3 tries to delete them again.`
+      : partial
+        ? `This frees ${amount(partial.bytes)} used by the unfinished speech pack download.`
+        : `This removes PR3's speech pack${size} from this device. Talking in languages only it hears stops working until you download it again.`;
+    const title = partial?.remove_error ? "Try removing it again?" : partial ? "Discard the partial download?" : "Remove the speech pack?";
+    if (!(await confirmItemRemoval(title, description, partial && !partial.remove_error ? "Discard" : "Remove"))) return;
     let problem: string | undefined;
     try {
       await invoke("remove_speech_pack");
@@ -2295,10 +2344,13 @@ const callsView: FilesView = {
   remove: async () => {
     const partial = callStatus && !callStatus.installed ? callStatus : null;
     const size = callStatus ? ` (${amount(callStatus.size)})` : "";
-    const description = partial
-      ? `This frees ${amount(partial.bytes)} used by the unfinished call model download.`
-      : `This removes the call model${size} from this device. Calls stop working until you download it again; the microphone button still works.`;
-    if (!(await confirmItemRemoval(partial ? "Discard the partial download?" : "Remove the call model?", description, partial ? "Discard" : "Remove"))) return;
+    const description = partial?.remove_error
+      ? `The last removal left some of the call model's files: ${partial.remove_error}. PR3 tries to delete them again.`
+      : partial
+        ? `This frees ${amount(partial.bytes)} used by the unfinished call model download.`
+        : `This removes the call model${size} from this device. Calls stop working until you download it again; the microphone button still works.`;
+    const title = partial?.remove_error ? "Try removing it again?" : partial ? "Discard the partial download?" : "Remove the call model?";
+    if (!(await confirmItemRemoval(title, description, partial && !partial.remove_error ? "Discard" : "Remove"))) return;
     let problem: string | undefined;
     try {
       await endVoiceCall();
@@ -2443,6 +2495,8 @@ async function startVoiceCall(): Promise<void> {
   };
   voiceCall = current;
   callMute.disabled = true;
+  // Like Mute, only for a connected call: one still connecting has no audio to send.
+  callSpeaker.disabled = true;
   callMute.setAttribute("aria-pressed", "false");
   callSpeaker.setAttribute("aria-pressed", "false");
   callCaption.textContent = "";
@@ -2472,6 +2526,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       current.duplex = update.duplex;
       current.since = Date.now();
       callMute.disabled = false;
+      callSpeaker.disabled = false;
       current.timer = setInterval(() => renderCallTime(current), 1000);
       renderCallTime(current);
       announce(current.duplex ? "Connected. Talk any time, even over PR3." : "Connected. PR3 listens again once it has answered.");
@@ -2576,7 +2631,7 @@ callMute.addEventListener("click", async () => {
 });
 callSpeaker.addEventListener("click", async () => {
   const current = voiceCall;
-  if (!current) return;
+  if (!current || current.since === null || callSpeaker.disabled) return;
   const on = await invoke<boolean>("voice_call_loudspeaker", { on: !current.speaker }).catch(() => false);
   if (voiceCall !== current || !on) return;
   current.speaker = !current.speaker;
@@ -3112,12 +3167,18 @@ function syncNativeTheme(): void {
   void window.__TAURI__.app.setTheme(theme === "dark" ? "dark" : theme === "white" ? "light" : null)
     .catch(() => { /* The webview palette also works on desktops without theme support. */ });
 }
+// Use the webview cache for the first paint and upgrades from earlier versions.
+let themeChanged = false;
+let themeWrite = Promise.resolve();
 const savedTheme = themes.find(option => option.value === recall("pr3.theme"));
 if (savedTheme) savedTheme.checked = true;
 applyTheme();
 appearance.addEventListener("change", applyTheme);
 for (const option of themes) option.addEventListener("change", () => {
+  themeChanged = true;
   remember("pr3.theme", option.value);
+  themeWrite = themeWrite.then(() => invoke<void>("save_theme", { theme: option.value }))
+    .catch(() => { show("error", "Could not save the theme to the app data folder."); });
   applyTheme();
   syncNativeTheme();
 });
@@ -3156,7 +3217,7 @@ function openTab(name: Tab | null): void {
   else if (name === "storage") void renderStorage();
 }
 
-interface StorageInfo { encrypted: boolean; locked: boolean; problem: string | null }
+interface StorageInfo { encrypted: boolean; can_show_recovery_code: boolean; locked: boolean; problem: string | null }
 const recoveryDialog = find("#recovery-code-dialog", HTMLDialogElement);
 const recoveryText = find("#recovery-code", HTMLTextAreaElement);
 recoveryDialog.addEventListener("close", () => { recoveryText.value = ""; });
@@ -3171,7 +3232,7 @@ find("#storage-open", HTMLButtonElement).addEventListener("click", () => {
 async function refreshStorage(): Promise<StorageInfo> {
   let info: StorageInfo;
   try { info = await invoke<StorageInfo>("storage_info"); }
-  catch { info = { encrypted: false, locked: true, problem: "Storage status is unavailable. Close and reopen PR3 to retry." }; }
+  catch { info = { encrypted: false, can_show_recovery_code: false, locked: true, problem: "Storage status is unavailable. Close and reopen PR3 to retry." }; }
   storageLocked = info.locked;
   find("#storage-warning", HTMLElement).hidden = !info.locked;
   setBusy(answering);
@@ -3188,7 +3249,9 @@ async function renderStorage(): Promise<void> {
   pane.append(el("p", info.encrypted ? "Your saved memories and tasks are encrypted on this device." :
     info.locked ? "Your saved data is locked. It has not been reset or replaced." : "This test session uses synthetic data.", "meta"));
   if (info.problem) pane.append(el("p", info.problem, "error-text"));
-  if (info.encrypted) {
+  if (info.encrypted && !info.can_show_recovery_code) {
+    pane.append(el("p", "Keep access to your desktop keyring. Showing a recovery code requires device authentication, which is unavailable here.", "meta"));
+  } else if (info.encrypted) {
     const status = el("p", undefined, "meta");
     const showCode = makeButton("Show recovery code", () => {
       showCode.disabled = true;

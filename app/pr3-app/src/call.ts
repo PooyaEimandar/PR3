@@ -26,14 +26,16 @@ export function sentencesOf(text: string): string[] {
   return sentencesFrom(`${text}\n`, 0).sentences;
 }
 
-/** Where `reply` goes on past `said`, ignoring spacing; null if it says something else. */
+/** Where `reply` goes on past `said`, ignoring spacing; null if it says something else.
+ * Characters are compared whole: an emoji is two UTF-16 units, so matching unit by unit
+ * found every reply with one to say something else, and it was said again. */
 export function goesOnFrom(reply: string, said: string): number | null {
   let r = 0;
   for (const c of said) {
     if (/\s/.test(c)) continue;
     while (r < reply.length && /\s/.test(reply[r]!)) r++;
-    if (reply[r] !== c) return null;
-    r++;
+    if (!reply.startsWith(c, r)) return null;
+    r += c.length;
   }
   return r;
 }

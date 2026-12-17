@@ -22,6 +22,12 @@ test('the answer is said sentence by sentence as it streams, and the final reply
   assert.deepEqual(reply.stream('Calls work both ways. You can talk. Say goodbye. More. '), []);
 });
 
+test('a sentence with an emoji, said as it streamed, is not said again', () => {
+  const reply = new SpokenReply();
+  assert.deepEqual(reply.stream('Great news 🎉. The meeting'), ['Great news 🎉.']);
+  assert.deepEqual(reply.finish('Great news 🎉. The meeting moved to 3pm.'), ['The meeting moved to 3pm.']);
+});
+
 test('a final reply that says something else is said whole', () => {
   const reply = new SpokenReply();
   reply.stream('I have sent it. ');
@@ -59,6 +65,9 @@ test('a muted reply says nothing more', () => {
 test('spacing does not hide that the reply goes on from what was said', () => {
   assert.equal(goesOnFrom('A  b.\nC.', 'A b. '), 5);
   assert.equal(goesOnFrom('A c.', 'A b.'), null);
+  // An emoji is one character, two UTF-16 units.
+  assert.equal(goesOnFrom('Great news 🎉. Moved to 3pm.', 'Great news 🎉. '), 14);
+  assert.equal(goesOnFrom('Great news 🎊.', 'Great news 🎉.'), null);
 });
 
 test('PR3 hearing its own voice is not the user talking over it', () => {

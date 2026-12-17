@@ -74,6 +74,9 @@ struct Session {
     /// Those of them whose notes may not leave this device, such as what the user's memory
     /// holds (see [`Core::keep_notes_on_device`]).
     private: BTreeSet<u64>,
+    // A running turn still owns its calls. Invalidate these tools and its notes
+    // when the turn finishes, including on cancellation or failure.
+    pending_invalidation: Option<BTreeSet<String>>,
     /// The session's turn, kept in place from turn to turn with its buffers; after a turn
     /// ends, its trace stays here until the session's next message.
     turn: Turn,
@@ -99,6 +102,31 @@ impl Session {
             {
                 m.content.replace_range(..len, "");
             }
+        }
+    }
+
+    fn invalidate_context(&mut self, tools: &BTreeSet<String>) {
+        self.brief = None;
+        self.drop_notes();
+        // Match by call ID, since a round can interleave private and public
+        // tools. Keep call/result pairs and the provenance of unrelated tools.
+        let mut ids = BTreeSet::new();
+        let mut seq = self.history.front();
+        while let Some(message) = self.history.message_mut(seq) {
+            for call in &mut message.tool_calls {
+                if tools.contains(&call.name) {
+                    ids.insert(call.id.clone());
+                    call.arguments = "{}".into();
+                }
+            }
+            if message
+                .tool_call_id
+                .as_ref()
+                .is_some_and(|id| ids.contains(id))
+            {
+                message.content = "[Result cleared]".into();
+            }
+            seq += 1;
         }
     }
 
@@ -617,6 +645,23 @@ impl Core {
             .is_some_and(|s| !s.private.is_empty())
     }
 
+    /// Invalidate host-derived context, including briefs, notes and the data of
+    /// the named tools. Active turns clear it as soon as they finish. The user's
+    /// messages, replies and unrelated tool results stay in the conversation.
+    pub fn invalidate_context(&mut self, tools: &[&str]) {
+        let tools: BTreeSet<_> = tools.iter().map(|name| (*name).to_string()).collect();
+        for session in self.sessions.values_mut() {
+            if session.active {
+                session
+                    .pending_invalidation
+                    .get_or_insert_with(BTreeSet::new)
+                    .extend(tools.iter().cloned());
+            } else {
+                session.invalidate_context(&tools);
+            }
+        }
+    }
+
     /// Takes the host's notes (an utterance's `notes`) out of every earlier message in
     /// every session, as when a memory they may carry was forgotten or corrected. What
     /// the user and the model said stays, and so do tool results and where they came
@@ -1130,6 +1175,9 @@ impl Core {
         };
         s.turn.trace.finish(outcome, result, result_max, turns, at);
         s.turn.issued.clear();
+        if let Some(tools) = s.pending_invalidation.take() {
+            s.invalidate_context(&tools);
+        }
         self.retired = Some(session);
         self.out.push(match outcome {
             Outcome::Success => Out::Reply,
@@ -2362,6 +2410,56 @@ mod tests {
         let actions = core.step(answer(id, reply, &[], 40)).unwrap();
         assert!(matches!(actions[0], Action::Reply { .. }), "{actions:?}");
         call.clone()
+    }
+
+    #[test]
+    fn invalidating_a_running_session_survives_abort_and_keeps_unrelated_sources() {
+        let mut core = with_page_reader(Config::default());
+        read_a_page(&mut core, "A public answer.", "example.com");
+        core.register_tool(ToolSpec {
+            name: "lookup".into(),
+            description: "Read a note".into(),
+            parameters: r#"{"type":"object","properties":{"text":{"type":"string"}}}"#.into(),
+            requires_confirmation: false,
+            untrusted_output: false,
+            required_capabilities: Vec::new(),
+        })
+        .unwrap();
+        core.set_brief(S, Some("private brief")).unwrap();
+        let id = infer_id(&core.step(user("read my note")).unwrap());
+        let actions = core
+            .step(answer(
+                id,
+                "",
+                &[("lookup", r#"{"text":"private input"}"#)],
+                50,
+            ))
+            .unwrap();
+        let [Action::CallTool(call)] = actions.as_slice() else {
+            panic!("{actions:?}")
+        };
+        core.invalidate_context(&["lookup"]);
+        core.step(tool_done(&call.id, "private output")).unwrap();
+        core.step(Input::Abort {
+            session: S,
+            reason: "cancelled".into(),
+            at: Timestamp(60),
+        })
+        .unwrap();
+        assert_eq!(core.untrusted_sources(S), ["example.com"]);
+        let actions = core.step(user("continue")).unwrap();
+        let [Action::Infer(request)] = actions.as_slice() else {
+            panic!("{actions:?}")
+        };
+        for message in &request.messages {
+            assert!(!message.content.contains("private"));
+            assert!(
+                message
+                    .tool_calls
+                    .iter()
+                    .all(|c| !c.arguments.contains("private"))
+            );
+        }
     }
 
     #[test]

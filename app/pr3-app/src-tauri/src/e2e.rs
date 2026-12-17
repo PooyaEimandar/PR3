@@ -390,6 +390,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("E2E requires the runner's marked temporary directory".into());
     }
+    app.manage(crate::ThemeFile(Some(dir.clone())));
     let store = if dir.join(".encrypted-storage").exists() {
         crate::storage::open_fixture(app.handle(), &dir)
     } else {

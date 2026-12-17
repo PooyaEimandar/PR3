@@ -229,6 +229,15 @@ const MIGRATIONS: &[&str] = &[
     // memory panel can show which memories to audit. Older sources were typed.
     "ALTER TABLE sources ADD COLUMN spoken INTEGER NOT NULL DEFAULT 0;",
     research::FINDINGS_MIGRATION,
+    // v16: older clients could assign the ID of a deletion received before
+    // its payload to a new local memory. Keep the tombstone and its global ID,
+    // but release the unrelated memory's ID. Real memory IDs are positive.
+    "UPDATE continuity_records SET local_id = -local_id
+       WHERE kind='memory' AND deleted=1 AND local_id>0 AND EXISTS (
+         SELECT 1 FROM memories WHERE id=continuity_records.local_id AND deleted_at IS NULL
+       );",
+    // v17: preserve document dependencies and trust across parent deletion and moves.
+    task::ORIGINS_MIGRATION,
 ];
 
 const COLUMNS: &str = "m.id, m.text, m.status, m.principal, m.created_at, m.valid_at,
@@ -628,6 +637,18 @@ fn schema_version(conn: &Connection) -> Result<usize, MemoryError> {
     usize::try_from(version).map_err(|_| MemoryError(format!("bad schema version {version}")))
 }
 
+// Sync may reserve an ID without a memories row (a deletion or expired item).
+// Allocate within the same transaction for local, corrected and imported notes.
+fn next_memory_id(tx: &Transaction<'_>) -> Result<i64, MemoryError> {
+    tx.query_row(
+        "SELECT MAX(0, COALESCE((SELECT MAX(id) FROM memories), 0),
+            COALESCE((SELECT MAX(local_id) FROM continuity_records WHERE kind='memory'), 0)) + 1",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(error)
+}
+
 fn insert(
     tx: &Transaction<'_>,
     text: &str,
@@ -694,8 +715,8 @@ fn insert(
     };
     tx.execute(
         "INSERT INTO memories(text, normalized, status, source_id, principal, created_at,
-             valid_at, confidence, privacy, consent, retain_until, supersedes)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+             valid_at, confidence, privacy, consent, retain_until, supersedes, id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             text,
             normalized,
@@ -714,6 +735,7 @@ fn insert(
             },
             retain_until,
             supersedes.map(|s| s.0),
+            next_memory_id(tx)?,
         ],
     )
     .map_err(error)?;
@@ -911,7 +933,16 @@ mod tests {
             conn,
             _storage_lock: None,
         };
-        old.remember(proposed("The meeting is at 14:30.")).unwrap();
+        // The pre-continuity schema predates the shared memory ID allocator.
+        old.conn
+            .execute_batch(
+                "INSERT INTO sources(kind) VALUES ('user');
+             INSERT INTO memories(text, normalized, status, source_id, principal,
+                  created_at, valid_at, confidence, privacy, consent)
+             VALUES ('The meeting is at 14:30.', 'the meeting is at 14:30.', 'proposed',
+                     1, 'user', 1, 1, 100, 'personal', 'device_only');",
+            )
+            .unwrap();
         let mut task = TaskRecord {
             id: 1,
             title: "Email Alex".into(),
@@ -947,6 +978,8 @@ mod tests {
         // Current readers require the latest schema. State the legacy fixture's
         // expected contents without trying to read it before migration.
         let before = vec![StoredTask {
+            inherited: vec![],
+            resume_after_move: false,
             record: task.clone(),
             chat: vec![(NOW, Said::User("Email Alex the meeting time".into()))],
             summary: Some(Summary {

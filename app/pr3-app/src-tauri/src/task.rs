@@ -223,6 +223,8 @@ struct Task {
     id: SessionId,
     title: String,
     parent: Option<SessionId>,
+    inherited: Vec<String>,
+    resume_after_move: bool,
     updated_at: Timestamp,
     running: bool,
     cancel: Arc<AtomicBool>,
@@ -354,6 +356,8 @@ impl Tasks {
             record,
             chat,
             summary,
+            inherited,
+            resume_after_move,
         } in stored
         {
             let id = SessionId(record.id);
@@ -386,6 +390,8 @@ impl Tasks {
                 id,
                 title: record.title,
                 parent: record.parent.map(SessionId),
+                inherited,
+                resume_after_move,
                 updated_at: record.updated_at,
                 running: false,
                 cancel: Arc::new(AtomicBool::new(false)),
@@ -453,6 +459,8 @@ impl Tasks {
                     id,
                     title: clip(&one_line(text), TITLE_CHARS),
                     parent: self.follows.take(),
+                    inherited: Vec::new(),
+                    resume_after_move: false,
                     updated_at: now,
                     running: false,
                     cancel: Arc::new(AtomicBool::new(false)),
@@ -481,6 +489,7 @@ impl Tasks {
                 researching: self.store.researching(task.id),
             });
         if let Some(task) = self.get_mut(id) {
+            task.resume_after_move = false;
             task.running = true;
             task.cancel = Arc::new(AtomicBool::new(false));
             task.save_failed.set(false);
@@ -489,6 +498,20 @@ impl Tasks {
             task.updated_at = now;
         }
         self.save(id);
+        if opened.is_some()
+            && let Some(parent) = self.get(id).and_then(|task| task.parent)
+        {
+            let inherited = self
+                .store
+                .db
+                .as_ref()
+                .and_then(|db| db.lock().ok()?.task_inherited_sources(id.0).ok())
+                .or_else(|| self.get(parent).map(Task::inherited_context))
+                .unwrap_or_default();
+            if let Some(task) = self.get_mut(id) {
+                task.inherited = inherited;
+            }
+        }
         self.push(
             id,
             now,
@@ -734,24 +757,7 @@ impl Tasks {
     /// model in `id` or in a task it follows up. Its summary and the replies it keeps can
     /// carry that text after the result itself left what the model reads (docs RFC-002).
     pub fn read_untrusted(&self, id: SessionId) -> bool {
-        let mut task = self.get(id);
-        for _ in 0..=PARENTS {
-            let Some(t) = task else { return false };
-            // A result is recorded with sources exactly when its tool's output is untrusted.
-            if t.chat.iter().any(|(_, entry)| {
-                matches!(
-                    entry,
-                    Entry::Tool {
-                        sources: Some(_),
-                        ..
-                    }
-                )
-            }) {
-                return true;
-            }
-            task = t.parent.and_then(|parent| self.get(parent));
-        }
-        false
+        self.has_source_prefix(id, "")
     }
 
     /// What the model goes on from instead of a task's earlier chat (docs Sec. 4.8): the
@@ -1005,6 +1011,8 @@ impl Tasks {
             id,
             title: clip(&one_line(said.unwrap_or_default()), TITLE_CHARS),
             parent: None,
+            inherited: Vec::new(),
+            resume_after_move: false,
             updated_at,
             running: false,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1046,7 +1054,7 @@ impl Tasks {
         self.writable(id)?;
         self.idle()?;
         let task = self.view(id, now).ok_or(GONE)?;
-        if task.card.page == Page::Done {
+        if task.finished || task.card.page == Page::Done {
             return Err("This task is done; follow it up instead.".to_string());
         }
         let previous = self.set_aside(Some(id), None, now)?;
@@ -1318,9 +1326,15 @@ impl Tasks {
         let ids = self.tasks.iter().map(|t| t.id).collect();
         let current = self.current;
         let last = self.last_id;
+        // Skip the startup purge inside a sync edit without changing the live policy.
         let mut next = Self::load(store, u64::MAX, now)?;
+        next.keep_days = self.keep_days;
         next.last_id = next.last_id.max(last);
-        next.current = current.filter(|id| next.get(*id).is_some() && next.writable(*id).is_ok());
+        // The previous selection can have been finished by the other device.
+        next.current = current.filter(|id| {
+            next.get(*id).is_some_and(|t| t.ending != Ending::Finished)
+                && next.writable(*id).is_ok()
+        });
         *self = next;
         Ok(ids)
     }
@@ -1381,6 +1395,11 @@ impl Tasks {
             (Page::Todo, format!("Needs attention: {}", one_line(reason)))
         } else if task.ending != Ending::Finished && task.results().needs_review() {
             (Page::Todo, task.results().review_reason().to_string())
+        } else if task.resume_after_move && !current && task.ending == Ending::Answered {
+            (
+                Page::Todo,
+                "Moved here. Continue this conversation.".to_string(),
+            )
         } else if current {
             (Page::Doing, "In the conversation now".to_string())
         } else {
@@ -3351,3 +3370,6 @@ mod tests {
         assert_eq!(cards.iter().map(|c| c.id).collect::<Vec<_>>(), [two.0]);
     }
 }
+
+#[cfg(test)]
+mod continuity_tests;

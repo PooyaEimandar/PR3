@@ -29,7 +29,7 @@ interface TaskView extends TaskCard {
   save_error: string | null;
 }
 interface ReadResults {
-  platform_info: { model: string };
+  platform_info: { model: string; theme: string | null };
   current_task: TaskView | null;
   list_tasks: TaskCard[];
   list_memories: unknown[];
@@ -267,11 +267,15 @@ test('Settings keeps the theme choice and History reopens the live thread', { ti
   for (const theme of ['white', 'dark']) {
     await click(`#theme-picker input[value="${theme}"] + span`);
     assert.equal(await browser().$('html').getAttribute('data-palette'), theme);
+    await browser().waitUntil(async () => (await invoke('platform_info')).theme === theme);
   }
+  // Simulate losing the webview cache on process termination.
+  await browser().execute(() => localStorage.removeItem('pr3.theme'));
   await settings('documents');
   await textIncludes('#documents h2', 'Files');
   await stop(); await launch(); await settings('theme');
-  assert.equal(await browser().$('#theme-picker input[value=dark]').isSelected(), true);
+  await browser().waitUntil(async () => browser().$('#theme-picker input[value=dark]').isSelected());
+  assert.equal(await browser().$('html').getAttribute('data-palette'), 'dark');
   await click('#theme-picker input[value=system] + span');
   const systemDark = await browser().execute(() => matchMedia('(prefers-color-scheme: dark)').matches);
   assert.equal(await browser().$('html').getAttribute('data-palette'), systemDark ? 'dark' : 'white');

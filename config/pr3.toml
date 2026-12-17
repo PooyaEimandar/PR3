@@ -5,10 +5,12 @@
 
 # Which model each kind of device runs. Values are ids from [models] below.
 [model]
-desktop = "qwen3.8-27b"
-# Computers with less memory than this run `desktop_small` instead of `desktop`.
+desktop = "qwen4-35b-a3b"
+desktop_min_memory_gb = 48
+# Keep the smaller desktop model for machines below the Qwen4 threshold.
+desktop_medium = "qwen3.8-27b"
+desktop_medium_min_memory_gb = 30
 desktop_small = "qwen3.5-4b"
-desktop_min_memory_gb = 30
 mobile = "qwen3.5-4b"
 # Phones with less memory than this run `mobile_small` instead of `mobile`.
 mobile_small = "qwen3.5-2b"
@@ -22,7 +24,8 @@ enabled = false
 max_mb = 8
 
 # The user's tasks and their chats (docs Sec. 4.8), kept in memory.sqlite. A finished
-# task is erased keep_days after it last changed; unfinished ones stay until they finish.
+# task is erased keep_days after it last changed. Unfinished tasks stay until they finish.
+# For shared tasks the owner applies retention. Either device can explicitly delete.
 [tasks]
 keep_days = 30
 
@@ -84,7 +87,26 @@ size = 506842528
 # The models PR3 knows, each pinned to a repository revision and SHA-256 so a download
 # is exactly the file that was tested. script/fetch-model.sh downloads them into model/.
 
-# Desktop: the strongest open model that runs locally. Needs a Mac with 32 GB or more.
+# Desktop with 48 GiB or more. llama.cpp opens the first file and loads the
+# other two from the same directory. All three are required (32.90 GB).
+[models."qwen4-35b-a3b"]
+repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+revision = "3491e7cd686ae33d406931faf76db98fc6cb9c06"
+file = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+sha256 = "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+size = 10948032
+
+[[models."qwen4-35b-a3b".shards]]
+file = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf"
+sha256 = "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+size = 27989660224
+
+[[models."qwen4-35b-a3b".shards]]
+file = "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf"
+sha256 = "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+size = 4897230240
+
+# Medium desktops and an optional fallback for the larger model.
 [models."qwen3.8-27b"]
 repo = "ggml-org/Qwen3.8-27B-GGUF"
 revision = "a316ea527fde32c12487be7574e2db5ac2ad2a7e"

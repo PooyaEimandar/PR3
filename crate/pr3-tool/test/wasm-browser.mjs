@@ -14,7 +14,7 @@ test("real Web Workers replay the calculator corpus and solve a six-key maze", a
         assets.set(name, await readFile(new URL("../wasm/" + name, import.meta.url)));
     }
     const ui = new Map();
-    for (const name of ["tool-visual.js", "maze-visual.js", "particle-visual.js", "tool-visual.css", "key-maze.txt"]) {
+    for (const name of ["tool-visual.js", "canvas-app.js", "maze-visual.js", "particle-visual.js", "tool-visual.css", "key-maze.txt"]) {
         ui.set(name, await readFile(new URL("../../../app/pr3-app/ui/" + name, import.meta.url)));
     }
     const maze = new Map([["worker.js", assets.get("worker.js")]]);

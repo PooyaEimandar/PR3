@@ -5,7 +5,7 @@
 //! [`Engine::load`], [`Engine::chat`], [`Engine::chat_with_tools`] and
 //! [`Engine::read_ahead`] over PR3's own [`ChatMessage`] type — is deliberately small, so
 //! llama.cpp and binding upgrades stay inside this crate (docs Sec. 4.3, ADR-003). It runs
-//! the Qwen3 and Qwen3.5-family (3.5, 3.6, 3.8) GGUFs, recognising which from the model's
+//! Qwen3, Qwen3.5-family (3.5, 3.6, 3.8) and Qwen4 GGUFs, recognising which from the model's
 //! own chat template. It wraps the `llama-cpp-2` bindings and needs no `unsafe` itself, except in
 //! `voice`, behind its feature, which calls llama.cpp's speech generation for calls
 //! directly because the bindings do not wrap it yet.

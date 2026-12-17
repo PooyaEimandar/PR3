@@ -14,7 +14,7 @@ OpenJarvis offers the broader platform for running, connecting and evaluating ag
 | Work across devices | Pairing, foreground transfer of task ownership, selective memory sharing and deletion propagation are implemented. Imported source files stay on the originating device. Physical Android-to-computer document acceptance and replacement-device recovery remain open. | Desktop/server agents can be reached through browser and messaging channels. Upstream lists federated memory across devices as ongoing work. [Channels][channels] · [Roadmap][ojroad] |
 | Automation and extensions | Tasks support stop, retry and restart. Durable scheduled agents, a permission-scoped skills catalog, code tools and trace-driven optimization remain gaps. | Scheduled and continuous agents, reusable skills, coding agents, connectors, trace-based learning and energy telemetry. [Agents][agents] · [Skills][skills] · [Telemetry][telemetry] |
 
-Windows and Linux packages are available for PR3. Secure database-key custody currently works on Apple and Android. On Windows and Linux, the app blocks persistent task use until a secure key adapter is available. [Storage and recovery](storage-recovery.md)
+Windows and Linux packages use Windows Credential Manager and the Linux desktop Secret Service respectively. Both need a working OS credential store. See [storage and recovery](storage-recovery.md).
 
 ## Measured results
 

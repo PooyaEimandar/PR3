@@ -10,6 +10,51 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use crate::{SqliteMemory, db_time, error, unsigned};
 
+// Follow-ups can quote earlier sources long after an ancestor disappears.
+// Retain only document identities and trust markers, never the earlier text or URLs.
+// UNION deduplicates shared sources and terminates even for legacy parent cycles.
+pub(crate) const ORIGINS_MIGRATION: &str = "
+-- An older app may have erased a replica offline, before its next exchange.
+-- Preserve the ID mapping but withdraw the unsent deletion. Sequence zero is
+-- outside the journal and the next change from the owner can repopulate it.
+UPDATE continuity_records SET sequence=0, revision=0, deleted=0
+ WHERE kind='task' AND payload IS NULL
+   AND owner != (SELECT device FROM continuity_state WHERE id=1)
+   AND (deleted=0 OR sequence > (SELECT acknowledged FROM continuity_state WHERE id=1))
+   AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=continuity_records.local_id)
+   AND 'erased'=(SELECT event FROM task_events WHERE task_id=continuity_records.local_id
+                 ORDER BY id DESC LIMIT 1);
+ALTER TABLE tasks ADD COLUMN inherited TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE tasks ADD COLUMN resume_after_move INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX tasks_parent ON tasks(parent);
+CREATE VIEW task_direct_origins(task, source) AS
+    SELECT m.task_id, CASE
+        WHEN j.value GLOB 'document:*' THEN j.value
+        WHEN j.value GLOB 'research:*' THEN 'research:'
+        ELSE 'external' END
+    FROM messages m LEFT JOIN json_each(m.sources) j
+    WHERE m.kind='tool' AND (m.sources IS NOT NULL OR m.tool='read_web_page')
+    UNION ALL
+    SELECT task, source FROM research_sources WHERE document IS NOT NULL;
+WITH RECURSIVE inherited(task, source) AS (
+    SELECT t.id, o.source FROM tasks t JOIN task_direct_origins o ON t.parent=o.task
+    UNION
+    SELECT t.id, i.source FROM tasks t JOIN inherited i ON t.parent=i.task
+)
+UPDATE tasks SET inherited=(
+    SELECT json_group_array(source) FROM inherited WHERE task=tasks.id
+) WHERE parent IS NOT NULL;
+CREATE TRIGGER inherit_task_origins AFTER INSERT ON tasks WHEN new.parent IS NOT NULL BEGIN
+    UPDATE tasks SET inherited=(SELECT json_group_array(source) FROM (
+        SELECT source FROM task_direct_origins WHERE task=new.parent
+        UNION SELECT j.value FROM tasks p, json_each(p.inherited) j WHERE p.id=new.parent
+    )) WHERE id=new.id;
+END;
+CREATE TRIGGER clear_move_on_turn AFTER UPDATE OF state ON tasks WHEN old.resume_after_move=1 BEGIN
+    UPDATE tasks SET resume_after_move=0 WHERE id=new.id;
+END;
+";
+
 /// Where a stored task stands.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TaskState {
@@ -96,6 +141,12 @@ pub struct StoredTask {
     /// Oldest first.
     pub chat: Vec<(Timestamp, Said)>,
     pub summary: Option<Summary>,
+    /// Compact source identities inherited from an earlier task, surviving deletion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited: Vec<String>,
+    /// Local continuation affordance. Only the receiving device sets it.
+    #[serde(skip)]
+    pub resume_after_move: bool,
 }
 
 /// Local conversation navigation, separate from task state and never shared with
@@ -282,13 +333,27 @@ impl SqliteMemory {
         tx.commit().map_err(error)
     }
 
+    /// Read the origins captured at insertion, including research saved before
+    /// its tool result reached the chat. The live host uses the same set as reload.
+    pub fn task_inherited_sources(&self, task: u64) -> Result<Vec<String>, MemoryError> {
+        let json: String = self
+            .conn
+            .query_row(
+                "SELECT inherited FROM tasks WHERE id=?1",
+                [db_id(task)?],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        serde_json::from_str(&json).map_err(|e| MemoryError(e.to_string()))
+    }
+
     /// Every stored task with its chat, oldest first.
     pub fn tasks(&self) -> Result<Vec<StoredTask>, MemoryError> {
         let mut records = self
             .conn
             .prepare(
                 "SELECT id, title, parent, state, reason, waiting_tool, waiting_arguments,
-                     waiting_until, updated_at, summary, summarized
+                     waiting_until, updated_at, summary, summarized, inherited, resume_after_move
                  FROM tasks ORDER BY id",
             )
             .map_err(error)?;
@@ -298,7 +363,7 @@ impl SqliteMemory {
                 let summary = r
                     .get::<_, Option<String>>(9)?
                     .map(|text| Summary { text, steps });
-                Ok((record(r)?, summary))
+                Ok((record(r)?, summary, r.get::<_, String>(11)?, r.get(12)?))
             })
             .map_err(error)?
             .collect::<Result<Vec<_>, _>>()
@@ -312,7 +377,7 @@ impl SqliteMemory {
             .map_err(error)?;
         records
             .into_iter()
-            .map(|(record, summary)| {
+            .map(|(record, summary, inherited, resume_after_move)| {
                 let chat = chat
                     .query_map(params![db_id(record.id)?], said)
                     .map_err(error)?
@@ -322,6 +387,9 @@ impl SqliteMemory {
                     record,
                     chat,
                     summary,
+                    inherited: serde_json::from_str(&inherited)
+                        .map_err(|e| MemoryError(e.to_string()))?,
+                    resume_after_move,
                 })
             })
             .collect()
@@ -337,7 +405,9 @@ impl SqliteMemory {
 
     /// Erases the finished tasks - done, or expired - last changed before `before`,
     /// with their chats: how long finished tasks are kept. Unfinished ones stay until
-    /// they finish. Returns the ids erased.
+    /// they finish. Read-only replicas wait for the owner to age them out.
+    /// Otherwise a stale offline copy would broadcast a deletion on reconnect.
+    /// Explicit user deletion remains available on either device. Returns the ids erased.
     pub fn erase_tasks_finished_before(
         &mut self,
         before: Timestamp,
@@ -349,7 +419,12 @@ impl SqliteMemory {
             let mut statement = tx
                 .prepare(
                     "SELECT id FROM tasks
-                     WHERE state IN ('done', 'expired', 'finished') AND updated_at < ?1 ORDER BY id",
+                     WHERE state IN ('done', 'expired', 'finished') AND updated_at < ?1
+                     AND NOT EXISTS (
+                         SELECT 1 FROM continuity_records r JOIN continuity_state s ON s.id=1
+                         WHERE r.kind='task' AND r.local_id=tasks.id AND r.owner!=s.device
+                     )
+                     ORDER BY id",
                 )
                 .map_err(error)?;
             statement

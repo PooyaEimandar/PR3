@@ -14,10 +14,12 @@ PR3 is an open-source, privacy-first personal AI runtime that works **offline on
 ## Quick start
 
 ```bash
-script/fetch-model.sh               # the models config/pr3.toml selects
+script/fetch-model.sh qwen4-35b-a3b # 48 GiB+ desktop, 32.90 GB download
 cargo test --workspace
 cd app/pr3-app && npm ci && cargo tauri dev   # the macOS app
 ```
+
+For smaller computers, use `script/fetch-model.sh qwen3.8-27b` from 30 GiB or `script/fetch-model.sh qwen3.5-4b` below that. See [model selection](doc/development.md#models) for all device classes.
 
 In the browser, open **Settings → Models**, download a GGUF from the desktop and Android catalog, and choose **Use** to chat locally. You can also open an existing GGUF. To search from chat, set a Tavily key in **Settings → Web** and turn on **Web** under the globe beside the message field. [Run the browser app](doc/development.md#browser-workspace).
 
