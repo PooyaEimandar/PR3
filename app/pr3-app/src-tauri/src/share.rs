@@ -23,7 +23,11 @@ pub async fn files(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut dialog = rfd::AsyncFileDialog::new()
-        .set_title("Export task")
+        .set_title(if first.extension().is_some_and(|e| e == "xlsx") {
+            "Save Excel workbook"
+        } else {
+            "Export task"
+        })
         .set_file_name(name)
         .set_parent(window);
     if let Ok(downloads) = app.path().download_dir() {

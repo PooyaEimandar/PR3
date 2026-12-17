@@ -32,10 +32,12 @@ cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+pr3-photos = { workspace = true, features = ["ocr"] }
 lopdf = { version = "0.47", default-features = false }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 roxmltree = "0.20"
 base64 = "0.22"
+tempfile = "3"
 pr3-core = { workspace = true, features = ["std"] }
 # `voice`: calls with LFM3-Omni (voice_call.rs); Android compiles it but offers no calls.
 pr3-llamacpp = { path = "../../../crate/pr3-llamacpp", features = ["audio", "voice"] }

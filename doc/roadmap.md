@@ -32,7 +32,8 @@ Email and contacts are **retired from the shipped app**: no address-book permiss
 
 | Area | Current implementation | Remaining work / acceptance gate |
 |---|---|---|
-| Local documents | PDF, DOCX, Markdown, code and plain-text imports, permissioned folder scans, encrypted search, page/line citations and removal of dependent local tasks | Physical mobile acceptance, OCR, semantic and multilingual retrieval quality, support checks for synthesized findings, large-library latency |
+| [Photos to Excel](photos-to-excel.md) | Offline image recognition, editable grids, duplicate checks, XLSX export, local node command and embedded digit recognition | Physical device acceptance and accuracy measurements on varied photos |
+| Local documents | PDF, DOCX, Markdown, code and plain-text imports, permissioned folder scans, encrypted search, page/line citations and removal of dependent local tasks | Physical mobile acceptance, OCR for scanned PDFs, semantic and multilingual retrieval quality, support checks for synthesized findings, large-library latency |
 | Research | Bounded local and web research, saved evidence, verified quotations and restart reuse | Live macOS and Android acceptance, independent source review and measured latency |
 | Matched OpenJarvis comparison | [Recorded comparisons and their scope](openjarvis-parity.md#measured-results) | Compare native retrieval on fresh questions and repeat latency measurements under controlled power |
 | Memory and task continuity | Capture/correction, explicit New task, restart recovery, Stop/retry, ownership, tombstones and paired-device transport | Physical Android↔computer acceptance, key/replacement-device recovery, interrupted transfer and deletion convergence. Imported document bytes are device-local; source inspection on another device requires the identical source snapshot there |

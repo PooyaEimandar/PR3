@@ -15,6 +15,10 @@ workspace = true
 name = "pr3-node"
 path = "src/main.rs"
 
+[[test]]
+name = "photos"
+path = "test/photos.rs"
+
 # Compares this tokenizer with llama.cpp's on a real model. It builds llama.cpp, so only
 # with `--features parity` (see the test).
 [[test]]
@@ -26,6 +30,7 @@ required-features = ["parity"]
 parity = ["dep:llama-cpp-2"]
 
 [dependencies]
+pr3-photos = { workspace = true, features = ["decode"] }
 pr3-core = { workspace = true, features = ["std"] }
 pr3-hybrid = { path = "../pr3-hybrid" }
 pr3-memory.workspace = true

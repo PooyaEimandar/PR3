@@ -8,6 +8,22 @@ use wasm_bindgen::prelude::*;
 #[path = "../../../crate/pr3-tool/src/research_scope/domains.rs"]
 mod domains;
 
+/// Called only by the local photo worker. Neither operation enters the chat.
+#[wasm_bindgen]
+pub fn scan_photo(pixels: &[u8], width: u32, height: u32) -> Result<String, String> {
+    let grid = pr3_photos::Scanner::new()?.scan(pixels, width, height)?;
+    serde_json::to_string(&grid).map_err(|e| e.to_string())
+}
+
+#[wasm_bindgen]
+pub fn photo_workbook(rows: &str, numbers: bool) -> Result<Vec<u8>, String> {
+    if rows.len() > 8 * 1024 * 1024 {
+        return Err("Split the table into smaller workbooks.".into());
+    }
+    let rows: Vec<pr3_photos::Row> = serde_json::from_str(rows).map_err(|e| e.to_string())?;
+    pr3_photos::workbook(&rows, numbers).map_err(String::from)
+}
+
 /// A chat can narrow a submitted website restriction until it is cleared.
 #[wasm_bindgen]
 pub fn search_domains(

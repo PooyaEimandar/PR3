@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 workspace = true
 
 [dependencies]
+pr3-photos = { workspace = true, features = ["ocr"] }
 pr3-core.workspace = true
 serde_json.workspace = true
 sha2 = { version = "0.10", default-features = false }

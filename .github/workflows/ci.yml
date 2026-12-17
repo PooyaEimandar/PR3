@@ -117,6 +117,7 @@ jobs:
           cargo check -p pr3-core --no-default-features --target thumbv7em-none-eabihf
           cargo check -p pr3-core --no-default-features --target wasm32-unknown-unknown
           cargo check -p pr3-memory --no-default-features --target thumbv7em-none-eabihf
+          cargo check -p pr3-photos --no-default-features --target thumbv7em-none-eabihf
           cargo check -p pr3-protocol --no-default-features --target thumbv7em-none-eabihf
           cargo check -p pr3-protocol --no-default-features --target wasm32-unknown-unknown
 

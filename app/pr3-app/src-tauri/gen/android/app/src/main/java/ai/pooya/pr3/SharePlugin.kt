@@ -34,17 +34,22 @@ class SharePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.reject("nothing to share")
         return
       }
-      val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-        // Markdown and JSON have no narrower type in common.
-        type = "*/*"
-        putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+      val workbook = uris.size == 1 && args.paths[0].endsWith(".xlsx")
+      val send = Intent(if (workbook) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
+        if (workbook) {
+          type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          putExtra(Intent.EXTRA_STREAM, uris[0])
+        } else {
+          type = "*/*"
+          putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        }
         // The grant reaches the chosen app through the clip data.
         clipData = ClipData.newRawUri(null, uris[0]).also { clip ->
           uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
         }
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
-      activity.startActivity(Intent.createChooser(send, "Export task"))
+      activity.startActivity(Intent.createChooser(send, if (workbook) "Save Excel workbook" else "Export task"))
       invoke.resolve()
     } catch (e: Exception) {
       invoke.reject(e.message ?: e.toString())

@@ -22,6 +22,7 @@ cpSync("../pr3-app/ui/style.css", "dist/native.css");
 writeFileSync("dist/search-route.js", "export default " +
     JSON.stringify(readFileSync("../pr3-app/src-tauri/src/host/search-route.txt", "utf8")) + ";\n");
 writeFileSync("dist/markdown.js", stripTypeScriptTypes(readFileSync("../pr3-app/src/markdown.ts", "utf8")));
+writeFileSync("dist/photos.js", stripTypeScriptTypes(readFileSync("../pr3-app/src/photos.ts", "utf8")));
 cpSync("../pr3-app/src-tauri/icon/128x128.png", "dist/pr3.png");
 mkdirSync("dist/tools", { recursive: true });
 for (const file of ["index.js", "worker.js", "integrity.js", "calculate.wasm"]) {

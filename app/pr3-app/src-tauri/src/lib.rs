@@ -24,6 +24,7 @@ mod memory;
 mod model_files;
 mod models;
 mod network;
+mod photos;
 mod shaping;
 mod share;
 mod speech;
@@ -639,6 +640,8 @@ pub fn run() {
             task::follow_up_task,
             task::task_words,
             task::export_task,
+            documents::scan_photo_chunk,
+            photos::export_photos,
             task::delete_task
         ])
         .build(context);

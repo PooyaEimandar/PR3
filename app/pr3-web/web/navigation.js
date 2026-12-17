@@ -33,7 +33,7 @@ byId("settings-button").onclick = event => {
     if (settings.hidden) openSettings(event.currentTarget);
     else closeSettings();
 };
-byId("attach-file").onclick = event => openSettings(event.currentTarget, "models");
+byId("attach-file").onclick = () => byId("attachment-picker").click();
 byId("settings-close").onclick = () => closeSettings();
 byId("settings-back").onclick = () => {
     const row = settings.querySelector('[data-tab="' + settings.querySelector(".pane:not([hidden])").id + '"]');

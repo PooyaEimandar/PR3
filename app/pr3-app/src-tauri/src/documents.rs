@@ -95,6 +95,51 @@ pub fn cancel_document_import(state: State<'_, Uploads>, key: String) -> Result<
 /// Bounded chunks work on Android's JSON IPC without building a file-sized
 /// base64 string or passing a filesystem path to the renderer.
 #[tauri::command]
+pub async fn scan_photo_chunk(
+    app: tauri::AppHandle,
+    key: String,
+    width: u32,
+    height: u32,
+    offset: usize,
+    chunk: String,
+) -> Result<Option<pr3_photos::Grid>, String> {
+    crate::storage::require_ready(&app)?;
+    if !(8..=pr3_photos::MAX_EDGE).contains(&width)
+        || !(8..=pr3_photos::MAX_EDGE).contains(&height)
+        || (width * height) as usize > pr3_photos::MAX_PIXELS
+        || key.len() > 64
+        || chunk.len() > 350_000
+    {
+        return Err("Invalid photo dimensions or chunk size.".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(chunk)
+        .map_err(|_| "Invalid photo bytes")?;
+    let Some(photo) = app.state::<Uploads>().append(
+        key,
+        format!("pixels:{width}:{height}"),
+        offset,
+        (width * height) as usize,
+        &bytes,
+    )?
+    else {
+        return Ok(None);
+    };
+    // One scan at a time, outside the UI thread. Never index the pixels or text.
+    tauri::async_runtime::spawn_blocking(move || {
+        static SCAN: Mutex<()> = Mutex::new(());
+        let _guard = SCAN
+            .try_lock()
+            .map_err(|_| "A photo is already being processed.")?;
+        pr3_photos::Scanner::new()?
+            .scan(&photo.bytes, width, height)
+            .map(Some)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn import_document_chunk(
     app: tauri::AppHandle,
     key: String,

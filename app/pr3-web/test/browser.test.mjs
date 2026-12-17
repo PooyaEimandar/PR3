@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, extname } from "node:path";
 import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
 const dist = new URL("../dist/", import.meta.url);
@@ -369,3 +370,101 @@ for (const kind of ["prose", "timetable"]) {
         }
     });
 }
+
+test("Photos to Excel reviews two screenshots and exports without network or a chat model", { timeout: 120000 }, async t => {
+    const page = await open(t);
+    await page.locator('#composer[data-photos-ready="true"]').waitFor();
+    const requests = [];
+    page.on("request", request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
+    await page.context().setOffline(true);
+    const photo = await readFile(new URL("../../../crate/pr3-photos/tests/portfolio.png", import.meta.url));
+    assert.equal(await page.getByRole("button", { name: "Photos to Excel" }).count(), 0);
+    await submit(page, "/excel");
+    await page.locator("#photo-picker").setInputFiles([
+        ...["one", "two"].map(name => ({ name: name + ".png", mimeType: "image/png", buffer: photo })),
+        { name: "damaged.png", mimeType: "image/png", buffer: Buffer.from("invalid") },
+    ]);
+    const amount = page.getByLabel("Cell B2", { exact: true });
+    await page.locator("#photos .photo-review").waitFor({ timeout: 90000 }).catch(async error => {
+        throw Error(String(error) + " " + await page.locator("#photos").textContent());
+    });
+    assert.equal(await amount.inputValue(), "0.01234567");
+    assert.equal(await page.locator("#photos tr.duplicate").count(), 6);
+    await amount.click();
+    assert.match(await page.locator(".photo-source").textContent(), /Photo 1 .* B2/);
+    for (const long of ["1".repeat(1025), "€".repeat(342)]) {
+        await amount.fill(long);
+        assert.equal(await amount.inputValue(), long);
+        assert.equal(await page.locator("#export-photos").isDisabled(), true);
+        assert.match(await page.locator(".photo-actions").textContent(), /Cell B2/);
+    }
+    await amount.fill("001234567890123456789");
+    assert.equal(await page.locator("#export-photos").isEnabled(), true);
+    assert.equal(await page.locator(".photo-value").textContent(), "001234567890123456789");
+    await page.getByLabel("Cell A3", { exact: true }).fill("=1+1");
+    assert.equal(await page.locator("#photos tr.duplicate").count(), 2);
+    assert.equal(await page.locator("#photos").evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+    const pending = page.waitForEvent("download");
+    await page.locator("#export-photos").click();
+    const file = await pending;
+    assert.equal(file.suggestedFilename(), "PR3 Photos.xlsx");
+    const bytes = await readFile(await file.path());
+    assert.match(await page.locator("#photos [role=alert]").textContent(), /Photo 3 skipped/);
+    assert.equal(bytes.readUInt32LE(), 0x04034b50);
+    assert.ok(bytes.includes("001234567890123456789"));
+    assert.ok(bytes.includes("=1+1"));
+    assert.ok(!bytes.includes("<f>"));
+    assert.ok(bytes.includes("Photo 2"));
+    assert.deepEqual(requests, []);
+    await page.locator("#photos .photo-heading button").click();
+    assert.equal(await page.locator("#log").textContent(), "");
+    await page.locator("#photos tbody").waitFor({ state: "detached" });
+
+    // A pending image takes precedence over web search even for a typo.
+    await page.locator("#message-sources summary").first().click();
+    await page.locator("#research-online").check();
+    await page.locator("#message-sources summary").first().click();
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Attach files" }).click();
+    await (await chooser).setFiles({ name: "three.png", mimeType: "image/png", buffer: photo });
+    assert.equal(await page.locator("#photo-hint").isVisible(), false);
+    assert.equal(await page.locator("#photos").isVisible(), false);
+    assert.equal(await page.locator("#research-online").isDisabled(), true);
+    await submit(page, "convertt");
+    assert.match(await page.locator("#photo-hint").textContent(), /Nothing sent/);
+    assert.equal(await page.locator("#text").inputValue(), "convertt");
+    await page.setViewportSize({ width: 360, height: 740 });
+    await submit(page, "Convert these pictures to Excel");
+    await amount.waitFor();
+    assert.ok(await amount.evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.equal(await amount.inputValue(), "0.01234567");
+    await page.locator("#photos .photo-heading button").click();
+    assert.equal(await page.locator("#photo-attachments button").count(), 0);
+    assert.equal(await page.locator("#log").textContent(), "");
+    assert.deepEqual(requests, []);
+});
+
+test("a blocked OCR worker leaves the composer usable and never sends a photo to chat", async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    await page.addInitScript(() => {
+        const WorkerBase = window.Worker;
+        window.Worker = class extends WorkerBase {
+            constructor(url, options) {
+                if (String(url).endsWith("/photo-worker.js")) throw new Error("Worker blocked");
+                super(url, options);
+            }
+        };
+    });
+    await page.goto(url);
+    await page.locator('#composer[data-photos-ready="false"]').waitFor();
+    await page.getByText("Ready", { exact: true }).waitFor();
+    await submit(page, "/excel");
+    await page.locator("#photo-picker").setInputFiles(
+        fileURLToPath(new URL("../../../crate/pr3-photos/tests/portfolio.png", import.meta.url)));
+    await page.getByText(/Photo engine unavailable/).waitFor();
+    await page.locator("#photos .photo-heading button").click();
+    assert.equal(await page.locator("#log").textContent(), "");
+    await send(page, "18 × (7 + 5)");
+    await page.locator(".reply").filter({ hasText: "216" }).waitFor();
+});

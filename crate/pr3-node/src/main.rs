@@ -7,12 +7,15 @@ use std::process::ExitCode;
 
 use pr3_node::Config;
 
+mod photos;
+
 const USAGE: &str = "\
 pr3-node: lends a model SGLang runs on this machine to the PR3 devices paired with it
 
 Usage: pr3-node [--config FILE] COMMAND
 
 Commands:
+  photos-to-excel [--numbers] OUTPUT.xlsx IMAGE...   local PNG, JPEG or WebP conversion
   serve [--pair]   run the node (and print a pairing code once it listens)
   pair             a code to connect a phone or computer, from the running node
   devices          the phones and computers paired with this node
@@ -52,6 +55,10 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
     }
     let command = args.next().ok_or_else(|| USAGE.to_string())?;
     let rest: Vec<String> = args.collect();
+    if command == "photos-to-excel" {
+        photos::convert(&rest)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let path = config
         .or_else(|| std::env::var_os("PR3_NODE_CONFIG").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("pr3-node.toml"));

@@ -298,6 +298,31 @@ test('Settings keeps the theme choice and History reopens the live thread', { ti
   assert.equal(await browser().$('#log .matrix-rain').isExisting(), false);
 });
 
+test('Photos to Excel reads pixels through Tauri without creating a task or document', { timeout: 60000 }, async () => {
+  const bytes = await readFile(resolve('../../crate/pr3-photos/tests/portfolio.png'));
+  await browser().execute((base64: string) => {
+    const field = document.querySelector<HTMLInputElement>('#attachment-picker')!;
+    const data = new DataTransfer();
+    const image = Uint8Array.from(atob(base64), ch => ch.charCodeAt(0));
+    data.items.add(new File([image], 'portfolio.png', {type: 'image/png'}));
+    field.files = data.files;
+    field.dispatchEvent(new Event('change', {bubbles: true}));
+  }, bytes.toString('base64'));
+  await browser().$('#photo-attachments .file-chip').waitForDisplayed();
+  assert.equal(await browser().$('#photos').isDisplayed(), false);
+  await browser().$('#text').setValue('Convert these photos to Excel');
+  await click('#composer button[type=submit]');
+  const cell = browser().$('#photos [aria-label="Cell B2"]');
+  await cell.waitForDisplayed({ timeout: 30000 });
+  assert.equal(await cell.getValue(), '0.01234567');
+  await cell.setValue('000451');
+  assert.equal(await cell.getValue(), '000451');
+  await textIncludes('#photos .photo-source', 'Photo 1');
+  await click('#photos .photo-heading button');
+  assert.equal((await invoke('list_documents')).length, 0);
+  assert.equal((await invoke('list_tasks')).length, 0);
+});
+
 test('composer attachments and search-result removal use the selected file', { timeout: 60000 }, async () => {
   await addDocument('other.txt', 'Other application fee: 90 euros.');
   await click('#settings-close');

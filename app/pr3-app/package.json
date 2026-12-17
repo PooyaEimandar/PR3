@@ -10,7 +10,7 @@
     "build": "tsc",
     "watch": "tsc --watch --preserveWatchOutput",
     "check": "tsc --noEmit && npm run check:test",
-    "test": "npm run check:test && node --test test/announce.test.ts test/turn-stop.test.ts test/research-answer.test.ts test/markdown.test.ts test/permission.test.ts test/canvas-app.test.ts test/call.test.ts test/language.test.ts test/speech-queue.test.ts && npm run test:research",
+    "test": "npm run check:test && node --test test/announce.test.ts test/photos.test.ts test/turn-stop.test.ts test/research-answer.test.ts test/markdown.test.ts test/permission.test.ts test/canvas-app.test.ts test/call.test.ts test/language.test.ts test/speech-queue.test.ts && npm run test:research",
     "test:research": "tsc -p ../../bench/research/tsconfig.json && node --test ../../bench/research/*.test.ts",
     "test:e2e:build": "npm run build && cargo build -p pr3-app --features e2e --locked",
     "test:e2e": "npm run check:test && node --test --test-concurrency=1 test/workflow.test.ts",

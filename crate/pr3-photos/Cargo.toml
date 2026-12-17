@@ -1,0 +1,28 @@
+[package]
+name = "pr3-photos"
+description = "Offline photo recognition, table layout and Excel export for PR3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+ocr = ["dep:ocrs", "dep:rten"]
+decode = ["ocr", "dep:image"]
+
+[dependencies]
+serde.workspace = true
+crc32fast = { version = "1", default-features = false }
+ocrs = { version = "0.14", optional = true, default-features = false, features = ["onnx"] }
+rten = { version = "0.28", optional = true, default-features = false, features = ["onnx_format"] }
+image = { version = "0.25.10", optional = true, default-features = false, features = ["jpeg", "png", "webp"] }
+
+[dev-dependencies]
+zip = { version = "9.9", default-features = false }
+roxmltree = "0.20"

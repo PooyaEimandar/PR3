@@ -1,5 +1,6 @@
 // The webview only renders. All decisions live in the Rust runtime, and the types below
 // mirror what its commands send (src-tauri/src).
+import { photosToExcel, photoQueue, photoCommand, isPhoto, type Grid } from "./photos.ts";
 import { announcer } from "./announce.ts";
 import { researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
 import { markdown, plain, withoutResultLines } from "./markdown.ts";
@@ -542,7 +543,7 @@ function setBusy(busy: boolean): void {
   renderLanguageSwitch();
   newThread.disabled = busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
   input.placeholder = storageLocked ? "Unlock storage in Settings" : voiceCall ? "In a call with PR3…" : busy ? "PR3 is answering…" : "Ask PR3…";
-  find("#research-online", HTMLInputElement).disabled = busy || storageLocked || attaching || attachments.size > 0;
+  find("#research-online", HTMLInputElement).disabled = busy || storageLocked || attaching || attachments.size > 0 || photoFiles.pending;
   find("#research-websites", HTMLInputElement).disabled = busy || storageLocked;
   if (call) renderCall();
   renderCallButton();
@@ -941,7 +942,17 @@ async function askAgain(id: number): Promise<void> {
 }
 
 async function sendFromComposer(text: string): Promise<void> {
-  if (!attachments.size) { await send(text); return; }
+  if (!attachments.size) {
+    const command = photoFiles.consume(text);
+    if (command === "blocked") input.value = text;
+    if (!command) await send(text);
+    return;
+  }
+  if (photoCommand(text, false)) {
+    attachStatus.textContent = "Remove the attached documents before converting photos.";
+    input.value = text;
+    return;
+  }
   const ids = [...attachments.keys()];
   await send(text, undefined, ids, () => {
     for (const id of ids) attachments.delete(id);
@@ -2917,7 +2928,7 @@ async function renderResearchScope(): Promise<void> {
   const version = ++researchScopeVersion;
   const scope = find("#research-scope", HTMLElement);
   find("#chat-sources", HTMLDetailsElement).hidden = !researchOnline.checked;
-  scope.textContent = attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
+  scope.textContent = photoFiles.pending ? "Photos · on device" : attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
   messageSources.classList.toggle("online", researchOnline.checked);
   scope.title = "Ask naturally in this chat. Saved sources stay with the current task.";
   if (!researchOnline.checked) return;
@@ -2974,6 +2985,10 @@ function importSelectedFile(file: File): Promise<LocalDocument> {
   return next;
 }
 async function importChunks(file: File): Promise<LocalDocument> {
+  return sendChunks<LocalDocument>(file, "import_document_chunk", {name: file.name});
+}
+
+async function sendChunks<T>(file: Blob, command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   if (file.size > 64 * 1024 * 1024) throw new Error("Maximum file size is 64 MiB");
   const key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
   const step = 192 * 1024;
@@ -2985,7 +3000,8 @@ async function importChunks(file: File): Promise<LocalDocument> {
         reader.onerror = () => reject(reader.error);
         reader.readAsDataURL(file.slice(offset, offset + step));
       });
-      const doc = await invoke<LocalDocument | null>("import_document_chunk", {name: file.name, key, offset, total: file.size, chunk});
+      signal?.throwIfAborted();
+      const doc = await invoke<T | null>(command, {...args, key, offset, total: file.size, chunk});
       if (doc) return doc;
     }
     throw new Error("Import did not finish.");
@@ -2994,6 +3010,19 @@ async function importChunks(file: File): Promise<LocalDocument> {
     throw err;
   }
 }
+const openPhotos = photosToExcel({
+  scan: ({gray, width, height}, signal) => {
+    const next = importQueue.then(() => sendChunks<Grid>(new Blob([gray.slice()]), "scan_photo_chunk", {width, height}, signal));
+    importQueue = next.catch(() => {});
+    return next;
+  },
+  save: (rows, numbers) => invoke<string | null>("export_photos", {rows, numbers}),
+});
+const photoFiles = photoQueue(openPhotos, () => {
+  setBusy(answering);
+  void renderResearchScope();
+});
+
 const selectedDocuments = new Map<number, string>();
 const attachments = new Map<number, string>();
 const attachButton = find("#attach-file", HTMLButtonElement);
@@ -3020,6 +3049,16 @@ attachPicker.addEventListener("change", async () => {
   const files = Array.from(attachPicker.files ?? []);
   attachPicker.value = "";
   if (!files.length || attaching || answering) return;
+  if (photoFiles.pending || files.some(isPhoto)) {
+    if (attachments.size || !files.every(isPhoto)) {
+      attachStatus.textContent = "Choose photos separately from documents for Photos to Excel.";
+      return;
+    }
+    attachStatus.textContent = "";
+    researchOnline.checked = false;
+    photoFiles.attach(files);
+    return;
+  }
   if (files.length + attachments.size > 12) { attachStatus.textContent = "Attach up to 12 files."; return; }
   attaching = true;
   setBusy(answering);
@@ -3748,7 +3787,7 @@ async function startNewTopic(): Promise<void> {
     currentTask = null;
     void synchronizeChatScope(true);
     log.replaceChildren();
-    attachments.clear(); drawAttachments(); attachStatus.textContent = "";
+    attachments.clear(); photoFiles.clear(); drawAttachments(); attachStatus.textContent = "";
     input.value = "";
     showTasks(false);
     input.focus();
