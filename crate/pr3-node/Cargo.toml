@@ -16,6 +16,10 @@ name = "pr3-node"
 path = "src/main.rs"
 
 [[test]]
+name = "workbook"
+path = "test/workbook.rs"
+
+[[test]]
 name = "photos"
 path = "test/photos.rs"
 
@@ -27,9 +31,12 @@ path = "test/parity.rs"
 required-features = ["parity"]
 
 [features]
+workbook-model = ["pr3-workbook/local-model", "dep:pr3-llamacpp"]
 parity = ["dep:llama-cpp-2"]
 
 [dependencies]
+pr3-llamacpp = { path = "../pr3-llamacpp", optional = true }
+pr3-workbook.workspace = true
 pr3-photos = { workspace = true, features = ["decode"] }
 pr3-core = { workspace = true, features = ["std"] }
 pr3-hybrid = { path = "../pr3-hybrid" }

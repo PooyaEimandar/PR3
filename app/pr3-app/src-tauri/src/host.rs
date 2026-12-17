@@ -134,6 +134,16 @@ pub trait Backend: Send + Sync {
         true
     }
 
+    /// Only local inference engines opt in. A workbook never enters regular
+    /// chat, the agent tool loop, paired generation, or the trace sink.
+    fn workbook_reply(
+        &self,
+        _prompt: &pr3_workbook::Prompt,
+        _cancel: &AtomicBool,
+    ) -> Option<Result<String, String>> {
+        None
+    }
+
     /// Read-only memory matching must stay on this device, including on paired
     /// phones. Backends opt in explicitly; generic/remote adapters cannot inherit
     /// a path that transmits DeviceOnly or Sensitive memories.

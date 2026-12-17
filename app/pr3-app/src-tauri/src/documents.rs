@@ -3,7 +3,10 @@ pub(crate) mod extract;
 pub mod folders;
 use base64::Engine;
 use pr3_memory_sqlite::documents::{Document, Passage};
-use std::sync::Mutex;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tauri::{Manager, State};
 pub struct Library(pub pr3_tool::documents::Library);
 fn library(app: &tauri::AppHandle) -> Result<pr3_tool::documents::Library, String> {
@@ -40,7 +43,10 @@ struct Upload {
     bytes: Vec<u8>,
 }
 #[derive(Default)]
-pub struct Uploads(Mutex<Option<Upload>>);
+pub struct Uploads {
+    file: Mutex<Option<Upload>>,
+    workbook: Mutex<Option<(String, Arc<AtomicBool>)>>,
+}
 
 impl Uploads {
     fn append(
@@ -52,7 +58,7 @@ impl Uploads {
         bytes: &[u8],
     ) -> Result<Option<Upload>, String> {
         let mut slot = self
-            .0
+            .file
             .lock()
             .map_err(|_| "Document importer is unavailable")?;
         if offset == 0 {
@@ -82,8 +88,14 @@ impl Uploads {
 
 #[tauri::command]
 pub fn cancel_document_import(state: State<'_, Uploads>, key: String) -> Result<(), String> {
+    if let Ok(active) = state.workbook.lock()
+        && let Some((id, stop)) = active.as_ref()
+        && id == &key
+    {
+        stop.store(true, Ordering::Release);
+    }
     let mut slot = state
-        .0
+        .file
         .lock()
         .map_err(|_| "Document importer is unavailable")?;
     if slot.as_ref().is_some_and(|u| u.key == key) {
@@ -137,6 +149,142 @@ pub async fn scan_photo_chunk(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// A workbook is an ephemeral input. Only the requested result crosses back to
+/// the webview. No file, question or cell text is sent to the document index.
+#[derive(serde::Deserialize)]
+pub struct WorkbookQuery {
+    question: String,
+    sheet: Option<String>,
+    metric: Option<String>,
+    #[serde(default)]
+    history: Vec<pr3_workbook::Exchange>,
+}
+
+#[tauri::command]
+pub async fn analyze_workbook_chunk(
+    app: tauri::AppHandle,
+    key: String,
+    offset: usize,
+    total: usize,
+    chunk: String,
+    query: WorkbookQuery,
+) -> Result<Option<pr3_workbook::Response>, String> {
+    let WorkbookQuery {
+        question,
+        sheet,
+        metric,
+        history,
+    } = query;
+    crate::storage::require_ready(&app)?;
+    if total > pr3_workbook::MAX_BYTES
+        || key.len() > 64
+        || chunk.len() > 350_000
+        || question.len() > 2048
+        || history.len() > 5
+        || sheet.as_ref().is_some_and(|s| s.len() > 128)
+        || metric.as_ref().is_some_and(|s| s.len() > 512)
+    {
+        return Err("Check workbook and question size.".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(chunk)
+        .map_err(|_| "Invalid workbook bytes")?;
+    let uploads = app.state::<Uploads>();
+    let Some(file) = uploads.append(key.clone(), "workbook".into(), offset, total, &bytes)? else {
+        return Ok(None);
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let backend = app.state::<crate::Host>().backend();
+    if let Some((_, prev)) = uploads
+        .workbook
+        .lock()
+        .map_err(|_| "Workbook is busy")?
+        .replace((key.clone(), stop.clone()))
+    {
+        prev.store(true, Ordering::Release);
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let book = pr3_workbook::read(&file.bytes)?;
+        let mut result = pr3_workbook::ask(
+            &book,
+            &question,
+            sheet.as_deref(),
+            metric.as_deref(),
+            &history,
+        )?;
+        if let Some(prompt) = result.prompt.take()
+            && !stop.load(Ordering::Acquire)
+        {
+            match backend.workbook_reply(&prompt, &stop) {
+                Some(Ok(text)) => result.reply = Some(text),
+                Some(Err(_)) => result.answer.notes.push(
+                    "No supported model answer was available. Try a more specific question.".into(),
+                ),
+                None if result.answer.title == "Workbook question" => result
+                    .answer
+                    .notes
+                    .push("Load a local model in Settings for open-ended questions.".into()),
+                None => {}
+            }
+        }
+        Ok::<_, String>(Some(result))
+    })
+    .await;
+    if let Ok(mut active) = uploads.workbook.lock()
+        && active.as_ref().is_some_and(|(id, _)| id == &key)
+    {
+        active.take();
+    }
+    result.map_err(|e| e.to_string())?
+}
+
+#[derive(serde::Serialize)]
+pub struct Revision {
+    saved: Option<String>,
+}
+
+#[tauri::command]
+pub async fn revise_workbook_chunk(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    key: String,
+    offset: usize,
+    total: usize,
+    chunk: String,
+    edits: Vec<pr3_workbook::Edit>,
+) -> Result<Option<Revision>, String> {
+    crate::storage::require_ready(&app)?;
+    if total > pr3_workbook::MAX_BYTES
+        || key.len() > 64
+        || chunk.len() > 350_000
+        || edits.is_empty()
+        || edits.len() > 32
+        || edits.iter().any(|e| {
+            e.cell.len() > 10
+                || e.sheet.len() > 128
+                || e.value.len() > 1024
+                || e.before.len() > 1024
+        })
+    {
+        return Err("Check the size of the workbook or proposed changes.".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(chunk)
+        .map_err(|_| "Invalid workbook bytes")?;
+    let Some(file) =
+        app.state::<Uploads>()
+            .append(key, "revision".into(), offset, total, &bytes)?
+    else {
+        return Ok(None);
+    };
+    let copy =
+        tauri::async_runtime::spawn_blocking(move || pr3_workbook::revise(&file.bytes, &edits))
+            .await
+            .map_err(|e| e.to_string())??;
+    let saved = crate::photos::save(&app, &window, "PR3 Revised.xlsx", &copy).await?;
+    Ok(Some(Revision { saved }))
 }
 
 #[tauri::command]

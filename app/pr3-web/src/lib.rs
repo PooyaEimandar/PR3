@@ -8,6 +8,57 @@ use wasm_bindgen::prelude::*;
 #[path = "../../../crate/pr3-tool/src/research_scope/domains.rs"]
 mod domains;
 
+#[wasm_bindgen]
+pub fn analyze_workbook(
+    bytes: &[u8],
+    question: &str,
+    sheet: Option<String>,
+    metric: Option<String>,
+    history: &str,
+) -> Result<String, String> {
+    if history.len() > 65536 {
+        return Err("Workbook conversation too large.".into());
+    }
+    let history: Vec<pr3_workbook::Exchange> =
+        serde_json::from_str(history).map_err(|e| e.to_string())?;
+    let book = pr3_workbook::read(bytes)?;
+    let answer = pr3_workbook::ask(
+        &book,
+        question,
+        sheet.as_deref(),
+        metric.as_deref(),
+        &history,
+    )?;
+    serde_json::to_string(&answer).map_err(|e| e.to_string())
+}
+
+#[wasm_bindgen]
+pub fn workbook_reply_supported(text: &str, evidence: &str) -> bool {
+    if text.len() > 16384 || evidence.len() > 32768 {
+        return false;
+    }
+    serde_json::from_str::<Vec<String>>(evidence)
+        .is_ok_and(|facts| pr3_workbook::supported(text, &facts))
+}
+
+#[wasm_bindgen]
+pub fn revise_workbook(bytes: &[u8], edits: &str) -> Result<Vec<u8>, String> {
+    if edits.len() > 256 * 1024 {
+        return Err("Too many changes.".into());
+    }
+    let edits: Vec<pr3_workbook::Edit> = serde_json::from_str(edits).map_err(|e| e.to_string())?;
+    pr3_workbook::revise(bytes, &edits).map_err(String::from)
+}
+
+#[wasm_bindgen]
+pub fn analysis_workbook(rows: &str) -> Result<Vec<u8>, String> {
+    if rows.len() > 4 * 1024 * 1024 {
+        return Err("Report is too large.".into());
+    }
+    let rows: Vec<Vec<String>> = serde_json::from_str(rows).map_err(|e| e.to_string())?;
+    pr3_photos::report_workbook(&rows).map_err(String::from)
+}
+
 /// Called only by the local photo worker. Neither operation enters the chat.
 #[wasm_bindgen]
 pub fn scan_photo(pixels: &[u8], width: u32, height: u32) -> Result<String, String> {

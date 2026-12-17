@@ -129,6 +129,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3881,6 +3887,7 @@ dependencies = [
  "pr3-speech",
  "pr3-tool",
  "pr3-vault",
+ "pr3-workbook",
  "rfd",
  "roxmltree",
  "rusqlite",
@@ -3989,10 +3996,12 @@ dependencies = [
  "llama-cpp-2",
  "pr3-core",
  "pr3-hybrid",
+ "pr3-llamacpp",
  "pr3-memory",
  "pr3-photos",
  "pr3-prompt",
  "pr3-protocol",
+ "pr3-workbook",
  "serde",
  "serde_json",
  "tokenizers",
@@ -4074,9 +4083,24 @@ version = "0.1.1"
 dependencies = [
  "pr3-core",
  "pr3-photos",
+ "pr3-workbook",
  "serde_json",
  "sha2 0.10.9",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "pr3-workbook"
+version = "0.1.1"
+dependencies = [
+ "pr3-llamacpp",
+ "pr3-photos",
+ "roxmltree",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "time",
+ "zip",
 ]
 
 [[package]]
@@ -4635,6 +4659,16 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
  "sqlite-wasm-rs",
+]
+
+[[package]]
+name = "rust_decimal"
+version = "1.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7653272e75dcac41dc199fbea6f5797633994fafd339943c06c9af16bf29cd3a"
+dependencies = [
+ "arrayvec",
+ "num-traits",
 ]
 
 [[package]]

@@ -14,8 +14,8 @@
 //! answer is judged as it is drafted, and when it has lost its way PR3's chat model
 //! writes the answer instead ([`ChatWriter`]), told only the call's latest exchanges,
 //! with no tools or memory, like a typed message (on a paired phone, by the computer).
-//! The call model says it, first saying that it needs a moment if no sentence is ready
-//! within 0.4 s. With no chat model to ask, the call model's own answer is said.
+//! The call stays quiet while the writer prepares the first phrase. With no chat
+//! model to ask, the call model speaks its own answer.
 //!
 //! PR3 speaks first, greeting the user by the name they confirmed in Memory, if any
 //! ([`user_name`]).
@@ -472,13 +472,21 @@ impl VoiceCall {
     }
 
     pub fn mute(&self, muted: bool) -> Result<(), String> {
+        self.with_call(|call| call.mute(muted))
+    }
+
+    pub fn mute_output(&self, muted: bool) -> Result<(), String> {
+        self.with_call(|call| call.mute_output(muted))
+    }
+
+    fn with_call(&self, set: impl FnOnce(&Call)) -> Result<(), String> {
         let slot = lock(&self.call);
         let call = slot
             .session
             .as_ref()
             .and_then(|s| s.active.as_ref())
             .ok_or(ENDED)?;
-        call.mute(muted);
+        set(call);
         Ok(())
     }
 
@@ -532,6 +540,10 @@ const ENDED: &str = "The call ended.";
 struct Talking(VoiceChat);
 
 impl Talker for Talking {
+    fn mute_output(&self, muted: bool) {
+        self.0.mute_output(muted);
+    }
+
     fn hear(&self, samples: Vec<f32>) -> Result<(), SpeechError> {
         self.0.hear(samples).map_err(model_failed)
     }
@@ -754,6 +766,12 @@ fn request(
     if let Some(Ok(found)) = facts {
         instructions.push(' ');
         instructions.push_str(&facts_prompt(found, &pr3_tool::clock::date(at, 0)));
+    } else {
+        // Fact checks have their own opening and grounding instructions.
+        instructions.push_str(
+            " Start with the answer in a natural conversational tone. Skip preambles \
+             about thinking or waiting.",
+        );
     }
     let mut messages = vec![Message::new(Role::System, instructions, at)];
     for (heard, said) in &before[before.len() - kept..] {
@@ -904,7 +922,6 @@ impl Writer for ChatWriter {
             .try_state::<Host>()
             .ok_or("PR3's chat model is not ready")?;
         let backend = host.backend();
-        // A search takes a second or two, while the call model says it needs a moment.
         // Only a model that answers tool-free requests, here or on a paired device, can
         // say what it finds: with none, as on a phone with no chat model, the call
         // model's own answer is said, and no search is paid for.
@@ -1106,6 +1123,11 @@ pub fn mute_voice_call(call: tauri::State<'_, VoiceCall>, muted: bool) -> Result
 }
 
 #[tauri::command]
+pub fn mute_voice_output(call: tauri::State<'_, VoiceCall>, muted: bool) -> Result<(), String> {
+    call.mute_output(muted)
+}
+
+#[tauri::command]
 pub fn voice_call_loudspeaker(call: tauri::State<'_, VoiceCall>, on: bool) -> bool {
     call.loudspeaker(on)
 }
@@ -1182,6 +1204,11 @@ mod tests {
         );
         assert_eq!(said[0].0, Role::System);
         assert!(said[0].1.contains("in Arabic") && said[0].1.contains("PR3"));
+        assert!(
+            said[0]
+                .1
+                .contains("Skip preambles about thinking or waiting")
+        );
     }
 
     #[test]
@@ -1238,6 +1265,7 @@ mod tests {
         assert_eq!(answer_tokens(asked.id), Some(FACTS_MAX_TOKENS));
         assert!(asked.tools.is_empty());
         let system = &asked.messages[0].content;
+        assert!(!system.contains("Skip preambles about thinking or waiting"));
         assert!(system.contains("start with this sentence: \"No one can predict that"));
         assert!(system.contains("End with this sentence: \"Again, this is no prediction.\""));
         assert!(system.contains("Never tell the user to buy, sell or hold anything"));
@@ -1522,6 +1550,7 @@ mod tests {
         let call = VoiceCall::new(None, None);
         let (connecting, _) = lock(&call.call).advance();
         assert!(call.mute(true).is_err());
+        assert!(call.mute_output(true).is_err());
         call.end();
         let result = connect(&call.call, connecting, || {
             panic!("canceled call opened audio")

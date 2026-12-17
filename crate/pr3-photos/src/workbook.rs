@@ -118,12 +118,7 @@ pub fn workbook(rows: &[Row], numbers: bool) -> Result<Vec<u8>, &'static str> {
             return Err("Check the photo number, empty rows and 32-column limit.");
         }
         for value in &row.cells {
-            if value.len() > 1024
-                || value.chars().any(|ch| {
-                    matches!(ch, '\u{fffe}' | '\u{ffff}')
-                        || (ch < ' ' && !matches!(ch, '\r' | '\n' | '\t'))
-                })
-            {
+            if value.len() > 1024 || value.chars().any(invalid_xml) {
                 return Err("A cell is too long or contains unsupported control characters.");
             }
             size += value.len();
@@ -214,14 +209,45 @@ pub fn workbook(rows: &[Row], numbers: bool) -> Result<Vec<u8>, &'static str> {
         column(cols + 1),
         rows.len() + 1
     );
-    Ok(package(&[
+    Ok(xlsx(BOOK, &xml))
+}
+
+/// Export the displayed analysis as literal data, including the question,
+/// scope and any caveats. Do not attach the photo-specific metadata columns.
+pub fn report_workbook(rows: &[Vec<String>]) -> Result<Vec<u8>, &'static str> {
+    if rows.is_empty() || rows.len() > 256 || rows.iter().any(|r| r.len() > MAX_COLUMNS) {
+        return Err("Report is too large.");
+    }
+    let mut xml = String::from(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="32" width="25" customWidth="1"/></cols><sheetData>"#,
+    );
+    for (i, row) in rows.iter().enumerate() {
+        let _ = write!(xml, r#"<row r="{}">"#, i + 1);
+        for (j, text) in row.iter().enumerate() {
+            if text.len() > 4096 || xml.len() > 2 * 1024 * 1024 || text.chars().any(invalid_xml) {
+                return Err("Invalid or oversized report text.");
+            }
+            cell(&mut xml, j, i + 1, text, u8::from(i == 0), false);
+        }
+        xml.push_str("</row>");
+    }
+    xml.push_str("</sheetData></worksheet>");
+    Ok(xlsx(&BOOK.replace("Photos", "Analysis"), &xml))
+}
+
+fn invalid_xml(ch: char) -> bool {
+    matches!(ch, '\u{fffe}' | '\u{ffff}') || (ch < ' ' && !matches!(ch, '\r' | '\n' | '\t'))
+}
+
+fn xlsx(book: &str, xml: &str) -> Vec<u8> {
+    package(&[
         ("[Content_Types].xml", TYPES),
         ("_rels/.rels", ROOT),
-        ("xl/workbook.xml", BOOK),
+        ("xl/workbook.xml", book),
         ("xl/_rels/workbook.xml.rels", RELS),
         ("xl/styles.xml", STYLES),
-        ("xl/worksheets/sheet1.xml", &xml),
-    ]))
+        ("xl/worksheets/sheet1.xml", xml),
+    ])
 }
 
 // Minimal ZIP32 store-only encoder for no_std. Six fixed ASCII member names,

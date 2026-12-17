@@ -9,6 +9,8 @@ identifier = "ui"
 description = "The commands the PR3 UI calls."
 commands.allow = [
   "add_memory",
+  "analyze_workbook_chunk",
+  "revise_workbook_chunk",
   "ask_again",
   "begin_call",
   "call_model_status",
@@ -34,6 +36,7 @@ commands.allow = [
   "download_speech_pack",
   "end_call",
   "end_voice_call",
+  "export_analysis",
   "export_photos",
   "export_task",
   "scan_photo_chunk",
@@ -52,6 +55,7 @@ commands.allow = [
   "list_models",
   "list_tasks",
   "mute_voice_call",
+  "mute_voice_output",
   "new_topic",
   "open_task",
   "pair_with_node",

@@ -8,6 +8,7 @@ members = [
     "crate/pr3-memory-sqlite",
     "crate/pr3-node",
     "crate/pr3-photos",
+    "crate/pr3-workbook",
     "crate/pr3-prompt",
     "crate/pr3-protocol",
     "crate/pr3-speech",
@@ -40,6 +41,7 @@ disallowed_macros = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [workspace.dependencies]
+pr3-workbook = { path = "crate/pr3-workbook" }
 pr3-photos = { path = "crate/pr3-photos", default-features = false }
 # `pr3-core` is `no_std + alloc`; hosts opt into `std` explicitly (docs Sec. 4.2).
 pr3-core = { path = "crate/pr3-core", default-features = false }

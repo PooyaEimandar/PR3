@@ -1,3 +1,4 @@
+import { isWorkbook, workbookQueue } from "./workbook.js";
 import { photosToExcel, photoQueue } from "./photos.js";
 import { photoAdapter } from "./photo-adapter.js";
 import { openSession, runTurn } from "./host.js";
@@ -12,6 +13,27 @@ const chat = byId("log");
 const photos = photoAdapter();
 const openPhotos = photosToExcel(photos);
 const photoFiles = photoQueue(openPhotos, controls);
+const workbooks = workbookQueue({
+    async analyze(file, query, signal) {
+        const answer = await photos.analyze(file, query, signal);
+        if (answer.prompt) {
+            if (!model) {
+                if (answer.title === "Workbook question") answer.notes.push("Load a local model in Settings for open-ended questions.");
+            } else {
+                try {
+                    answer.reply = await model.workbookReply(answer.prompt, signal);
+                } catch {
+                    signal.throwIfAborted();
+                    answer.notes.push("No supported model answer was available. Try a more specific question.");
+                }
+            }
+            delete answer.prompt;
+        }
+        return answer;
+    },
+    revise: photos.revise,
+    save: rows => photos.save(rows, false, true),
+}, controls);
 const message = byId("text");
 const picker = byId("model-file");
 let core, model, turn;
@@ -25,14 +47,14 @@ function controls() {
     message.placeholder = turn ? "PR3 is answering…" : "Ask PR3…";
     byId("send").disabled = busy || !message.value.trim();
     byId("send").hidden = Boolean(turn);
-    byId("clear").disabled = busy || (!chat.childElementCount && !photoFiles.pending);
+    byId("clear").disabled = busy || (!chat.childElementCount && !photoFiles.pending && !workbooks.pending);
     picker.disabled = busy || Boolean(model);
     byId("choose-model").disabled = picker.disabled;
     byId("choose-model").hidden = Boolean(model);
     byId("unload").hidden = !model;
     byId("unload").disabled = busy;
     byId("stop").hidden = !turn;
-    byId("research-online").disabled = busy || photoFiles.pending;
+    byId("research-online").disabled = busy || photoFiles.pending || workbooks.pending;
     byId("research-websites").disabled = busy;
 }
 
@@ -127,7 +149,7 @@ function show(action) {
 
 async function send(text) {
     if (!text || busy) return;
-    const command = photoFiles.consume(text);
+    const command = workbooks.consume(text) ?? photoFiles.consume(text);
     if (command) {
         byId("message-sources").open = false;
         if (command === "opened") message.value = "";
@@ -181,6 +203,7 @@ byId("clear").addEventListener("click", async () => {
         core = fresh;
         chat.replaceChildren();
         photoFiles.clear();
+        workbooks.clear();
         resetWeb();
         closeHistory();
         message.value = "";
@@ -195,14 +218,18 @@ byId("attachment-picker").onchange = event => {
     const files = Array.from(event.target.files);
     event.target.value = "";
     if (busy || !files.length) return;
-    if (files.length === 1 && /\.gguf$/i.test(files[0].name) && !photoFiles.pending) {
+    if (files.length === 1 && /\.gguf$/i.test(files[0].name) && !photoFiles.pending && !workbooks.pending) {
         void loadModel(files[0]);
         return;
     }
     const online = byId("research-online");
     online.checked = false;
     online.dispatchEvent(new Event("change"));
-    photoFiles.attach(files);
+    if (workbooks.pending || files.some(isWorkbook)) {
+        workbooks.attach(files, photoFiles.pending);
+    } else {
+        photoFiles.attach(files);
+    }
     message.focus();
 };
 byId("choose-model").onclick = () => picker.click();

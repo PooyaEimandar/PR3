@@ -213,6 +213,14 @@ impl Backend for Delegating {
         self.link.get().is_none()
     }
 
+    fn workbook_reply(
+        &self,
+        prompt: &pr3_workbook::Prompt,
+        cancel: &AtomicBool,
+    ) -> Option<Result<String, String>> {
+        self.local.workbook_reply(prompt, cancel)
+    }
+
     fn generate_memory_review(
         &self,
         request: &InferenceRequest,

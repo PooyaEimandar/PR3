@@ -9,6 +9,8 @@ Use the usual message box on a phone, computer or browser. Attach pictures with 
 
 **Check every digit before using the workbook.** OCR can miss decimal points, signs, letters or whole rows. The highlights are hints, not confidence scores. This release targets printed Western digits and Latin labels. Handwriting, unusual scripts, perspective distortion and overlapping text may need manual correction.
 
+Attach the saved file to [ask questions about your workbook](excel-analysis.md). Try **Total Amount by Asset** or **Find duplicate rows**.
+
 ## Workbook
 
 The worksheet includes a source column, the detected cells and a review column. It preserves header rows from the image and freezes the worksheet headings. The source column contains photo numbers only. Images, locations and original file names are omitted.

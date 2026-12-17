@@ -62,6 +62,9 @@ pub trait Talker: Send + Sync {
     fn hear(&self, samples: Vec<f32>) -> Result<(), SpeechError>;
     /// Ends the user's turn and answers it.
     fn answer(&self) -> Result<Box<dyn Reply>, SpeechError>;
+    /// A model may skip synthesizing speech while the caller reads the captions.
+    /// The call also gates playback for models that always generate audio.
+    fn mute_output(&self, _muted: bool) {}
     /// Says `text` as the call begins, before the user says anything, as an answer
     /// with no [`Said::Heard`]; `None` from a talker that does not greet.
     fn greet(&self, _text: &str) -> Result<Option<Box<dyn Reply>>, SpeechError> {
@@ -118,6 +121,7 @@ const PIECES_A_PASS: usize = 64;
 struct Control {
     ended: AtomicBool,
     muted: AtomicBool,
+    output_muted: AtomicBool,
 }
 
 /// A call under way; it ends when dropped.
@@ -173,6 +177,7 @@ impl Call {
         let control = Arc::new(Control {
             ended: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            output_muted: AtomicBool::new(false),
         });
         let (flags, played) = (Arc::clone(&control), Arc::clone(&speaker));
         let mic = Arc::clone(&microphone);
@@ -215,6 +220,11 @@ impl Call {
     /// Mutes the microphone: PR3 hears nothing until it is unmuted, and keeps speaking.
     pub fn mute(&self, muted: bool) {
         self.control.muted.store(muted, Ordering::SeqCst);
+    }
+
+    /// Silence PR3 without muting the microphone or cancelling the answer.
+    pub fn mute_output(&self, muted: bool) {
+        self.control.output_muted.store(muted, Ordering::SeqCst);
     }
 
     /// See [`Speaker::loudspeaker`].
@@ -261,6 +271,7 @@ struct Turns<'a> {
     /// The turn's audio not yet passed on.
     heard: Vec<f32>,
     phase: Phase,
+    output_muted: bool,
     /// Until when the microphone is ignored.
     deaf_until: Instant,
 }
@@ -292,6 +303,7 @@ impl<'a> Turns<'a> {
             lead: VecDeque::with_capacity(LEAD),
             heard: Vec::new(),
             phase: Phase::Listening,
+            output_muted: false,
             deaf_until: Instant::now(),
         }
     }
@@ -409,8 +421,28 @@ impl<'a> Turns<'a> {
         Ok(())
     }
 
+    /// Keep stop and play on the same worker. A platform audio queue can outlive
+    /// the model's final packet, so also flush it while waiting for playback to end.
+    fn update_output(&mut self) {
+        let muted = self.control.output_muted.load(Ordering::SeqCst);
+        if self.output_muted != muted {
+            self.output_muted = muted;
+            if muted {
+                self.speaker.stop();
+                if let Phase::Answering { speaking, .. } = &mut self.phase {
+                    if *speaking && !self.duplex {
+                        self.deaf_until = Instant::now() + SETTLE;
+                    }
+                    *speaking = false;
+                }
+            }
+            self.talker.mute_output(muted);
+        }
+    }
+
     /// Passes on what the answer has made so far, and listens again once it is over.
     fn follow_answer(&mut self) -> Result<(), SpeechError> {
+        self.update_output();
         let Phase::Answering {
             reply,
             speaking,
@@ -428,6 +460,13 @@ impl<'a> Turns<'a> {
                 Some(Said::Heard(text)) => (self.on_event)(CallEvent::Heard(text)),
                 Some(Said::Text(text)) => (self.on_event)(CallEvent::Text(text)),
                 Some(Said::Audio(audio)) => {
+                    if self.output_muted {
+                        continue;
+                    }
+                    if self.control.output_muted.load(Ordering::SeqCst) {
+                        self.update_output();
+                        return Ok(());
+                    }
                     self.speaker.play(&audio)?;
                     if !*speaking {
                         *speaking = true;
@@ -809,6 +848,57 @@ mod tests {
         assert_eq!(seen[5], CallEvent::Hearing);
         assert!(seen.contains(&CallEvent::Heard("hello".to_string())));
         assert_eq!(*model.answers.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn muting_pr3_keeps_the_microphone_and_captions_live() {
+        let mic = Played::new(vec![], false);
+        let speaker = Arc::new(Heard::default());
+        let (seen, on_event) = events();
+        let call = Call::start(mic.clone(), speaker.clone(), Model::new(false), on_event).unwrap();
+        let ask = || {
+            let mut script = mic.script.lock().unwrap();
+            script.extend([speech(800), quiet(900)]);
+        };
+        call.mute_output(true);
+        ask();
+        wait_for(&seen, |e| answered(e) == 1);
+        assert!(seen.lock().unwrap().contains(&CallEvent::Text("Hi".into())));
+        assert!(!seen.lock().unwrap().contains(&CallEvent::Speaking));
+        assert!(speaker.played.lock().unwrap().is_empty());
+
+        call.mute_output(false);
+        ask();
+        wait_for(&seen, |e| answered(e) == 2);
+        assert_eq!(speaker.played.lock().unwrap().len(), 2400);
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|e| **e == CallEvent::Speaking)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn muting_mid_reply_drops_queued_and_incoming_audio_without_cancelling() {
+        let mic = Played::new(vec![speech(800), quiet(900)], true);
+        let speaker = Arc::new(Heard::default());
+        let model = Model::new(true);
+        let (seen, on_event) = events();
+        let call = Call::start(mic.clone(), speaker.clone(), model.clone(), on_event).unwrap();
+        wait_for(&seen, |e| e.contains(&CallEvent::Speaking));
+        call.mute_output(true);
+        wait_for(&seen, |_| *speaker.stops.lock().unwrap() > 0);
+        let played = speaker.played.lock().unwrap().len();
+        let reads = *mic.reads.lock().unwrap();
+        wait_for(&seen, |_| *mic.reads.lock().unwrap() > reads + 3);
+        assert_eq!(speaker.played.lock().unwrap().len(), played);
+        assert!(!speaker.playing());
+        assert!(!model.stopped.load(Ordering::SeqCst));
+        call.mute_output(false);
+        wait_for(&seen, |_| speaker.played.lock().unwrap().len() > played);
     }
 
     #[test]

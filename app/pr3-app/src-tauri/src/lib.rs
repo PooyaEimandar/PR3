@@ -611,6 +611,7 @@ pub fn run() {
             voice_call::start_voice_call,
             voice_call::end_voice_call,
             voice_call::mute_voice_call,
+            voice_call::mute_voice_output,
             voice_call::voice_call_loudspeaker,
             memory::list_memories,
             memory::add_memory,
@@ -641,7 +642,10 @@ pub fn run() {
             task::task_words,
             task::export_task,
             documents::scan_photo_chunk,
+            documents::analyze_workbook_chunk,
+            documents::revise_workbook_chunk,
             photos::export_photos,
+            photos::export_analysis,
             task::delete_task
         ])
         .build(context);

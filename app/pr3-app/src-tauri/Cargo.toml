@@ -32,6 +32,7 @@ cc = "1"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+pr3-workbook = {workspace = true, features = ["local-model"] }
 pr3-photos = { workspace = true, features = ["ocr"] }
 lopdf = { version = "0.47", default-features = false }
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

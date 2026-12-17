@@ -16,10 +16,9 @@
 //! repeated an answer it had given, and no instructions or banned words cured that. So
 //! the draft is judged once its first two pieces are written ([`DECIDE_ON`]), and one
 //! that does any of these ([`lost`]) is not said: a [`Writer`], PR3's own chat model in
-//! the app, answers instead, and if it has not finished a sentence within
-//! [`MOMENT_AFTER`] the model says that it needs a moment ([`moment`]). A draft that
-//! will do is said as the rest is drafted. Either answer ends before a sentence that
-//! names PR3 when neither its first nor the user did. Each sentence is spoken as soon
+//! the app, answers instead. The call stays quiet until the first phrase is ready.
+//! A good draft is spoken as the rest is written. Either answer ends before a
+//! sentence that names PR3 when neither its first nor the user did. Each sentence is spoken as soon
 //! as it is whole, by the same model under its speech prompt ("Perform TTS in Arabic
 //! using a male voice."), and what was said goes into the conversation, whoever wrote
 //! it. Measured on a Mac, the model's own interleaved speech started sooner, but spoke
@@ -195,7 +194,8 @@ pub fn instructions(language: &str) -> String {
          Never call yourself LFM, Omni or a language model, and never mention Liquid AI. \
          The user is the person talking to you; you are not the user. Answer what the user \
          just said in {}, in one to three short spoken sentences, with no lists, symbols \
-         or formatting, and do not repeat the user's words back. Respond with text.",
+         or formatting, and do not repeat the user's words back. Answer directly and \
+         naturally without announcing that you are thinking. Respond with text.",
         language_name(language)
     )
 }
@@ -208,36 +208,6 @@ fn speech_prompt(language: &str, voice: Gender, text: &str) -> String {
         language_name(language),
         voice.as_str()
     )
-}
-
-/// How long the model waits for a [`Writer`]'s first sentence before it says that it
-/// needs a moment.
-pub const MOMENT_AFTER: Duration = Duration::from_millis(400);
-
-/// What PR3 says in `language` while its answer is being written: that it needs a
-/// moment to think. Hebrew says "I think" by gender, so it follows the voice.
-pub fn moment(language: &str, voice: Gender) -> &'static str {
-    match language.to_ascii_lowercase().as_str() {
-        "ar" => "لحظة، دعني أفكر.",
-        "da" => "Et øjeblik, lad mig lige tænke.",
-        "de" => "Einen Moment, ich überlege kurz.",
-        "el" => "Μια στιγμή, να το σκεφτώ.",
-        "es" => "Un momento, déjame pensar.",
-        "fi" => "Hetkinen, mietin vähän.",
-        "fr" => "Un instant, je réfléchis.",
-        "he" if voice == Gender::Male => "רגע, אני חושב.",
-        "he" => "רגע, אני חושבת.",
-        "it" => "Un attimo, ci penso.",
-        "ja" => "少し考えさせてください。",
-        "ko" => "잠시만요, 생각해 볼게요.",
-        "nl" => "Een moment, even nadenken.",
-        "pl" => "Chwileczkę, niech pomyślę.",
-        "pt" => "Um momento, deixe-me pensar.",
-        "sv" => "Ett ögonblick, låt mig tänka.",
-        "tr" => "Bir saniye, düşüneyim.",
-        "zh" => "稍等，让我想一想。",
-        _ => "One moment, let me think.",
-    }
 }
 
 /// What PR3 says in `language` as a call begins, to the user by `name` when it is
@@ -578,6 +548,7 @@ enum Job {
 
 /// LFM3-Omni and one spoken conversation.
 pub struct VoiceChat {
+    output_muted: Arc<AtomicBool>,
     jobs: Option<mpsc::Sender<Job>>,
     thread: Option<JoinHandle<()>>,
     speed: f64,
@@ -595,13 +566,16 @@ impl VoiceChat {
         let (ready, loaded) = mpsc::channel();
         let (jobs, inbox) = mpsc::channel();
         let (model, projector) = (model.to_path_buf(), projector.to_path_buf());
+        let output_muted = Arc::new(AtomicBool::new(false));
+        let muted = Arc::clone(&output_muted);
         let thread = std::thread::Builder::new()
             .name("pr3-voice".to_string())
-            .spawn(move || run(&model, &projector, config, &ready, &inbox))
+            .spawn(move || run(&model, &projector, config, &ready, &inbox, muted))
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         match loaded.recv() {
             Ok(Ok(speed)) => Ok(Self {
                 jobs: Some(jobs),
+                output_muted,
                 thread: Some(thread),
                 speed,
             }),
@@ -616,8 +590,14 @@ impl VoiceChat {
         }
     }
 
-    /// Seconds of speech the model made in a second while it warmed up, saying that it
-    /// needs a moment: above 1 it speaks faster than it is heard. On a GPU the first
+    /// Skip speech synthesis while keeping the transcript and conversation.
+    /// Once unmuted, resume at a phrase boundary.
+    pub fn mute_output(&self, muted: bool) {
+        self.output_muted.store(muted, Ordering::SeqCst);
+    }
+
+    /// Seconds of speech generated per second during silent warm-up.
+    /// Above 1 the model speaks faster than it is heard. On a GPU the first
     /// sentence is slower than the rest, as the GPU prepares its work; on a CPU it is
     /// about as fast as a call's.
     pub fn speed(&self) -> f64 {
@@ -726,6 +706,7 @@ fn voiced(audio: &[f32]) -> usize {
 }
 
 struct Conversation {
+    output_muted: Arc<AtomicBool>,
     llama: ffi::Loaded,
     instructions: String,
     language: String,
@@ -748,8 +729,6 @@ struct Conversation {
     writer_waits: bool,
     /// The call's exchanges so far: what the user said and what PR3 said back.
     exchanges: Vec<(String, String)>,
-    /// PR3 saying that it needs a moment, made once when the model loads.
-    moment: Vec<Vec<f32>>,
     /// Whether the last answer was the writer's, with current facts: a doubt about them
     /// next goes to the writer too.
     facts_last: bool,
@@ -764,6 +743,7 @@ fn run(
     config: VoiceConfig,
     ready: &mpsc::Sender<Result<f64, EngineError>>,
     inbox: &mpsc::Receiver<Job>,
+    output_muted: Arc<AtomicBool>,
 ) {
     let loaded = backend().and_then(|_| {
         ffi::Loaded::load(
@@ -811,6 +791,7 @@ fn run(
         }
     };
     let mut talk = Conversation {
+        output_muted,
         llama,
         instructions: config.instructions,
         language: config.language,
@@ -824,7 +805,6 @@ fn run(
         writer: config.writer,
         writer_waits: config.writer_waits,
         exchanges: Vec::new(),
-        moment: Vec::new(),
         facts_last: false,
         spoken_per_char: None,
     };
@@ -871,10 +851,8 @@ impl Conversation {
     /// Hears, answers and speaks, unheard, and forgets it. The GPU prepares its work
     /// the first time each kind is run, which would otherwise slow the call's first
     /// answer (on a Mac, its first sound came 755 ms after the user stopped, against
-    /// about 320 ms for later answers). What it speaks is PR3 saying that it needs a
-    /// moment, kept to be said at once when it does; answers how many seconds of it
-    /// were made in a second, the better of two tries when the first is below real
-    /// time.
+    /// about 320 ms for later answers). Measure speech speed with a greeting in the
+    /// call's language and discard the audio.
     fn warm_up(&mut self) -> f64 {
         let stop = AtomicBool::new(false);
         let _ = self.hear(&[0.0; HEARD_RATE as usize / 2]);
@@ -883,29 +861,24 @@ impl Conversation {
         if self.write(ffi::TALK, 0, &opening, true).is_ok() {
             let _ = self.llama.pick_text();
         }
-        let mut audio = Vec::new();
-        let mut speed = self.say_moment(&stop, &mut audio);
+        let sample = greeting(&self.language, None);
+        let mut speed = self.measure_speech(&sample, &stop);
         if speed < 1.0 {
             // One slow sentence can be the device busy for a moment: on a Galaxy S25
             // Ultra one warm-up made speech at 0.47 times real time and the next, a
             // minute later, at 1.59. So it is timed again, and the faster counts.
-            speed = speed.max(self.say_moment(&stop, &mut Vec::new()));
+            speed = speed.max(self.measure_speech(&sample, &stop));
         }
-        self.moment = audio;
-        self.llama.clear(ffi::SPEECH);
         self.start_over();
         speed
     }
 
-    /// Says that PR3 needs a moment, into `audio`; answers how many seconds of speech
-    /// were made a second.
-    fn say_moment(&mut self, stop: &AtomicBool, audio: &mut Vec<Vec<f32>>) -> f64 {
+    fn measure_speech(&mut self, text: &str, stop: &AtomicBool) -> f64 {
         let started = Instant::now();
-        let _ = self.speak(moment(&self.language, self.voice), stop, &mut |piece| {
-            audio.push(piece);
-        });
+        let mut samples = 0;
+        let _ = self.speak(text, stop, &mut |piece| samples += piece.len());
         let took = started.elapsed().as_secs_f64();
-        let made = audio.iter().map(Vec::len).sum::<usize>() as f64 / f64::from(SPOKEN_RATE);
+        let made = samples as f64 / f64::from(SPOKEN_RATE);
         if took > 0.0 { made / took } else { 0.0 }
     }
 
@@ -1133,7 +1106,7 @@ impl Conversation {
         };
         // Asked after a price or a market, or doubting the facts just given, the writer
         // answers at once: the model's own answer would rest on what it knew when it was
-        // trained, and drafting it first held the moment back by 1.5 to 3 seconds on a
+        // trained, and drafting it first delayed the answer by 1.5 to 3 seconds on a
         // phone.
         let facts_last = std::mem::take(&mut self.facts_last);
         let asked_at_once = (asks_current_facts(heard) || (facts_last && doubts_facts(heard)))
@@ -1216,11 +1189,9 @@ impl Conversation {
         Ok(whole)
     }
 
-    /// Has `writer` answer `heard` on a thread of its own and says each sentence as it
-    /// is written, saying first that PR3 needs a moment if none is whole within
-    /// [`MOMENT_AFTER`]. `None` when it said nothing, unstopped, as when the writer fails
-    /// because no chat model is loaded: then the context is as the draft left it, since
-    /// the moment is said from speech made before.
+    /// Run the writer on its own thread. Wait silently for a complete phrase, then
+    /// speak while the writer continues. If it fails before providing an answer,
+    /// return None so the call model can resume its draft.
     fn consult(
         &mut self,
         writer: &Arc<dyn Writer>,
@@ -1229,7 +1200,6 @@ impl Conversation {
         spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
         stop: &Arc<AtomicBool>,
     ) -> Result<Option<(String, bool)>, EngineError> {
-        let asked = Instant::now();
         let (pieces, written) = mpsc::channel::<Result<String, String>>();
         // Set while speech is made, when the writer waits for it.
         let making = Arc::new(AtomicBool::new(false));
@@ -1259,28 +1229,16 @@ impl Conversation {
 
         let mut sentences = Sentences::default();
         let mut said = SoFar::new(heard);
-        let mut waited_aloud = false;
         loop {
             if stop.load(Ordering::SeqCst) {
                 return Ok(Some((said.text, true)));
             }
-            let next = written.recv_timeout(Duration::from_millis(50));
-            let mut whole = Vec::new();
-            match next {
-                Ok(Ok(piece)) => whole = sentences.push(&piece),
+            // Poll only for cancellation. A slow writer never triggers playback.
+            let whole = match written.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(piece)) => sentences.push(&piece),
                 Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-            if said.text.is_empty()
-                && whole.is_empty()
-                && !waited_aloud
-                && asked.elapsed() >= MOMENT_AFTER
-            {
-                waited_aloud = true;
-                for audio in &self.moment {
-                    let _ = spoken.send(Ok(Spoken::Audio(audio.clone())));
-                }
-            }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            };
             for sentence in whole {
                 let _held = Holding::new(&making, self.writer_waits);
                 // Returning drops the channel, so the writer stops at its next piece.
@@ -1319,7 +1277,7 @@ impl Conversation {
             format!(" {piece}")
         };
         let _ = spoken.send(Ok(Spoken::Text(text.clone())));
-        if !self.say(piece, spoken, stop)? {
+        if !self.output_muted.load(Ordering::SeqCst) && !self.say(piece, spoken, stop)? {
             return Ok(Some(true));
         }
         so_far.named |= first && names_itself(piece);
@@ -1370,7 +1328,7 @@ impl Conversation {
         let most = 25 + 2 * text.chars().count();
         let mut said = true;
         for frame in 0..most {
-            if stop.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst) || self.output_muted.load(Ordering::SeqCst) {
                 said = false;
             }
             let step = if said {
@@ -1413,7 +1371,8 @@ impl Conversation {
                 );
             }
         }
-        Ok(said)
+        // Mute ends only this phrase's audio. Interrupting the call ends the reply.
+        Ok(!stop.load(Ordering::SeqCst))
     }
 }
 
@@ -1536,31 +1495,29 @@ impl Sentences {
 
     /// Where the pending text's first piece to say ends, if it is whole.
     fn cut(&self) -> Option<usize> {
-        let chars: Vec<(usize, char)> = self.pending.char_indices().collect();
         let mut words = 0;
-        let mut in_word = false;
-        for (i, &(at, c)) in chars.iter().enumerate() {
-            let next = chars.get(i + 1).map(|&(_, n)| n);
-            if c == '\n' {
-                return Some(at + 1);
+        let mut at = 0;
+        for part in self.pending.split_inclusive(char::is_whitespace) {
+            at += part.len();
+            if part.ends_with('\n') {
+                return Some(at);
             }
-            if c.is_whitespace() {
-                in_word = false;
-                if words >= LONGEST_SENTENCE {
-                    return Some(at);
-                }
+            let Some(word) = part.strip_suffix(char::is_whitespace) else {
+                break; // The next token may complete this word or decimal.
+            };
+            if word.is_empty() {
                 continue;
             }
-            if !in_word {
-                words += 1;
-                in_word = true;
-            }
-            let ends = matches!(c, '.' | '!' | '?' | '…' | '؟' | '۔');
-            let pauses = matches!(c, ',' | ';' | ':' | '،' | '؛');
-            if next.is_some_and(char::is_whitespace)
-                && (ends || (pauses && !self.cut_any && words >= FIRST_CLAUSE))
+            words += 1;
+            let bare = word.trim_end_matches(['”', '’', '"', '\'', ')', ']', '»']);
+            let ends = bare.ends_with(['!', '?', '…', '؟', '۔'])
+                || (bare.ends_with('.') && !abbreviation(bare));
+            let pause = bare.ends_with([',', ';', ':', '،', '؛']);
+            if ends
+                || (pause && !self.cut_any && words >= FIRST_CLAUSE)
+                || words >= LONGEST_SENTENCE
             {
-                return Some(at + c.len_utf8());
+                return Some(at);
             }
         }
         None
@@ -1572,6 +1529,15 @@ impl Sentences {
         let rest = rest.trim();
         (!rest.is_empty()).then(|| rest.to_string())
     }
+}
+
+/// Keep titles and initials with the words that follow them in a single breath.
+fn abbreviation(word: &str) -> bool {
+    let word = word.trim_start_matches(['“', '‘', '"', '\'', '(', '[', '«']);
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "dr." | "mr." | "ms." | "mrs." | "prof." | "e.g." | "i.e."
+    ) || (word.len() == 2 && word.as_bytes()[0].is_ascii_uppercase())
 }
 
 /// `text` as it should sound: Markdown's markers and symbols the voice would read out
@@ -1864,23 +1830,6 @@ mod tests {
         assert!(!so_far.ends_before("I was built by Pooya Eimandar."));
     }
 
-    #[test]
-    fn every_language_has_a_moment_to_say() {
-        for (tag, _) in LANGUAGES {
-            for voice in [Gender::Female, Gender::Male] {
-                let said = moment(tag, voice);
-                assert!(said.chars().any(char::is_alphanumeric), "{tag}");
-                assert_eq!(
-                    *tag == "en" || *tag == "en-GB",
-                    said == "One moment, let me think.",
-                    "{tag} has its own"
-                );
-            }
-        }
-        assert_ne!(moment("he", Gender::Female), moment("he", Gender::Male));
-        assert_eq!(moment("de", Gender::Female), moment("de", Gender::Male));
-    }
-
     fn cut(pieces: &[&str]) -> Vec<String> {
         let mut sentences = Sentences::default();
         let mut out: Vec<String> = pieces.iter().flat_map(|p| sentences.push(p)).collect();
@@ -1899,6 +1848,19 @@ mod tests {
             ["الرباط هي العاصمة.", "هل تريد المزيد؟", "نعم"]
         );
         assert_eq!(cut(&["One\nTwo"]), ["One", "Two"]);
+    }
+
+    #[test]
+    fn titles_and_initials_stay_together_and_quoted_sentences_stream() {
+        let mut speech = Sentences::default();
+        assert!(speech.push("Dr. A. Riv").is_empty());
+        assert!(speech.push("era said, “It's 3.").is_empty());
+        assert_eq!(speech.push("5.” Next"), ["Dr. A. Rivera said, “It's 3.5.”"]);
+        assert_eq!(speech.finish().as_deref(), Some("Next"));
+        assert_eq!(
+            cut(&["Try fruit, e.g. apples or pears. ", "Enjoy!"]),
+            ["Try fruit, e.g. apples or pears.", "Enjoy!"]
+        );
     }
 
     #[test]

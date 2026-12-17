@@ -1,3 +1,4 @@
+import { workbook_reply_supported } from "./core/pr3_web.js";
 import { Wllama } from "./inference/index.js";
 import routePrompt from "./search-route.js";
 
@@ -39,6 +40,31 @@ export async function openModel(file, digest) {
             if (!await fits([{ role: "system", content: INSTRUCTIONS }, { role: "user", content: text }], chatTools(specs))) {
                 throw tooLong();
             }
+        },
+        async workbookReply({ system, evidence, question }, signal) {
+            // A single isolated, tool-free turn. Shorten only whole evidence
+            // records, retaining the question and most relevant source rows.
+            while (evidence.length) {
+                signal.throwIfAborted();
+                const messages = [
+                    { role: "system", content: system },
+                    { role: "user", content: "Workbook evidence (JSON lines)\n" + evidence.join("\n") + "\nLatest user question\n" + question },
+                ];
+                if (await fits(messages, [])) {
+                    const response = await engine.createChatCompletion({
+                        messages, temperature: 0, max_tokens: REPLY,
+                        chat_template_kwargs: { enable_thinking: false }, abortSignal: signal,
+                    });
+                    const reply = response.choices[0]?.message;
+                    if (!reply?.content?.trim() || reply.tool_calls?.length) throw Error("No local reply.");
+                    if (!workbook_reply_supported(reply.content, JSON.stringify(evidence))) {
+                        throw Error("Unverified workbook reference.");
+                    }
+                    return reply.content.trim();
+                }
+                evidence.pop();
+            }
+            throw tooLong();
         },
         async routeSearch(text, signal) {
             const response = await engine.createChatCompletion({

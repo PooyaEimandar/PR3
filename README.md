@@ -8,6 +8,7 @@ PR3 is an open-source, privacy-first personal AI runtime that works **offline on
 - **The model proposes, PR3 decides.** Every model output is an untrusted proposal. Consequential actions go through a structured intent, a deterministic policy, your approval with Face ID, Touch ID or a fingerprint, a one-use capability and a hash-chained audit log.
 - **Memory you own.** Local, inspectable and deletable, with the provenance of every fact.
 - **[Photos to Excel](doc/photos-to-excel.md).** Attach photos and type “Convert these photos to Excel” or start with `/excel`. Review the recognized values against the images and export a workbook offline. Available in the native and browser apps, with a local server command and an embedded Rust API.
+- **[Ask about Excel files](doc/excel-analysis.md).** Attach a workbook to review it, ask follow-up questions with a local model, compare sheets or save a revised copy offline.
 - **Search your documents.** Ask about an imported PDF, Word document, or text file and open the cited passage to check the answer.
 - **Historical security evidence.** On [AgentDojo](https://arxiv.org/abs/2406.13352), with the same model, no prompt-injection attack that needed a tool call got through PR3 in any of its four suites, where a plain tool-calling loop let up to 57% through ([results and build limitations](doc/benchmarks.md#86-results-so-far)). These earlier frozen suites do not certify the current document build.
 

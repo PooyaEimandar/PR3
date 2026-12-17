@@ -1,0 +1,29 @@
+[package]
+name = "pr3-workbook"
+description = "Offline Excel reading and decimal analysis for PR3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["xlsx"]
+local-model = ["xlsx", "dep:pr3-llamacpp"]
+xlsx = ["dep:zip", "dep:roxmltree", "dep:time"]
+
+[dependencies]
+pr3-llamacpp = { path = "../pr3-llamacpp", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+rust_decimal = { version = "1.43", default-features = false }
+zip = { version = "9.9", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
+roxmltree = { version = "0.20", optional = true }
+time = { version = "0.3", default-features = false, optional = true }
+
+[dev-dependencies]
+pr3-photos.workspace = true

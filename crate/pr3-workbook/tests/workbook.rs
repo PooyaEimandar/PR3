@@ -1,0 +1,565 @@
+#![cfg(feature = "xlsx")]
+#![allow(clippy::disallowed_macros, clippy::expect_used)]
+use pr3_photos::{Row, report_workbook, workbook};
+use pr3_workbook::{Answer, analyze, read};
+const TRADE: &[u8] = include_bytes!("trades.xlsx");
+
+fn ask(question: &str) -> Answer {
+    let book = read(TRADE).expect("read trades fixture");
+    analyze(&book, question, None, None).expect("valid workbook question")
+}
+
+#[test]
+fn compressed_excel_shared_strings_cached_formulas_and_dates() {
+    let book = read(TRADE).unwrap();
+    assert_eq!(book.len(), 2);
+    let sheet = &book[0];
+    assert_eq!(sheet.name, "January");
+    assert_eq!(sheet.rows.len(), 4);
+    assert_eq!(sheet.rows[0].get(0), "BTC");
+    assert_eq!(sheet.rows[0].get(6), "2026-01-01");
+    assert_eq!(sheet.rows[0].get(7), "000100");
+    assert_eq!(sheet.rows[0].get(8), "0.8125");
+    assert_eq!(sheet.rows[2].get(4), "");
+    assert!(sheet.notes.iter().any(|s| s.contains("3 formula")));
+    assert!(sheet.notes.iter().any(|s| s.contains("hidden")));
+    assert_eq!(ask("summary").rows.len(), 5);
+}
+
+#[test]
+fn filtering_and_grouping_use_raw_decimals() {
+    let a = ask("Total revenue by Region");
+    assert_eq!(a.rows[1], ["East", "240.2", "2"]);
+    assert!(a.summary.starts_with("502.7 "));
+    assert_eq!(ask("sum revenue where region = east").rows[0][1], "240.2");
+    assert_eq!(ask("average revenue where amount >= 2").rows[1][1], "250.2");
+    assert_eq!(ask("Revenue by Month").rows[0], ["2026-01", "502.7", "4"]);
+    assert_eq!(ask("sum revenue for BTC").rows[0][1], "240.2");
+    assert_eq!(ask("sum revenue where Price=40.0").rows[0][1], "250.2");
+    assert!(ask("count rows where Cost > 80").summary.starts_with("1 "));
+    assert_eq!(ask("total revenue by City").title, "Check the question");
+}
+
+#[test]
+fn multiple_sheets_and_followups() {
+    let b = read(TRADE).unwrap();
+    let a = ask("compare revenue across sheets");
+    assert_eq!(a.rows[1], ["February", "605.7", "1 / 1"]);
+    assert!(a.summary.ends_with("= 103"));
+    let b_mean = analyze(
+        &b,
+        "What is the average?",
+        Some("February"),
+        a.metric.as_deref(),
+    )
+    .unwrap();
+    assert!(b_mean.summary.starts_with("605.7 "));
+    assert_eq!(
+        ask("compare January and February")
+            .rows
+            .iter()
+            .find(|r| r[0] == "Revenue")
+            .unwrap(),
+        &["Revenue", "502.7", "605.7", "103"]
+    );
+    assert_eq!(ask("total revenue in February").sheet, "February");
+}
+
+#[test]
+fn quality_checks_and_ranking_keep_original_row_numbers() {
+    assert_eq!(
+        ask("duplicate rows")
+            .rows
+            .iter()
+            .map(|r| r[0].as_str())
+            .collect::<Vec<_>>(),
+        ["2", "5"]
+    );
+    assert_eq!(ask("find 000100").rows.len(), 2);
+    assert_eq!(
+        ask("which rows have missing cost?").rows[0],
+        ["Cost", "1", "4"]
+    );
+    assert_eq!(ask("top 2 by Revenue").rows[0], ["ETH", "250.2", "3"]);
+    assert_eq!(ask("which asset has the lowest price?").rows[0][1], "3.25");
+    assert_eq!(ask("show rows containing ETH").rows.len(), 2);
+    assert_eq!(ask("find all missing values").rows.len(), 4);
+}
+
+#[test]
+fn portfolio_and_profit_are_computed_with_decimal_arithmetic() {
+    assert!(
+        ask("What is this portfolio worth?")
+            .summary
+            .starts_with("101.625 ")
+    );
+    assert!(
+        ask("Calculate profit and loss")
+            .summary
+            .starts_with("360.2 ")
+    );
+    assert!(
+        ask("profit by region")
+            .notes
+            .iter()
+            .any(|note| note.contains("1 blank"))
+    );
+    assert_eq!(ask("total code").title, "Check the question");
+    assert_eq!(ask("total unicorns").title, "Check the question");
+    assert_eq!(ask("show me the future").title, "Check the question");
+}
+
+#[test]
+fn photo_exports_recognize_inner_headings_and_keep_identifiers() {
+    let make = |asset: &str, amount: &str, price: &str| Row {
+        photo: 1,
+        cells: vec![asset.into(), amount.into(), price.into()],
+    };
+    let bytes = workbook(
+        &[
+            make("Asset", "Amount", "Price"),
+            make("000100", "0.00000001", "90000"),
+            make("ABC", "2.500", "0.020"),
+        ],
+        false,
+    )
+    .unwrap();
+    let book = read(&bytes).unwrap();
+    assert_eq!(book[0].rows[0].get(1), "000100");
+    let a = analyze(&book, "portfolio value", None, None).unwrap();
+    assert_eq!(a.rows[0][0], "ABC");
+    assert!(a.summary.starts_with("0.0509 "));
+}
+
+#[test]
+fn reports_preserve_literal_data_and_source_references() {
+    let data = vec![
+        vec!["Metric".into(), "Value".into()],
+        vec!["=1+1".into(), "0000789".into()],
+    ];
+    let file = report_workbook(&data).unwrap();
+    assert!(!file.windows(3).any(|b| b == b"<f>"));
+    let sheet = read(&file).unwrap();
+    assert_eq!(sheet[0].name, "Analysis");
+    assert_eq!(sheet[0].rows[0].cells, data[1]);
+    assert!(report_workbook(&[vec!["\0".into()]]).is_err());
+}
+
+#[test]
+fn file_and_question_limits() {
+    assert!(read(b"not a spreadsheet").is_err());
+    assert!(read(b"PK\x03\x04invalid").is_err());
+    assert!(read(&vec![0; pr3_workbook::MAX_BYTES + 1]).is_err());
+    assert!(analyze(&read(TRADE).unwrap(), &"x".repeat(2049), None, None).is_err());
+}
+
+#[test]
+fn unrelated_photo_tables_do_not_mix_values() {
+    let row = |photo, texts: &[&str]| Row {
+        photo,
+        cells: texts.iter().map(|s| s.to_string()).collect(),
+    };
+    let mut rows = vec![
+        row(1, &["Asset", "Amount", "Price"]),
+        row(1, &["BTC", "0.5", "2"]),
+        row(2, &["Code", "Balance"]),
+        row(2, &["000123", "90"]),
+    ];
+    let book = read(&workbook(&rows, false).unwrap()).unwrap();
+    assert_eq!(book.len(), 2);
+    assert_eq!(
+        analyze(&book, "total amount", None, None).unwrap().rows[0][1],
+        "0.5"
+    );
+    assert_eq!(
+        analyze(&book, "total balance", Some("Photo 2"), None)
+            .unwrap()
+            .rows[0][1],
+        "90"
+    );
+    rows[2] = row(2, &["Asset", "Amount", "Price"]);
+    let book = read(&workbook(&rows, false).unwrap()).unwrap();
+    assert_eq!(book.len(), 1);
+    assert_eq!(book[0].rows.len(), 2);
+}
+
+fn package(sheet: &str) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, xml) in [
+        (
+            "xl/workbook.xml",
+            r#"<workbook><sheets><sheet id="1" name="Rates"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships><Relationship Id="1" Target="/xl/worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        ("xl/worksheets/sheet1.xml", sheet),
+    ] {
+        zip.start_file(name, options).expect("start fixture part");
+        zip.write_all(xml.as_bytes()).expect("write fixture part");
+    }
+    zip.finish().expect("finish fixture").into_inner()
+}
+
+#[test]
+fn malformed_tables_and_unsafe_xml_are_rejected() {
+    for row in [
+        r#"<row r="1"><c r="XFD1"><v>1</v></c></row>"#,
+        r#"<row r="1048577"><c><v>42</v></c></row>"#,
+        r#"<row><c t="s"><v>75</v></c></row>"#,
+        r#"<row><c r="B1"><v>1</v></c><c r="A1"><v>2</v></c></row>"#,
+    ] {
+        assert!(
+            read(&package(&format!(
+                "<worksheet><sheetData>{row}</sheetData></worksheet>"
+            )))
+            .is_err()
+        );
+    }
+    assert!(
+        read(&package(
+            r#"<!DOCTYPE worksheet [<!ENTITY example "test">]><worksheet><sheetData/></worksheet>"#
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn uncached_formulas_are_not_recalculated_and_hidden_rows_are_disclosed() {
+    let book = read(&package(
+        r#"<worksheet><sheetData>
+        <row r="1"><c t="str"><v>Amount</v></c></row>
+        <row r="3"><c><f>2+2</f></c><c t="str"><v>abc</v></c></row>
+        <row r="8" hidden="1"><c><v>8</v></c></row>
+    </sheetData></worksheet>"#,
+    ))
+    .unwrap();
+    let a = analyze(&book, "total amount", None, None).unwrap();
+    assert!(a.notes.iter().any(|n| n.contains("1 without saved")));
+    assert!(a.notes.iter().any(|n| n.contains("1 hidden")));
+    assert_eq!(a.rows[0][1], "8");
+    assert_eq!(book[0].rows[1].number, 8);
+}
+
+#[test]
+fn ambiguous_requests_do_not_choose_an_arbitrary_measure() {
+    assert_eq!(ask("sum revenue and cost").title, "Check the question");
+    assert_eq!(ask("sum BTC revenue").title, "Check the question");
+    assert_eq!(
+        ask("sum revenue where Price > 1 and Amount < 10").title,
+        "Check the question"
+    );
+    assert_eq!(ask("missing revenue and cost").title, "Check the question");
+    let book = read(TRADE).unwrap();
+    assert_eq!(
+        analyze(
+            &book,
+            "compare January and February",
+            Some("January"),
+            Some("Revenue")
+        )
+        .unwrap()
+        .title,
+        "Comparison of column totals"
+    );
+    assert_eq!(
+        analyze(&book, "total fees", None, Some("Revenue"))
+            .unwrap()
+            .title,
+        "Check the question"
+    );
+}
+
+#[test]
+fn followup_review_locates_exclusions_after_the_old_notes_limit() {
+    let rows = (0..32)
+        .map(|r| pr3_workbook::Row {
+            number: r + 1,
+            cells: (0..18)
+                .map(|i| {
+                    let skipped = [0, 0, 2, 1, 1, 1, 0, 2, 1, 1, 1, 0, 9, 2, 1, 2, 0, 0][i];
+                    if r > 0 && r <= skipped {
+                        "heading".into()
+                    } else {
+                        "13.25".into()
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    let book = [pr3_workbook::Sheet::from_rows("Sheet1".into(), rows).unwrap()];
+    let summary = analyze(&book, "summary", None, None).unwrap();
+    assert_eq!(summary.rows[14][7], "1");
+    assert_eq!(summary.rows[15][7], "2");
+    assert!(summary.notes.iter().any(|s| s.contains("24 nonblank")));
+    for prompt in [
+        "is it correct?",
+        "where is the issue?",
+        "please review this workbook",
+        "revise and re-generate the correct one",
+    ] {
+        let a = analyze(&book, prompt, None, None).unwrap();
+        assert!(a.summary.contains("24 nonblank"), "{}", a.summary);
+        assert_eq!(a.rows[0][0], "Column M");
+        assert!(a.rows[0][2].contains("M10"));
+        assert!(a.rows.iter().any(|r| r[2].contains("O2")));
+        assert!(a.rows.iter().any(|r| r[2].contains("P3")));
+        assert!(a.edits.is_empty());
+    }
+}
+
+#[test]
+fn review_separates_formula_errors_missing_results_and_possible_double_counts() {
+    let book = read(&package(
+        r###"<worksheet><sheetData>
+        <row><c t="str"><v>Amount</v></c></row>
+        <row><c><v>20</v></c></row>
+        <row><c><f>A2*2</f><v>40</v></c></row>
+        <row><c><f>SUM(A2:A3)</f><v>60</v></c></row>
+        <row><c t="e"><f>#REF!</f><v>#REF!</v></c></row>
+        <row><c><f>SUM(B2:B5)</f></c></row>
+    </sheetData></worksheet>"###,
+    ))
+    .unwrap();
+    let a = analyze(&book, "is it correct?", None, None).unwrap();
+    for (address, issue) in [
+        ("A4", "double count"),
+        ("A5", "Excel error"),
+        ("A6", "No saved"),
+    ] {
+        assert!(
+            a.rows
+                .iter()
+                .any(|r| r[0] == address && r[1].contains(issue)),
+            "{:?}",
+            a.rows
+        );
+    }
+    let details = analyze(&book, "what is the formula in A3?", None, None).unwrap();
+    assert_eq!(details.rows[0][3], "=A2*2");
+}
+
+#[test]
+fn model_context_contains_selected_data_and_recent_history_only() {
+    let book = read(TRADE).unwrap();
+    let history = [pr3_workbook::Exchange {
+        question: "Total revenue by region".into(),
+        answer: "East was 240.2".into(),
+    }];
+    let answer =
+        pr3_workbook::ask(&book, "Why might that be?", Some("January"), None, &history).unwrap();
+    let text = answer.prompt.unwrap().user_message();
+    assert!(text.contains("East was 240.2") && text.contains("D2=120.1"));
+    assert!(!text.contains("SOL") && !text.contains("Hidden"));
+    assert!(
+        pr3_workbook::ask(&book, "sum Revenue", None, None, &history)
+            .unwrap()
+            .prompt
+            .is_none()
+    );
+    let a = pr3_workbook::ask(&book, "Where is the issue?", None, None, &history).unwrap();
+    assert!(a.answer.rows.iter().any(|row| row[2].contains("E4")));
+    assert!(a.answer.rows.iter().any(|row| row[0] == "Rows 2, 5"));
+}
+
+#[test]
+fn corrected_copy_preserves_other_tabs_formulas_styles_and_literal_strings() {
+    let book = read(TRADE).unwrap();
+    let a = analyze(
+        &book,
+        "Set E4 to 10.25; change A2 to =1+1; Set H3 to 000001",
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(a.edits.len(), 3);
+    let copy = pr3_workbook::revise(TRADE, &a.edits).unwrap();
+    let revised = read(&copy).unwrap();
+    assert_eq!(revised[0].rows[2].get(4), "10.25");
+    assert_eq!(revised[0].rows[0].get(0), "=1+1");
+    assert_eq!(revised[0].rows[1].get(7), "000001");
+    assert_eq!(revised[0].rows[0].get(6), "2026-01-01");
+    assert_eq!(revised[1].rows[0].get(0), "SOL");
+    assert_eq!(book[0].rows[2].get(4), "");
+    assert!(
+        revised[0]
+            .notes
+            .iter()
+            .any(|n| n.contains("3 without saved"))
+    );
+    assert!(
+        analyze(&book, "Set I2 to 7", None, None)
+            .unwrap()
+            .edits
+            .is_empty()
+    );
+    assert!(pr3_workbook::revise(&copy, &a.edits).is_err());
+    let mut tampered = a.edits;
+    tampered[0].cell = "A2\"/>".into();
+    assert!(pr3_workbook::revise(TRADE, &tampered).is_err());
+}
+
+#[test]
+fn model_review_cannot_cite_unreported_cells_or_use_history_as_verification() {
+    let history = [pr3_workbook::Exchange {
+        question: "Is I5 blank?".into(),
+        answer: "Please check I5.".into(),
+    }];
+    let prompt = pr3_workbook::ask(
+        &read(TRADE).unwrap(),
+        "Where is the issue?",
+        Some("January"),
+        None,
+        &history,
+    )
+    .unwrap()
+    .prompt
+    .unwrap();
+    assert!(pr3_workbook::supported(
+        "Check E4 and I4.",
+        &prompt.evidence
+    ));
+    assert!(!pr3_workbook::supported("Check $I$5.", &prompt.evidence));
+    assert!(!pr3_workbook::supported("Check I40.", &prompt.evidence));
+    let a = ask("Please fill missing Cost with 10");
+    assert_eq!(a.edits.len(), 1);
+    assert_eq!(a.edits[0].cell, "E4");
+    assert_eq!(a.edits[0].value, "10");
+    assert!(
+        ask("Please fix it and regenerate the correct one")
+            .edits
+            .is_empty()
+    );
+    assert_eq!(ask("Can you set E4 to 19.1?").edits[0].value, "19.1");
+}
+
+#[test]
+fn literal_values_do_not_select_a_different_sheet_or_supply_stale_context() {
+    let book = read(TRADE).unwrap();
+    for q in [
+        "Set A2 to February",
+        "A2=February",
+        "Can you change A2 to February?",
+        "A2 should be February",
+    ] {
+        let a = analyze(&book, q, Some("January"), None).unwrap();
+        assert_eq!(a.sheet, "January");
+        assert_eq!(a.edits[0].before, "BTC");
+        let copy = pr3_workbook::revise(TRADE, &a.edits).unwrap();
+        let revised = read(&copy).unwrap();
+        assert_eq!(revised[0].rows[0].get(0), "February");
+        assert_eq!(revised[1].rows[0].get(0), "SOL");
+    }
+    assert_eq!(ask("Find February").sheet, "January");
+    assert_eq!(
+        ask("Fill missing Region with February").edits[0].sheet,
+        "January"
+    );
+    assert!(analyze(&book, "Set A2 to BTC", Some("missing"), None).is_err());
+    let prior = [pr3_workbook::Exchange {
+        question: "January only".into(),
+        answer: "private detail".into(),
+    }];
+    let result =
+        pr3_workbook::ask(&book, "Explain February", Some("January"), None, &prior).unwrap();
+    assert_eq!(result.answer.sheet, "February");
+    assert!(
+        !result
+            .prompt
+            .unwrap()
+            .user_message()
+            .contains("private detail")
+    );
+    let invalid = pr3_workbook::ask(&book, "Please change I2 to 3", None, None, &[]).unwrap();
+    assert!(invalid.prompt.is_none());
+    assert!(invalid.answer.summary.contains("formula"));
+}
+
+#[test]
+fn pending_changes_can_be_restored_without_saving_a_no_op() {
+    assert_eq!(ask("Set B3 to 2.5").unchanged, ["B3"]);
+    let combined = ask("Set B3 to 2.5; set A2 to ETH");
+    assert_eq!(combined.unchanged, ["B3"]);
+    assert_eq!(combined.edits[0].cell, "A2");
+    let conflicting = ask("Set B3 to 2.5; set B3 to 2");
+    assert!(conflicting.unchanged.is_empty() && conflicting.edits.is_empty());
+    assert_eq!(conflicting.title, "Check the question");
+}
+
+#[test]
+fn products_use_named_columns_and_conditions_do_not_drop_operators() {
+    for q in [
+        "multiply Revenue by Amount",
+        "Revenue times Amount",
+        "Revenue multiplied by Amount",
+    ] {
+        let a = ask(q);
+        assert_eq!(a.title, "Total · Revenue × Amount");
+        assert!(a.summary.starts_with("685.55 "), "{}", a.summary);
+    }
+    for q in [
+        "multiply Revenue by Tax",
+        "Total column B and column C",
+        "count rows where Amount > 0 and Amount <= 1",
+    ] {
+        assert_eq!(ask(q).title, "Check the question", "{q}");
+    }
+    assert!(
+        ask("count rows where Amount is greater than 1")
+            .summary
+            .starts_with("1 ")
+    );
+    assert!(
+        ask("sum revenue where Amount is below 1")
+            .summary
+            .starts_with("240.2 ")
+    );
+}
+
+#[test]
+fn formula_only_rows_are_preserved_and_excluded_from_blank_edits() {
+    let input = package(
+        r#"<worksheet><sheetData>
+        <row><c t="str"><v>Cost</v></c><c t="str"><v>Label</v></c></row>
+        <row><c><f>1+1</f></c></row>
+        <row><c r="B3" t="str"><v>Missing</v></c></row>
+        <row><c t="e"><f>4/A3</f><v>#DIV/0!</v></c></row>
+    </sheetData></worksheet>"#,
+    );
+    let book = read(&input).unwrap();
+    let query = |q| analyze(&book, q, None, None).unwrap();
+    assert_eq!(query("What is the formula in A2?").rows[0][3], "=1+1");
+    assert_eq!(query("Missing Cost").rows[0], ["Cost", "1", "3"]);
+    let edits = query("Fill missing Cost with 2").edits;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].cell, "A3");
+    let copy = pr3_workbook::revise(&input, &edits).unwrap();
+    let revised = read(&copy).unwrap();
+    let review = analyze(&revised, "Review", None, None).unwrap();
+    assert!(
+        review
+            .rows
+            .iter()
+            .any(|row| row[0] == "A4" && row[1] == "No saved formula result")
+    );
+    assert!(!review.summary.contains("Excel errors"));
+}
+
+#[test]
+fn revisions_do_not_write_invisible_merged_values_or_overwrite_array_results() {
+    for sheet in [
+        r#"<worksheet><sheetData><row><c><v>1</v></c><c><v>2</v></c></row></sheetData><mergeCells><mergeCell ref="A1:B1"/></mergeCells></worksheet>"#,
+        r#"<worksheet><sheetData><row><c><f t="array" ref="A1:B1">TRANSPOSE(D1:D2)</f><v>1</v></c><c><v>2</v></c></row></sheetData></worksheet>"#,
+    ] {
+        let input = package(sheet);
+        let edits = analyze(&read(&input).unwrap(), "Set B1 to 3", None, None)
+            .unwrap()
+            .edits;
+        assert_eq!(edits.len(), 1);
+        assert!(pr3_workbook::revise(&input, &edits).is_err());
+    }
+}

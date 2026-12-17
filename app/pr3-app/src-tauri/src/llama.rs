@@ -87,6 +87,14 @@ impl Backend for LlamaBackend {
         true
     }
 
+    fn workbook_reply(
+        &self,
+        prompt: &pr3_workbook::Prompt,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Option<Result<String, String>> {
+        Some(prompt.complete(&self.engine, cancel))
+    }
+
     fn generate_memory_review(
         &self,
         request: &InferenceRequest,

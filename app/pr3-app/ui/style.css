@@ -1008,8 +1008,8 @@ button.link { padding: 0; background: transparent; color: var(--accent); font-we
 .licence-dialog { width: min(640px, calc(100vw - 32px)); }
 .licence-dialog pre { max-height: min(60vh, 520px); overflow: auto; margin: 0 0 14px; white-space: pre-wrap; font-size: 12px; color: var(--muted); }
 
-/* A call, over everything: who it is with and for how long at the top, the three
-   round buttons at the bottom. */
+/* A call, over everything: who it is with and for how long at the top, the call
+   controls at the bottom. */
 #call-screen {
   position: fixed; inset: 0; z-index: 20;
   display: flex; flex-direction: column; align-items: center;
@@ -1030,12 +1030,12 @@ button.link { padding: 0; background: transparent; color: var(--accent); font-we
 @media (prefers-reduced-motion: reduce) { #call-screen.speaking .call-avatar { animation: none; box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 25%, transparent); } }
 #call-name { margin: 10px 0 0; font-size: 28px; letter-spacing: -.03em; }
 #call-time { margin: 0; font-size: 17px; font-variant-numeric: tabular-nums; color: var(--muted); }
-#call-state { margin: 0; min-height: 1.3em; font-size: 14px; color: var(--muted); }
+#call-state { display: flex; align-items: center; margin: 0; min-height: 22px; font-size: 14px; color: var(--muted); }
 #call-caption {
   flex: 1; width: min(520px, 100%); margin: 24px 0; overflow: auto;
   font-size: 16px; line-height: 1.45; text-align: center; color: var(--text); overflow-wrap: anywhere;
 }
-.call-buttons { display: flex; justify-content: center; gap: 36px; }
+.call-buttons { display: flex; justify-content: center; width: 100%; gap: clamp(6px, calc((100% - 256px) / 3), 36px); }
 .call-round {
   display: flex; flex-direction: column; align-items: center; gap: 8px;
   padding: 0; background: transparent; color: var(--text); font-size: 13px; font-weight: 600;
@@ -1047,7 +1047,11 @@ button.link { padding: 0; background: transparent; color: var(--accent); font-we
 }
 .call-round[aria-pressed="true"] svg { background: var(--text); color: var(--bg); border-color: var(--text); }
 .call-round .muted-line { display: none; }
-#call-mute[aria-pressed="true"] .muted-line { display: inline; }
+.call-round[aria-pressed="true"] .muted-line { display: inline; stroke: currentColor; stroke-width: 2.5; }
+@media (max-width: 340px) {
+  .call-round { font-size: 12px; }
+  .call-round svg { width: 56px; height: 56px; padding: 15px; }
+}
 .call-round.end svg { background: #e5383b; border-color: #e5383b; color: #fff; }
 .call-round svg .fill, #call-return svg .fill { fill: currentColor; stroke: none; }
 /* A Mac has one speaker: the choice is a phone's. */
@@ -1107,4 +1111,55 @@ body.macos #call-speaker { display: none; }
   .photo-grid input { padding-inline: 4px; }
   .photo-grid .one-photo tr > :first-child { display: none; }
   .photo-grid td:last-child button { padding-inline: 8px; min-width: 32px; }
+}
+
+/* Local workbook questions use the same composer and an isolated review window. */
+#workbook-attachment:not(:empty) { margin: 4px 4px 8px; }
+#workbook {
+  background: var(--panel); color: var(--text); padding: 0;
+  width: min(94vw, 780px); max-width: none; max-height: 90vh; max-height: 90dvh;
+  border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 20px 65px #0003;
+}
+#workbook[open] { display: flex; flex-direction: column; }
+#workbook::backdrop { background: #06160ec2; }
+.workbook-heading, .workbook-scope { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.workbook-heading { padding: 12px 16px 6px; }
+.workbook-heading h2 { font-size: 18px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workbook-scope { padding: 4px 16px 12px; border-bottom: 1px solid var(--line); }
+.workbook-scope select { color: var(--accent); font: inherit; font-weight: 600; max-width: 50%; border: 0; background: var(--user); border-radius: 8px; padding: 6px; }
+.workbook-scope .meta { text-align: right; }
+.workbook-view { min-height: 110px; padding: 0 16px 14px; overflow: auto; overflow-wrap: anywhere; }
+.workbook-view h3 { margin: 12px 0 4px; color: var(--muted); font-size: 14px; }
+.workbook-view .meta, .workbook-status, .workbook-fields { font-size: 13px; margin: 7px 0; }
+.workbook-view summary { color: var(--accent); padding: 5px 0; font-size: 14px; }
+.workbook-view article { display: flow-root; }
+.workbook-question { font-size: 14px; margin: 12px 0 8px auto; width: fit-content; max-width: 90%; background: var(--user); border-radius: 12px; padding: 8px 12px; }
+.workbook-result { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 0 0 12px; }
+.workbook-status:empty { display: none; }
+.workbook-table { overflow: auto; max-height: 37vh; border: 1px solid var(--line); border-radius: 12px; }
+.workbook-table table { border-spacing: 0; width: 100%; font-size: 14px; text-align: left; font-variant-numeric: tabular-nums; }
+.workbook-table th { position: sticky; top: 0; background: var(--user); }
+.workbook-table td, .workbook-table th { white-space: nowrap; padding: 9px 12px; }
+.workbook-table tr + tr td { border-top: 1px solid var(--line); }
+.workbook-table progress { display: block; appearance: none; border: none; width: 100%; min-width: 70px; height: 6px; margin-top: 5px; background: var(--user); border-radius: 3px; overflow: hidden; accent-color: var(--accent); }
+.workbook-table progress::-webkit-progress-bar { background: var(--user); }
+.workbook-table progress::-webkit-progress-value { background: var(--accent); }
+.workbook-table progress.negative::-webkit-progress-value { background: var(--error); }
+#workbook .composer-line { margin: 0 14px 14px; flex: none; }
+#workbook input { background: transparent; color: inherit; font: inherit; border: none; min-width: 0; flex: 1; padding: 8px; outline: 0; }
+#workbook button { min-height: 38px; }
+.workbook-reply, .workbook-description { white-space: pre-wrap; line-height: 1.5; margin: 8px 0 12px; }
+.workbook-reply { font-size: 16px; }
+.workbook-description { font-size: 15px; }
+.workbook-reply + .workbook-description { color: var(--muted); font-size: 14px; }
+.workbook-draft:not(:empty) { margin-top: 12px; padding-top: 4px; border-top: 1px solid var(--line); }
+.workbook-table .workbook-findings td { white-space: normal; vertical-align: top; }
+.workbook-draft td, .workbook-draft th { padding: 6px 8px; }
+.workbook-draft td { white-space: pre-wrap; }
+.workbook-draft td:first-child { white-space: nowrap; }
+.workbook-draft td:last-child { padding: 2px; }
+#workbook .workbook-draft .quiet { width: 36px; padding: 0; font-size: 20px; }
+@media (max-width: 480px) {
+  .workbook-draft table, .workbook-findings { font-size: 13px; }
+  .workbook-findings td, .workbook-findings th { padding: 8px; }
 }

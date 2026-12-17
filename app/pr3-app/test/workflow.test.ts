@@ -323,6 +323,38 @@ test('Photos to Excel reads pixels through Tauri without creating a task or docu
   assert.equal((await invoke('list_tasks')).length, 0);
 });
 
+test('Excel questions stay in a local workbook session and out of tasks and documents', { timeout: 60000 }, async () => {
+  const bytes = await readFile(resolve('../../crate/pr3-workbook/tests/trades.xlsx'));
+  await browser().execute((base64: string) => {
+    const field = document.querySelector<HTMLInputElement>('#attachment-picker')!;
+    const data = new DataTransfer();
+    data.items.add(new File([Uint8Array.from(atob(base64), ch => ch.charCodeAt(0))], 'trades.xlsx'));
+    field.files = data.files;
+    field.dispatchEvent(new Event('change', { bubbles: true }));
+  }, bytes.toString('base64'));
+  await browser().$('#workbook-attachment button').waitForDisplayed();
+  assert.equal(await browser().$('#research-online').isEnabled(), false);
+  await send('Total revenue by region', false);
+  await textIncludes('#workbook article', '502.7');
+  await textIncludes('#workbook article', '240.2');
+  await browser().$('#workbook input').setValue('What is the average?');
+  await click('#workbook button[type=submit]');
+  await textIncludes('#workbook article', '125.675');
+  for (const [question, expected] of [
+    ['is it correct?', 'B4, E4, I4'],
+    ['where is the issue?', 'Rows 2, 5'],
+    ['Set E4 to 10.25', 'Proposed changes'],
+  ] as const) {
+    await browser().$('#workbook input').setValue(question);
+    await click('#workbook button[type=submit]');
+    await textIncludes('#workbook article', expected);
+  }
+  await textIncludes('#workbook .workbook-draft', '10.25');
+  await click('#workbook .workbook-heading button');
+  assert.equal((await invoke('list_tasks')).length, 0);
+  assert.equal((await invoke('list_documents')).length, 0);
+});
+
 test('composer attachments and search-result removal use the selected file', { timeout: 60000 }, async () => {
   await addDocument('other.txt', 'Other application fee: 90 euros.');
   await click('#settings-close');
@@ -1080,7 +1112,23 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
     await choose('#call-voice', 'male');
     await click('#settings-close');
 
-    // The call screen: PR3, the time, and the user's turn heard and answered.
+    // The scripted model can answer in a single frame. Observe the status changes
+    // in order so we can check the animation even on a fast machine.
+    await browser().execute(() => {
+      const state = document.querySelector<HTMLElement>('#call-state')!;
+      const watcher = new MutationObserver(records => {
+        for (const record of records) for (const node of record.addedNodes) {
+          if (node instanceof HTMLElement && node.querySelector('.matrix-rain[aria-hidden="true"]')) {
+            state.dataset.waiting = node.textContent ?? '';
+          }
+          if (node.textContent === 'Speaking') {
+            state.dataset.beforeSpeech = state.dataset.waiting ?? '';
+            watcher.disconnect();
+          }
+        }
+      });
+      watcher.observe(state, { childList: true });
+    });
     await click('#call');
     assert.ok(await browser().$('#call-screen').isDisplayed());
     await textIncludes('#call-name', 'PR3');
@@ -1089,9 +1137,22 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
     await textIncludes('#log', 'Try a quick vegetable pasta. Said in de, male.');
     await textIncludes('#call-caption', 'Said in de, male.');
     await textIncludes('#call-state', 'Listening');
+    assert.equal(await browser().$('#call-state').getAttribute('data-before-speech'), 'Thinking');
+    assert.equal(await browser().$('#call-state .matrix-rain').isExisting(), false);
     // Typing waits until the call ends.
     assert.equal(await browser().$('#composer button[type=submit]').isEnabled(), false);
 
+    // Silencing PR3 leaves the microphone on. The two toggles are independent.
+    const pressed = async (id: string, on: boolean) => browser().waitUntil(
+      async () => (await browser().$(id).getAttribute('aria-pressed')) === String(on),
+      { timeout: 5000, timeoutMsg: id + ' did not reach ' + on },
+    );
+    await pressed('#call-mute-output', false);
+    await click('#call-mute-output');
+    await pressed('#call-mute-output', true);
+    await pressed('#call-mute', false);
+    await textIncludes('#call-state', 'Listening');
+    await textIncludes('#call-caption', 'Said in de, male.');
     // Muted, PR3 hears nothing; the chat stays reachable while the call goes on.
     await click('#call-mute');
     assert.equal(await browser().$('#call-mute').getAttribute('aria-pressed'), 'true');
@@ -1102,6 +1163,10 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
     assert.equal(await browser().$('#new-thread').isEnabled(), false);
     await click('#call-return');
     assert.ok(await browser().$('#call-screen').isDisplayed());
+    await pressed('#call-mute-output', true);
+    await click('#call-mute-output');
+    await pressed('#call-mute-output', false);
+    await pressed('#call-mute', true);
     await click('#call-end');
     assert.equal(await browser().$('#call-screen').isDisplayed(), false);
     assert.equal(await browser().$('#call-return').isDisplayed(), false);

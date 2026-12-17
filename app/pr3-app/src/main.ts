@@ -1,5 +1,6 @@
 // The webview only renders. All decisions live in the Rust runtime, and the types below
 // mirror what its commands send (src-tauri/src).
+import { isWorkbook, workbookQueue, type WorkbookAnswer } from "./workbook.ts";
 import { photosToExcel, photoQueue, photoCommand, isPhoto, type Grid } from "./photos.ts";
 import { announcer } from "./announce.ts";
 import { researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
@@ -156,7 +157,7 @@ function showWorking(bubble: HTMLElement, text = "Working…"): void {
     column.dataset.bits = bits;
     rain.append(column);
   }
-  const row = el("div", undefined, "working");
+  const row = el("span", undefined, "working");
   row.append(rain, el("span", text, "working-label"));
   bubble.replaceChildren(row);
 }
@@ -543,7 +544,7 @@ function setBusy(busy: boolean): void {
   renderLanguageSwitch();
   newThread.disabled = busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
   input.placeholder = storageLocked ? "Unlock storage in Settings" : voiceCall ? "In a call with PR3…" : busy ? "PR3 is answering…" : "Ask PR3…";
-  find("#research-online", HTMLInputElement).disabled = busy || storageLocked || attaching || attachments.size > 0 || photoFiles.pending;
+  find("#research-online", HTMLInputElement).disabled = busy || storageLocked || attaching || attachments.size > 0 || photoFiles.pending || workbooks.pending;
   find("#research-websites", HTMLInputElement).disabled = busy || storageLocked;
   if (call) renderCall();
   renderCallButton();
@@ -942,6 +943,9 @@ async function askAgain(id: number): Promise<void> {
 }
 
 async function sendFromComposer(text: string): Promise<void> {
+  const workbook = workbooks.consume(text);
+  if (workbook === "blocked") input.value = text;
+  if (workbook) return;
   if (!attachments.size) {
     const command = photoFiles.consume(text);
     if (command === "blocked") input.value = text;
@@ -1479,6 +1483,14 @@ async function sendInCall(current: Call): Promise<void> {
   }
   // An answer the user cut short is still stopping; this one waits for it.
   for (let i = 0; answering && i < 100; i++) await new Promise((done) => setTimeout(done, 100));
+  if (call !== current) return;
+  // End dictation before opening the workbook. Otherwise the next utterance
+  // can be sent to ordinary chat while the private workbook is on screen.
+  if (workbooks.pending) {
+    void endCall();
+    if (workbooks.consume(text) === "blocked") input.value = text;
+    return;
+  }
   current.reply = new SpokenReply();
   current.checking = false;
   // With echo cancelled, PR3 hears the user over its answer.
@@ -2438,16 +2450,19 @@ const callTime = find("#call-time", HTMLParagraphElement);
 const callState = find("#call-state", HTMLParagraphElement);
 const callCaption = find("#call-caption", HTMLParagraphElement);
 const callMute = find("#call-mute", HTMLButtonElement);
+const callMuteOutput = find("#call-mute-output", HTMLButtonElement);
 const callSpeaker = find("#call-speaker", HTMLButtonElement);
 const callReturn = find("#call-return", HTMLButtonElement);
 const callReturnTime = find("#call-return-time", HTMLSpanElement);
 
 interface VoiceCall {
+  state: "" | "Listening" | "Hearing you" | "Thinking" | "Replying" | "Speaking";
   /** When the call connected; null while it connects. */
   since: number | null;
   timer: number;
   duplex: boolean;
   muted: boolean;
+  outputMuted: boolean;
   speaker: boolean;
   /** The chat's bubbles for the exchange under way, and the last one's first bubble,
    * which stays when the exchange opens a new task. */
@@ -2479,10 +2494,12 @@ function renderCallTime(current: VoiceCall): void {
   callReturnTime.textContent = current.since === null ? "" : time;
 }
 
-function setCallState(current: VoiceCall, state: string, mood: "hearing" | "speaking" | null = null): void {
-  callState.textContent = current.muted && state === "Listening" ? "Muted" : state;
-  callScreen.classList.toggle("hearing", mood === "hearing");
-  callScreen.classList.toggle("speaking", mood === "speaking");
+function setCallState(current: VoiceCall, state: VoiceCall["state"]): void {
+  current.state = state;
+  callScreen.classList.toggle("hearing", state === "Hearing you");
+  callScreen.classList.toggle("speaking", state === "Speaking");
+  if (state === "Thinking") showWorking(callState, state);
+  else callState.textContent = current.muted && state === "Listening" ? "Muted" : state;
 }
 
 // The model is downloaded in Settings first; the button takes the user there.
@@ -2501,14 +2518,15 @@ async function startVoiceCall(): Promise<void> {
   // The microphone button's conversation lets go of the microphone first.
   if (call) await endCall();
   const current: VoiceCall = {
-    since: null, timer: 0, duplex: false, muted: false, speaker: false,
+    state: "", since: null, timer: 0, duplex: false, muted: false, outputMuted: false, speaker: false,
     heard: null, reply: null, replyText: "", last: null,
   };
   voiceCall = current;
-  callMute.disabled = true;
+  callMute.disabled = callMuteOutput.disabled = true;
   // Like Mute, only for a connected call: one still connecting has no audio to send.
   callSpeaker.disabled = true;
   callMute.setAttribute("aria-pressed", "false");
+  callMuteOutput.setAttribute("aria-pressed", "false");
   callSpeaker.setAttribute("aria-pressed", "false");
   callCaption.textContent = "";
   renderCallTime(current);
@@ -2536,7 +2554,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
     case "connected":
       current.duplex = update.duplex;
       current.since = Date.now();
-      callMute.disabled = false;
+      callMute.disabled = callMuteOutput.disabled = false;
       callSpeaker.disabled = false;
       current.timer = setInterval(() => renderCallTime(current), 1000);
       renderCallTime(current);
@@ -2546,7 +2564,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       setCallState(current, "Listening");
       break;
     case "hearing":
-      setCallState(current, "Hearing you", "hearing");
+      setCallState(current, "Hearing you");
       break;
     case "thinking":
       setCallState(current, "Thinking");
@@ -2565,10 +2583,11 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       current.reply ??= show("assistant", "");
       current.reply.replaceChildren(markdown(current.replyText));
       callCaption.textContent = current.replyText;
+      if (current.outputMuted) setCallState(current, "Replying");
       follow();
       break;
     case "speaking":
-      setCallState(current, "Speaking", "speaking");
+      setCallState(current, current.outputMuted ? "Replying" : "Speaking");
       break;
     case "answered":
       current.last = current.heard;
@@ -2601,6 +2620,7 @@ async function endVoiceCall(why?: string): Promise<void> {
   endingVoiceCall = true;
   clearInterval(ended.timer);
   callScreen.hidden = true;
+  setCallState(ended, "");
   callReturn.hidden = true;
   setBusy(answering);
   callButton.focus();
@@ -2622,24 +2642,33 @@ callButton.addEventListener("click", () => void startVoiceCall());
 find("#call-end", HTMLButtonElement).addEventListener("click", () => void endVoiceCall());
 find("#call-minimize", HTMLButtonElement).addEventListener("click", () => minimizeVoiceCall(true));
 callReturn.addEventListener("click", () => minimizeVoiceCall(false));
-callMute.addEventListener("click", async () => {
+async function toggleMute(output: boolean): Promise<void> {
   const current = voiceCall;
-  if (!current || current.since === null || callMute.disabled) return;
-  const muted = !current.muted;
-  callMute.disabled = true;
+  const button = output ? callMuteOutput : callMute;
+  if (!current || current.since === null || button.disabled) return;
+  const muted = output ? !current.outputMuted : !current.muted;
+  button.disabled = true;
   try {
-    await invoke("mute_voice_call", { muted });
+    await invoke(output ? "mute_voice_output" : "mute_voice_call", { muted });
     if (voiceCall !== current) return;
-    current.muted = muted;
-    callMute.setAttribute("aria-pressed", String(muted));
-    setCallState(current, muted ? "Muted" : "Listening");
-    announce(muted ? "Muted: PR3 does not hear you." : "Unmuted.");
+    button.setAttribute("aria-pressed", String(muted));
+    if (output) {
+      current.outputMuted = muted;
+      if (muted && current.replyText) setCallState(current, "Replying");
+      announce(muted ? "PR3 muted. Captions stay on." : "PR3’s voice is on.");
+    } else {
+      current.muted = muted;
+      if (current.state === "Listening") setCallState(current, "Listening");
+      announce(muted ? "Microphone muted." : "Microphone on.");
+    }
   } catch (err) {
     if (voiceCall === current) announce(String(err));
   } finally {
-    if (voiceCall === current) callMute.disabled = false;
+    if (voiceCall === current) button.disabled = false;
   }
-});
+}
+callMute.addEventListener("click", () => void toggleMute(false));
+callMuteOutput.addEventListener("click", () => void toggleMute(true));
 callSpeaker.addEventListener("click", async () => {
   const current = voiceCall;
   if (!current || current.since === null || callSpeaker.disabled) return;
@@ -2928,7 +2957,7 @@ async function renderResearchScope(): Promise<void> {
   const version = ++researchScopeVersion;
   const scope = find("#research-scope", HTMLElement);
   find("#chat-sources", HTMLDetailsElement).hidden = !researchOnline.checked;
-  scope.textContent = photoFiles.pending ? "Photos · on device" : attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
+  scope.textContent = workbooks.pending ? "Workbook · on device" : photoFiles.pending ? "Photos · on device" : attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
   messageSources.classList.toggle("online", researchOnline.checked);
   scope.title = "Ask naturally in this chat. Saved sources stay with the current task.";
   if (!researchOnline.checked) return;
@@ -2992,6 +3021,8 @@ async function sendChunks<T>(file: Blob, command: string, args: Record<string, u
   if (file.size > 64 * 1024 * 1024) throw new Error("Maximum file size is 64 MiB");
   const key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
   const step = 192 * 1024;
+  const cancel = () => { void invoke("cancel_document_import", {key}).catch(() => {}); };
+  signal?.addEventListener("abort", cancel, {once:true});
   try {
     for (let offset = 0; offset < file.size || offset === 0; offset += step) {
       const chunk = await new Promise<string>((resolve, reject) => {
@@ -3008,6 +3039,8 @@ async function sendChunks<T>(file: Blob, command: string, args: Record<string, u
   } catch (err) {
     await invoke("cancel_document_import", {key}).catch(() => {});
     throw err;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
   }
 }
 const openPhotos = photosToExcel({
@@ -3018,10 +3051,24 @@ const openPhotos = photosToExcel({
   },
   save: (rows, numbers) => invoke<string | null>("export_photos", {rows, numbers}),
 });
-const photoFiles = photoQueue(openPhotos, () => {
+function attachmentChanged(): void {
   setBusy(answering);
   void renderResearchScope();
-});
+}
+const photoFiles = photoQueue(openPhotos, attachmentChanged);
+const workbooks = workbookQueue({
+  analyze: (file, query, signal) => {
+    const next = importQueue.then(() => sendChunks<WorkbookAnswer>(file, "analyze_workbook_chunk", {query}, signal));
+    importQueue = next.catch(() => {});
+    return next;
+  },
+  save: rows => invoke<string | null>("export_analysis", {rows}),
+  revise: async (file, edits) => {
+    const next = importQueue.then(() => sendChunks<{saved: string | null}>(file, "revise_workbook_chunk", {edits}));
+    importQueue = next.catch(() => {});
+    return (await next).saved;
+  },
+}, attachmentChanged);
 
 const selectedDocuments = new Map<number, string>();
 const attachments = new Map<number, string>();
@@ -3049,6 +3096,12 @@ attachPicker.addEventListener("change", async () => {
   const files = Array.from(attachPicker.files ?? []);
   attachPicker.value = "";
   if (!files.length || attaching || answering) return;
+  if (workbooks.pending || files.some(isWorkbook)) {
+    researchOnline.checked = false;
+    attachStatus.textContent = "";
+    workbooks.attach(files, attachments.size > 0 || photoFiles.pending);
+    return;
+  }
   if (photoFiles.pending || files.some(isPhoto)) {
     if (attachments.size || !files.every(isPhoto)) {
       attachStatus.textContent = "Choose photos separately from documents for Photos to Excel.";
@@ -3787,7 +3840,7 @@ async function startNewTopic(): Promise<void> {
     currentTask = null;
     void synchronizeChatScope(true);
     log.replaceChildren();
-    attachments.clear(); photoFiles.clear(); drawAttachments(); attachStatus.textContent = "";
+    attachments.clear(); workbooks.clear(); photoFiles.clear(); drawAttachments(); attachStatus.textContent = "";
     input.value = "";
     showTasks(false);
     input.focus();

@@ -1,9 +1,8 @@
 //! Real-model check of calls: LFM3-Omni hears English questions said by the Mac's own
 //! voice, fed as a microphone gives them, answers aloud in the voice asked for,
 //! remembers the first in the second, stops when told to, and answers nothing to
-//! silence; and an answer that names itself goes to the writer, with a moment said
-//! first while it writes, and the conversation goes on from the writer's words; when
-//! the writer says nothing, the model's own answer is said. Prints each turn's timing.
+//! silence. PR3 waits quietly for a slow writer and resumes its own draft if the
+//! writer fails. Prints each turn's timing.
 //! Opt-in because it needs the model and a Mac's `say`:
 //! cargo test -p pr3-llamacpp --features voice --release --test voice -- --ignored --nocapture
 //! PR3_VOICE_DIR names the folder with the two GGUFs (default model/lfm3-omni).
@@ -17,8 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pr3_llamacpp::voice::{
-    Gender, HEARD_RATE, MOMENT_AFTER, Need, SPOKEN_RATE, Spoken, VoiceChat, VoiceConfig, Writer,
-    greeting,
+    Gender, HEARD_RATE, Need, SPOKEN_RATE, Spoken, VoiceChat, VoiceConfig, Writer, greeting,
 };
 
 const MODEL: &str = "LFM3-Omni-2B-Q4_K_M.gguf";
@@ -145,6 +143,10 @@ fn turn(chat: &VoiceChat, audio: &[f32], stop_after: Option<usize>) -> Turn {
                 done.text.push_str(&text);
             }
             Spoken::Audio(audio) => {
+                assert!(
+                    !done.text.trim().is_empty(),
+                    "audio arrived before the answer"
+                );
                 done.first_sound.get_or_insert_with(|| asked.elapsed());
                 done.speech.extend(audio);
                 if stop_after.is_some_and(|most| done.speech.len() >= most) {
@@ -280,8 +282,42 @@ fn a_call_greets_first_and_goes_on_from_its_greeting() {
     assert!(asked.text.contains("Lena"), "{}", asked.text);
 }
 
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs the call model in model/lfm3-omni"]
+fn muted_replies_keep_the_conversation_and_unmute_restores_speech() {
+    let dir = folder();
+    let mut config = VoiceConfig::new("en", Gender::Female);
+    config.seed = Some(7);
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+    chat.mute_output(true);
+    let first = turn(
+        &chat,
+        &said(
+            "Samantha",
+            "My name is Lena. What is the capital of France?",
+        ),
+        None,
+    );
+    assert!(first.text.contains("Paris"), "{}", first.text);
+    assert!(!first.stopped && first.first_sound.is_none() && first.speech.is_empty());
+    chat.mute_output(false);
+    let second = turn(&chat, &said("Samantha", "What is my name?"), None);
+    assert!(second.text.contains("Lena"), "{}", second.text);
+    assert!(!second.stopped && !second.speech.is_empty());
+}
+
 /// What a writer was told: the exchanges before, and what the user just said.
 type Told = (Vec<(String, String)>, String, Need);
+
+const WRITER_DELAY: Duration = Duration::from_millis(900);
+
+fn assert_waited_for_answer(turn: &Turn) {
+    let text = turn.first_text.unwrap();
+    let sound = turn.first_sound.unwrap();
+    assert!(text >= WRITER_DELAY, "text arrived after {text:?}");
+    assert!(sound >= text, "sound at {sound:?}, text at {text:?}");
+}
 
 /// A writer that takes its time, as a large chat model does, and records what it was
 /// told.
@@ -301,7 +337,7 @@ impl Writer for Slow {
             .lock()
             .unwrap()
             .push((before.to_vec(), heard.to_string(), need));
-        std::thread::sleep(Duration::from_millis(900));
+        std::thread::sleep(WRITER_DELAY);
         for part in [
             "Call me PR3, your assistant ",
             "on this call. ",
@@ -318,7 +354,7 @@ impl Writer for Slow {
 #[test]
 #[cfg(target_os = "macos")]
 #[ignore = "needs the call model in model/lfm3-omni"]
-fn an_answer_that_names_itself_is_written_by_the_writer_after_a_moment() {
+fn a_slow_writer_gets_the_conversation_and_the_call_waits_quietly() {
     let dir = folder();
     let writer = Arc::new(Slow {
         told: Mutex::default(),
@@ -338,7 +374,7 @@ fn an_answer_that_names_itself_is_written_by_the_writer_after_a_moment() {
     assert!(writer.told.lock().unwrap().is_empty(), "{}", first.text);
 
     // Asked who it is, its own answer names itself: the writer answers, told the call
-    // so far, and PR3 says it needs a moment before the writer's first sentence.
+    // so far. PR3 stays quiet until it can speak the answer.
     let second = turn(&chat, &said("Samantha", "Who are you?"), None);
     assert_eq!(
         second.text,
@@ -352,13 +388,7 @@ fn an_answer_that_names_itself_is_written_by_the_writer_after_a_moment() {
         "{told:?}"
     );
     assert_eq!(told[0].2, Need::Answer);
-    // Hearing and the model's own draft come first (about 300 ms), then the moment.
-    let sound = second.first_sound.unwrap();
-    assert!(
-        sound >= MOMENT_AFTER && sound < MOMENT_AFTER + Duration::from_secs(1),
-        "{sound:?}"
-    );
-    assert!(sound < second.first_text.unwrap(), "the moment came first");
+    assert_waited_for_answer(&second);
 
     // The conversation goes on from what the writer said.
     let third = turn(&chat, &said("Samantha", "What is the secret word?"), None);
@@ -369,8 +399,7 @@ fn an_answer_that_names_itself_is_written_by_the_writer_after_a_moment() {
     );
     assert_eq!(writer.told.lock().unwrap().len(), 1, "{}", third.text);
 
-    // Asked after a price, the writer is asked at once for current facts, with no
-    // draft first, so the moment comes as soon as it can.
+    // A current-facts request goes straight to the writer and waits quietly too.
     let fourth = turn(
         &chat,
         &said("Samantha", "What will the Bitcoin price be next week?"),
@@ -380,14 +409,10 @@ fn an_answer_that_names_itself_is_written_by_the_writer_after_a_moment() {
     assert_eq!(told.len(), 2, "{}", fourth.text);
     assert_eq!(told[1].2, Need::CurrentFacts);
     assert!(told[1].1.contains("Bitcoin"), "{told:?}");
-    let sound = fourth.first_sound.unwrap();
-    assert!(
-        sound >= MOMENT_AFTER && sound < MOMENT_AFTER + Duration::from_millis(500),
-        "{sound:?}"
-    );
+    assert_waited_for_answer(&fourth);
 }
 
-/// A writer with no model to ask, found out only after the moment was said.
+/// A writer that fails after a delay.
 struct Failing;
 
 impl Writer for Failing {
@@ -398,7 +423,7 @@ impl Writer for Failing {
         _: Need,
         _: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String> {
-        std::thread::sleep(MOMENT_AFTER + Duration::from_millis(200));
+        std::thread::sleep(WRITER_DELAY);
         Err("no chat model".to_string())
     }
 }
@@ -413,14 +438,10 @@ fn when_the_writer_says_nothing_the_model_s_own_answer_is_said() {
     config.writer = Some(Arc::new(Failing));
     let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
 
-    // Its own answer names itself, so the writer is asked; it fails after the moment,
-    // and the model's own answer is said, its draft going on where it stopped.
+    // The model resumes its own draft when the writer fails.
     let first = turn(&chat, &said("Samantha", "Who are you?"), None);
     assert!(first.text.contains("PR3"), "{}", first.text);
-    assert!(
-        first.first_sound.unwrap() < first.first_text.unwrap(),
-        "the moment came first"
-    );
+    assert_waited_for_answer(&first);
     assert!(!first.stopped);
 
     // The conversation goes on from it.

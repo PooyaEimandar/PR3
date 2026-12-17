@@ -2,6 +2,13 @@
 
 Part of the [PR3 documentation](README.md). Newest first; each version records what changed in the design and why.
 
+## Unreleased (17 December 2026) - Quiet pauses in voice calls
+
+- **Mute PR3** stops playback during a call and keeps captions and responses flowing. **Mute mic** controls the microphone independently.
+- PR3 shows the **Thinking** animation while preparing a reply. The first sound after a question is part of the answer, even when the writer takes time or fails.
+- Call replies use short conversational sentences. The voice keeps titles and initials with names and can start speaking a complete quoted sentence while the next one is being written.
+- The startup speed check synthesizes a greeting in the call’s language and discards the audio. The caller still hears the usual greeting once.
+
 ## Unreleased (6 December 2026) - Later research cites what earlier research checked
 
 A research task kept its sources and report to itself, so a later task asking the same thing searched and read the pages again, and with Web off found nothing although the answer sat in an earlier task. Memory stays closed to research, since a web page must never write what PR3 believes about its owner. Instead, checked findings are kept beside memory as dated evidence ([RFC-003](rfc/003-research-findings.md)).

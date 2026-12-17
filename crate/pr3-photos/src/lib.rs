@@ -16,7 +16,7 @@ mod workbook;
 pub use digits::scan_digits;
 #[cfg(feature = "ocr")]
 pub use recognition::Scanner;
-pub use workbook::workbook;
+pub use workbook::{report_workbook, workbook};
 
 pub const MAX_PHOTOS: usize = 12;
 pub const MAX_ROWS: usize = 2000;
