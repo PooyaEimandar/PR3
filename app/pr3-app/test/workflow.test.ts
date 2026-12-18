@@ -335,22 +335,24 @@ test('Excel questions stay in a local workbook session and out of tasks and docu
   await browser().$('#workbook-attachment button').waitForDisplayed();
   assert.equal(await browser().$('#research-online').isEnabled(), false);
   await send('Total revenue by region', false);
-  await textIncludes('#workbook article', '502.7');
-  await textIncludes('#workbook article', '240.2');
-  await browser().$('#workbook input').setValue('What is the average?');
-  await click('#workbook button[type=submit]');
-  await textIncludes('#workbook article', '125.675');
+  await textIncludes('#log .workbook-turn:last-child article', '502.7');
+  await textIncludes('#log .workbook-turn:last-child article', '240.2');
+  await send('What is the average?', false);
+  await textIncludes('#log .workbook-turn:last-child article', '125.675');
   for (const [question, expected] of [
     ['is it correct?', 'B4, E4, I4'],
     ['where is the issue?', 'Rows 2, 5'],
     ['Set E4 to 10.25', 'Proposed changes'],
   ] as const) {
-    await browser().$('#workbook input').setValue(question);
-    await click('#workbook button[type=submit]');
-    await textIncludes('#workbook article', expected);
+    await send(question, false);
+    await textIncludes('#log .workbook-turn:last-child article', expected);
   }
-  await textIncludes('#workbook .workbook-draft', '10.25');
-  await click('#workbook .workbook-heading button');
+  await textIncludes('#log .workbook-draft', '10.25');
+  assert.equal(await browser().$('dialog#workbook').isExisting(), false);
+  await click('#workbook-attachment button');
+  await textIncludes('#log', '502.7');
+  assert.equal(await browser().$('#log .workbook-draft').isExisting(), false);
+  assert.equal(await browser().$('#research-online').isEnabled(), true);
   assert.equal((await invoke('list_tasks')).length, 0);
   assert.equal((await invoke('list_documents')).length, 0);
 });

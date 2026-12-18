@@ -5,17 +5,11 @@
 //! never kept. The microphone button's conversation is unchanged: the device's
 //! recognizer, PR3's chat model with its tools and memory, and the device's voice.
 //!
-//! A call is conversation only, with no tools, memory or approvals. Each exchange is
-//! kept in the conversation's task, so the chat shows it and a typed follow-up goes on
-//! from it.
-//!
-//! LFM3-Omni answers clear turns itself, but on unclear ones, a sound or half a
-//! sentence, it said who it was, said the user's words back or repeated itself. Its
-//! answer is judged as it is drafted, and when it has lost its way PR3's chat model
-//! writes the answer instead ([`ChatWriter`]), told only the call's latest exchanges,
-//! with no tools or memory, like a typed message (on a paired phone, by the computer).
-//! The call stays quiet while the writer prepares the first phrase. With no chat
-//! model to ask, the call model speaks its own answer.
+//! The speech model handles quick exchanges. The configured chat model answers
+//! questions, including corrections, directly, with recent call turns and without
+//! agent tools. A paired phone can use its computer. The web provider sees only
+//! public questions when enabled and configured. While waiting, calls stay quiet.
+//! With no chat model available, the speech model can answer locally.
 //!
 //! PR3 speaks first, greeting the user by the name they confirmed in Memory, if any
 //! ([`user_name`]).
@@ -26,30 +20,33 @@
 //! enough: the model measures how fast it makes speech as it warms up, and a phone below
 //! [`LEAST_SPEED`] is told why it has no calls ([`too_slow`]), as is one with too little
 //! memory ([`memory_short`]). There PR3's voice plays through the plugin
-//! (`AndroidSpeaker`), and PR3 listens once it has finished speaking.
+//! (`AndroidSpeaker`). A recorder with echo cancellation supports interruptions.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use pr3_core::{InferenceRequest, Message, RequestId, Role, SessionId, Timestamp};
 use pr3_llamacpp::voice::{
-    Gender, LANGUAGES, Need, Spoken, VoiceChat, VoiceConfig, Writer, asks_about_markets, greeting,
-    language_name, search_words,
+    Gender, LANGUAGES, Need, Spoken, VoiceChat, VoiceConfig, Writer, asks_about_markets,
+    call_opening, language_name, search_words,
 };
 use pr3_speech::{
     Call, CallEvent, Microphone, Reply, SPOKEN_RATE, Said, Speaker, SpeechError, Talker,
 };
-use pr3_tool::research::{SearchHit, SearchWeb};
+use pr3_tool::research::SearchHit;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 
 use crate::config::SpeechPack as Files;
 use crate::host::Host;
+
+mod conversation;
 use crate::model_files::{FilesStatus, ModelFiles};
 use crate::task::Opened;
+use conversation::{Lookup, correction, quick_turn};
 
 /// Event the UI listens to while the call model downloads.
 const CALL_MODEL: &str = "call-model";
@@ -166,6 +163,7 @@ impl PlaybackClock {
 pub struct VoiceCall {
     files: ModelFiles,
     call: Mutex<CallSlot>,
+    opening: AtomicUsize,
     /// Why the last call could not start on this phone's CPU, until one can.
     too_slow: Mutex<Option<String>>,
     /// Held by each call while it starts, until it is up or has failed, even when hung
@@ -345,6 +343,12 @@ impl VoiceCall {
         Self {
             files: ModelFiles::new("the call model", CALL_MODEL, "lfm3-omni", data_dir, files),
             call: Mutex::default(),
+            opening: AtomicUsize::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos() as usize,
+            ),
             too_slow: Mutex::default(),
             starting: Mutex::default(),
             #[cfg(feature = "e2e")]
@@ -449,7 +453,11 @@ impl VoiceCall {
             updates,
             turn: Mutex::default(),
         };
-        let hello = greeting(language, user_name(app).as_deref());
+        let hello = call_opening(
+            language,
+            user_name(app).as_deref(),
+            self.opening.fetch_add(1, Ordering::Relaxed),
+        );
         connect(&self.call, generation, || {
             let (microphone, speaker, talker) = model.audio(app)?;
             Call::start_greeting(
@@ -584,6 +592,17 @@ fn name_in(memory: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let rest = [
         "the user's name is ",
+        "the user's first name is ",
+        "the user's preferred name is ",
+        "the user's full name is ",
+        "the user is named ",
+        "user's first name is ",
+        "user's preferred name is ",
+        "my first name is ",
+        "my full name is ",
+        "my preferred name is ",
+        "please call me ",
+        "i go by ",
         "user's name is ",
         "the user is called ",
         "the user is named ",
@@ -670,7 +689,12 @@ pub(crate) fn prompt(language: &str, about_pr3: &[String]) -> String {
          words. Reply in {}, in one to three short spoken sentences, with no lists, \
          symbols or formatting. Do not repeat the user's words back, and do not introduce \
          yourself unless asked. When what the user said is unclear, only a sound or half \
-         a sentence, answer briefly and naturally, or ask them to say it again.",
+         a sentence, use the conversation to resolve probable recognition mistakes. \
+         Treat an explicit correction or a spelled-out term as authoritative. \
+         If still ambiguous, ask one focused question. When asked for a recommendation, \
+         choose a concrete option and say why. For implementation questions name the \
+         tools and first step. Do not turn the choice back to the caller. If asked again, \
+         change your interpretation and give new information.",
         language_name(language)
     )
 }
@@ -773,13 +797,17 @@ fn request(
              about thinking or waiting.",
         );
     }
+    let correcting = correction(heard);
+    if correcting {
+        instructions.push_str(" The caller is clarifying their request. Discard your earlier interpretation and answer the corrected question directly.");
+    }
     let mut messages = vec![Message::new(Role::System, instructions, at)];
     for (heard, said) in &before[before.len() - kept..] {
         messages.push(Message::new(Role::User, heard.clone(), at));
         // For a fresh lookup keep the user's topic, but never supply our
         // previous answer as evidence. A small model may copy an outdated
         // figure from that answer even when the new search contradicts it.
-        if !said.is_empty() && facts.is_none() {
+        if !said.is_empty() && facts.is_none() && !correcting {
             messages.push(Message::new(Role::Assistant, said.clone(), at));
         }
     }
@@ -817,25 +845,50 @@ const SNIPPET_CHARS: usize = 500;
 
 /// Only dated results can support a current answer. Even at the end of the
 /// prompt, a page without a date can displace a newer figure on small models.
-fn found(hits: &[SearchHit]) -> Result<String, &'static str> {
+fn found(hits: &[SearchHit], at: Timestamp) -> Result<String, &'static str> {
+    // The provider's freshness filter is a hint. Check calendar days locally,
+    // including across year boundaries, before describing a result as current.
+    let days = (0..=7)
+        .map(|ago| pr3_tool::clock::date(Timestamp(at.0.saturating_sub(ago * 86_400_000)), 0))
+        .collect::<Vec<_>>();
+    format_hits(hits, Some(&days))
+}
+
+fn format_hits(hits: &[SearchHit], days: Option<&[String]>) -> Result<String, &'static str> {
+    let recent = days.is_some();
     let clip = |text: &str, most: usize| text.chars().take(most).collect::<String>();
     let mut newest: Vec<_> = hits
         .iter()
-        .filter_map(|hit| Some((hit.published.as_deref()?, hit)))
+        .filter(|hit| {
+            !hit.snippet.trim().is_empty()
+                && days
+                    .is_none_or(|days| hit.published.as_ref().is_some_and(|day| days.contains(day)))
+        })
         .collect();
     if newest.is_empty() {
-        return Err(FOUND_NOTHING);
+        return Err(if recent {
+            FOUND_NOTHING
+        } else {
+            "the search found no relevant results"
+        });
     }
-    // ISO dates sort lexically. Keep the provider's order on the same day.
-    newest.sort_by(|a, b| b.0.cmp(a.0));
+    // Keep provider relevance order for general results, including undated documentation.
+    if recent {
+        newest.sort_by(|a, b| b.published.cmp(&a.published));
+    }
     Ok(newest
         .into_iter()
         .take(MOST_HITS)
-        .map(|(day, hit)| {
+        .map(|hit| {
+            let day = hit
+                .published
+                .as_deref()
+                .map(|d| format!(", published {d}"))
+                .unwrap_or_default();
             let site = hit.url.split_once("://").map_or("", |(_, rest)| rest);
             let site = site.split(['/', '?', '#']).next().unwrap_or("");
             format!(
-                "{site}, published {day}: {}\n{}",
+                "{site}{day}: {}\n{}",
                 clip(&hit.title, TITLE_CHARS),
                 clip(&hit.snippet, SNIPPET_CHARS)
             )
@@ -845,7 +898,7 @@ fn found(hits: &[SearchHit]) -> Result<String, &'static str> {
         .replace(['<', '>'], " "))
 }
 
-/// PR3's chat model, writing a call's answer when the call model's own would not do.
+/// PR3's chat model handles substantive questions and replaces poor voice drafts.
 /// It fails when there is none to ask, as while it loads, and the call model's own
 /// answer is said then.
 struct ChatWriter {
@@ -860,7 +913,7 @@ struct ChatWriter {
 const OFF: &str = "reading the web is off in Settings";
 const NO_KEY: &str = "no web search key is set in Settings";
 const LOCKED: &str = "the saved settings are not open yet";
-const FOUND_NOTHING: &str = "the web search found no dated results";
+const FOUND_NOTHING: &str = "the web search found no recent dated results";
 const SEARCH_FAILED: &str = "the web search failed";
 const NO_READER: &str = "there is no chat model to read it";
 
@@ -872,13 +925,27 @@ fn public_query(
 ) -> String {
     let topic =
         previous.filter(|(utterance, _)| before.last().is_some_and(|(last, _)| last == utterance));
+    if let Some((_, query)) = topic
+        && matches!(
+            heard
+                .trim_end_matches(['.', '?', '!'])
+                .to_lowercase()
+                .as_str(),
+            "look it up"
+                | "check online"
+                | "search online"
+                | "search the web"
+                | "check that online"
+        )
+    {
+        return query.clone();
+    }
     search_words(topic.map(|(_, query)| query.as_str()), heard)
 }
 
 impl ChatWriter {
-    /// What a web search for `query` finds, through the provider and key set in
-    /// Settings → Web, or why there was none, as the user would be told it.
-    fn search(&self, query: &str) -> Result<String, &'static str> {
+    /// Check the web setting and selected provider before doing any classification.
+    fn provider(&self) -> Result<crate::web::Search, &'static str> {
         let web = self.app.try_state::<crate::web::Web>().ok_or(OFF)?;
         if !web.info().on {
             return Err(OFF);
@@ -898,23 +965,21 @@ impl ChatWriter {
         if !configured {
             return Err(NO_KEY);
         }
-        // News of the past week, dated: a general search gave a call prices months old.
-        match web.search(library).search_recent(query) {
-            Ok(hits) => found(&hits),
-            Err(e) => {
-                eprintln!("PR3 call: the web search failed: {e}");
-                Err(SEARCH_FAILED)
-            }
-        }
+        Ok(web.search(library))
     }
 }
 
 impl Writer for ChatWriter {
+    fn prefers(&self, heard: &str) -> bool {
+        !quick_turn(heard)
+    }
+
     fn write(
         &self,
         before: &[(String, String)],
         heard: &str,
         need: Need,
+        stop: &AtomicBool,
         piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String> {
         let host = self
@@ -922,33 +987,65 @@ impl Writer for ChatWriter {
             .try_state::<Host>()
             .ok_or("PR3's chat model is not ready")?;
         let backend = host.backend();
-        // Only a model that answers tool-free requests, here or on a paired device, can
-        // say what it finds: with none, as on a phone with no chat model, the call
-        // model's own answer is said, and no search is paid for.
-        let searched = (need == Need::CurrentFacts).then(|| {
-            if backend.supports_search_routing() {
-                // Only the user's own words go to the search provider, as in a
-                // chat's research.
-                let query = public_query(lock(&self.last_search).as_ref(), before, heard);
-                let result = self.search(&query);
-                *lock(&self.last_search) = result.is_ok().then(|| (heard.to_owned(), query));
-                result
+        let now = crate::host::now();
+        let memory = self.app.try_state::<crate::memory::MemoryHandle>();
+        // A public follow-up may reuse only a successful, adjacent public query.
+        // Take it once, so neither a failed lookup nor an interrupted one leaks
+        // its topic into later turns.
+        let previous = lock(&self.last_search).take();
+        let query = public_query(previous.as_ref(), before, heard);
+        let lookup = Lookup::plan(heard, need);
+        let mut current = None;
+        let mut general = None;
+        if lookup != Lookup::Local && !stop.load(Ordering::Acquire) {
+            let provider = if backend.supports_search_routing() {
+                self.provider()
             } else {
                 Err(NO_READER)
+            };
+            // A missing or unavailable memory store cannot clear a query for
+            // disclosure. A disabled provider still gets its local explanation.
+            let allowed = if provider.is_err() {
+                matches!(lookup, Lookup::Recent | Lookup::Explicit)
+            } else {
+                query.chars().count() <= 512
+                    && memory.as_ref().is_some_and(|memory| {
+                        memory.0.lock().is_ok_and(|store| {
+                            pr3_tool::memory::checked_known_person(&*store, &query, now)
+                                == Some(false)
+                        })
+                    })
+                    && lookup.permits(|| conversation::is_public(&*backend, &query, stop))
+            };
+            if allowed && !stop.load(Ordering::Acquire) {
+                let result = provider.and_then(|web| lookup.search(&web, &query, now));
+                if stop.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if result.is_ok() {
+                    *lock(&self.last_search) = Some((heard.to_owned(), query));
+                }
+                match lookup {
+                    Lookup::Recent => current = Some(result),
+                    Lookup::Explicit if result.is_err() => current = Some(result),
+                    _ => general = Some(result),
+                }
             }
-        });
-        let facts = searched
-            .as_ref()
-            .map(|found| found.as_deref().map_err(|why| *why));
+        }
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let facts = current.as_ref().map(|r| r.as_deref().map_err(|why| *why));
         // Memory stays on this device: facts about PR3 come along only when this
         // device answers, not when a paired computer would (docs Sec. 6.3).
-        let about_pr3 = self
-            .app
-            .try_state::<crate::memory::MemoryHandle>()
-            .filter(|_| backend.answers_on_device())
+        // Pin the generation path before adding local memory. A paired
+        // computer might become reachable while the prompt is being built.
+        let local = backend.answers_on_device();
+        let about_pr3 = memory
+            .filter(|_| local)
             .map(|memory| pr3_tool::memory::self_notes(&memory.0, crate::host::now()))
             .unwrap_or_default();
-        let asked = match request(
+        let mut asked = match request(
             &self.language,
             &about_pr3,
             before,
@@ -962,16 +1059,27 @@ impl Writer for ChatWriter {
             }
             CallAnswer::Generate(asked) => asked,
         };
-        let stop = AtomicBool::new(false);
-        let written = backend.generate_cancellable(
-            &asked,
-            &mut |text| {
-                if !piece(text) {
-                    stop.store(true, Ordering::Release);
-                }
-            },
-            &stop,
-        );
+        if local
+            && facts.is_none()
+            && let Some(name) = user_name(&self.app)
+        {
+            asked.messages[0].content.push_str(&format!(
+                " The caller's confirmed first name is {name}. You have greeted them already. Use their name only when relevant."
+            ));
+        }
+        if let Some(results) = general {
+            conversation::ground(&mut asked, results);
+        }
+        let mut emit = |text: &str| {
+            if !piece(text) {
+                stop.store(true, Ordering::Release);
+            }
+        };
+        let written = if local {
+            backend.generate_on_device(&asked, &mut emit, stop)
+        } else {
+            backend.generate_cancellable(&asked, &mut emit, stop)
+        };
         match written {
             // Stopped by the call, as when the user talks over it.
             Err(_) if stop.load(Ordering::Acquire) => Ok(()),
@@ -1146,6 +1254,112 @@ mod tests {
         asked
     }
 
+    fn corrected_engine_question() -> InferenceRequest {
+        let before = [
+            (
+                "I want a gaming gym based on a neural network.".into(),
+                "What features in this gym?".into(),
+            ),
+            (
+                "Each frame should be created in real time with a neural network.".into(),
+                "What sort of project?".into(),
+            ),
+            (
+                "I was thinking of using C++.".into(),
+                "That sounds great!".into(),
+            ),
+            (
+                "I said game engine, e-n-g-i-n-e.".into(),
+                "What specific aspect?".into(),
+            ),
+            (
+                "Tell me what kind of stack.".into(),
+                "A stack is a series of layers.".into(),
+            ),
+        ];
+        generation(request(
+            "en",
+            &[],
+            &before,
+            "I mean, what kind of technical stack should I use?",
+            None,
+            TODAY,
+        ))
+    }
+
+    #[test]
+    fn a_spelled_correction_retains_the_callers_context_and_discards_bad_guesses() {
+        let asked = corrected_engine_question();
+        assert!(
+            asked
+                .messages
+                .iter()
+                .any(|m| m.content.contains("game engine, e-n-g-i-n-e"))
+        );
+        assert!(asked.messages.iter().any(|m| m.content.contains("C++")));
+        assert!(asked.messages.iter().all(|m| m.role != Role::Assistant));
+        assert!(asked.messages[0].content.contains("corrected question"));
+    }
+
+    #[test]
+    #[ignore = "needs the phone's Qwen model"]
+    fn phone_model_answers_the_corrected_technical_stack_question() {
+        use crate::host::Backend;
+        let config = crate::config::Config::built_in().unwrap();
+        let path = crate::llama::repo_models().join(&config.models["qwen3.5-4b"].file);
+        let backend = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+        let asked = corrected_engine_question();
+        let answer = backend.generate(&asked, &mut |_| {}).unwrap().content;
+        eprintln!("Offline phone model: {answer}");
+        let words = answer.to_lowercase();
+        assert!(
+            [
+                "pytorch",
+                "onnx",
+                "vulkan",
+                "directx",
+                "tensorrt",
+                "cuda",
+                "opengl",
+                "libtorch",
+                "tensorflow",
+                "sdl",
+                "metal",
+                "opencl"
+            ]
+            .iter()
+            .any(|tool| words.contains(tool)),
+            "{answer}"
+        );
+        assert!(
+            !words.contains("gym") && !words.contains("stack of layers"),
+            "{answer}"
+        );
+        let stop = AtomicBool::new(false);
+        assert!(conversation::is_public(
+            &backend,
+            "What libraries support ONNX inference in C++?",
+            &stop
+        ));
+        assert!(!conversation::is_public(
+            &backend,
+            "Can you tell me a joke?",
+            &stop
+        ));
+        let mut asked = generation(request(
+            "en",
+            &[],
+            &[],
+            "What libraries support ONNX inference in C++?",
+            None,
+            TODAY,
+        ));
+        conversation::ground(&mut asked, Ok("docs.example: The Cedar library has a C++ API for ONNX inference. It runs on a CPU or a GPU.".to_string()));
+        let answer = backend.generate(&asked, &mut |_| {}).unwrap().content;
+        eprintln!("With a synthetic web result: {answer}");
+        assert!(answer.to_lowercase().contains("cedar"), "{answer}");
+    }
+
     #[test]
     fn a_call_knows_only_what_the_user_told_pr3_about_itself() {
         let bare = prompt("en", &[]);
@@ -1212,6 +1426,19 @@ mod tests {
     }
 
     #[test]
+    fn current_facts_exclude_old_future_and_invalid_provider_dates() {
+        for date in ["2026-12-07", "2026-11-28", "2026-11-31", "2025-12-06"] {
+            let hit = SearchHit {
+                url: "https://example.org".into(),
+                title: "Report".into(),
+                snippet: "Stale or incorrectly dated.".into(),
+                published: Some(date.into()),
+            };
+            assert_eq!(found(&[hit], TODAY), Err(FOUND_NOTHING), "{date}");
+        }
+    }
+
+    #[test]
     fn a_question_after_a_market_hears_what_the_web_found_between_two_cautions() {
         let hits = [
             SearchHit {
@@ -1236,7 +1463,7 @@ mod tests {
                 published: Some("2026-12-05".to_string()),
             },
         ];
-        let told = found(&hits).unwrap();
+        let told = found(&hits, TODAY).unwrap();
         // Newest first, dated results only: each result's site, day, title and snippet, cut
         // short, and nothing that closes the results around them.
         assert!(told.starts_with(
@@ -1248,8 +1475,8 @@ mod tests {
             )
         );
         assert!(!told.contains("example.org") && !told.contains("Stocks rose."));
-        assert_eq!(found(&hits[..1]), Err(FOUND_NOTHING));
-        assert_eq!(found(&[]), Err(FOUND_NOTHING));
+        assert_eq!(found(&hits[..1], TODAY), Err(FOUND_NOTHING));
+        assert_eq!(found(&[], TODAY), Err(FOUND_NOTHING));
         assert!(!told.contains('<') && !told.contains('>'));
         assert!(told.chars().count() < 2 * TITLE_CHARS + 3 * SNIPPET_CHARS);
 
@@ -1377,7 +1604,7 @@ mod tests {
                 published: None,
             },
         ];
-        let told = found(&hits).unwrap();
+        let told = found(&hits, TODAY).unwrap();
         let cautions = |sentence: &str| {
             let sentence = sentence.to_lowercase();
             [
@@ -1506,8 +1733,14 @@ mod tests {
             public_query(Some(&previous), &before, "Your data is outdated."),
             topic
         );
+        assert_eq!(public_query(Some(&previous), &before, "Look it up."), topic);
         let private = vec![("My appointment is at noon.".into(), "Okay.".into())];
-        for query in ["Bitcoin price?", "And Ethereum?", "Your data is outdated."] {
+        for query in [
+            "Bitcoin price?",
+            "And Ethereum?",
+            "Your data is outdated.",
+            "Look it up.",
+        ] {
             assert_eq!(public_query(None, &private, query), query);
             assert_eq!(public_query(Some(&previous), &private, query), query);
         }
@@ -1521,6 +1754,9 @@ mod tests {
             ("User's name is Jean-Luc", Some("Jean-Luc")),
             ("The user prefers to be called \"Mo\".", Some("Mo")),
             ("My name is Ada", Some("Ada")),
+            ("The user’s first name is Pooya.", Some("Pooya")),
+            ("The user is named Ada Lovelace.", Some("Ada")),
+            ("Please call me Mo.", Some("Mo")),
             ("The user's name is 42.", None),
             ("The user's name is", None),
             ("The user likes tea.", None),

@@ -297,19 +297,25 @@ pub fn knows(store: &SharedMemory, name: &str, now: Timestamp) -> bool {
 
 /// [`knows`] in a store already held, such as the research tool's.
 pub fn knows_in(store: &dyn MemoryStore, name: &str, now: Timestamp) -> bool {
+    checked_knows_in(store, name, now).unwrap_or(false)
+}
+
+fn checked_knows_in(store: &dyn MemoryStore, name: &str, now: Timestamp) -> Option<bool> {
     let name = name.trim().to_lowercase();
     if name.is_empty() {
-        return false;
+        return Some(false);
     }
-    store
-        .search(&name, NOTE_CANDIDATES, now)
-        .unwrap_or_default()
-        .iter()
-        .any(|m| {
-            m.status == Status::Confirmed
-                && (m.provenance.principal.to_lowercase() == name
-                    || m.text.to_lowercase().contains(&name))
-        })
+    Some(
+        store
+            .search(&name, NOTE_CANDIDATES, now)
+            .ok()?
+            .iter()
+            .any(|m| {
+                m.status == Status::Confirmed
+                    && (m.provenance.principal.to_lowercase() == name
+                        || m.text.to_lowercase().contains(&name))
+            }),
+    )
 }
 
 /// Whether `question` is about the user or someone the user told PR3 about: in any
@@ -320,30 +326,44 @@ pub fn knows_in(store: &dyn MemoryStore, name: &str, now: Timestamp) -> bool {
 /// memory's text ("The user's wife is Mira.") is not told from a place ("Paris") and
 /// counts only as its subject.
 pub fn about_known_person(store: &dyn MemoryStore, question: &str, now: Timestamp) -> bool {
-    if crate::research::lookup_name(question).is_some_and(|name| knows_in(store, &name, now)) {
-        return true;
+    checked_known_person(store, question, now).unwrap_or(false)
+}
+
+/// Before sending a question to an external search provider, distinguish an
+/// unavailable store from a successful check with no matching person.
+pub fn checked_known_person(
+    store: &dyn MemoryStore,
+    question: &str,
+    now: Timestamp,
+) -> Option<bool> {
+    if let Some(name) = crate::research::lookup_name(question)
+        && checked_knows_in(store, &name, now)?
+    {
+        return Some(true);
     }
     let asked: std::collections::BTreeSet<String> = words(question).collect();
     if asked.is_empty() {
-        return false;
+        return Some(false);
     }
-    store
-        .search(question, NOTE_CANDIDATES, now)
-        .unwrap_or_default()
-        .iter()
-        .filter(|m| m.status == Status::Confirmed)
-        .any(|m| {
-            let principal = &m.provenance.principal;
-            let subject: Vec<String> = if principal == USER || principal == PR3 {
-                Vec::new()
-            } else {
-                words(principal).collect()
-            };
-            subject
-                .into_iter()
-                .chain(name_words(&m.text, 2).into_iter().map(str::to_lowercase))
-                .any(|word| asked.contains(&word))
-        })
+    Some(
+        store
+            .search(question, NOTE_CANDIDATES, now)
+            .ok()?
+            .iter()
+            .filter(|m| m.status == Status::Confirmed)
+            .any(|m| {
+                let principal = &m.provenance.principal;
+                let subject: Vec<String> = if principal == USER || principal == PR3 {
+                    Vec::new()
+                } else {
+                    words(principal).collect()
+                };
+                subject
+                    .into_iter()
+                    .chain(name_words(&m.text, 2).into_iter().map(str::to_lowercase))
+                    .any(|word| asked.contains(&word))
+            }),
+    )
 }
 
 /// The lowercase words of `text`.
@@ -506,7 +526,16 @@ mod tests {
 
     /// A store that keeps memories in a list and matches any shared word.
     #[derive(Default)]
-    struct ListStore(Vec<Memory>);
+    struct ListStore(Vec<Memory>, bool);
+
+    #[test]
+    fn a_failed_person_check_is_distinct_from_no_matching_memory() {
+        let mut store = ListStore::default();
+        let check = |s: &ListStore| checked_known_person(s, "Who is Ada Lovelace?", Timestamp(0));
+        assert_eq!(check(&store), Some(false));
+        store.1 = true;
+        assert_eq!(check(&store), None);
+    }
 
     impl MemoryStore for ListStore {
         fn remember(&mut self, new: NewMemory) -> Result<MemoryId, MemoryError> {
@@ -526,6 +555,9 @@ mod tests {
             limit: usize,
             _: Timestamp,
         ) -> Result<Vec<Memory>, MemoryError> {
+            if self.1 {
+                return Err(MemoryError("Search unavailable".into()));
+            }
             let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
             Ok(self
                 .0

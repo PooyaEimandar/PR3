@@ -50,3 +50,38 @@ fn explicit_sheet_scopes_edits_and_unknown_sheets_fail() {
     assert_eq!(json["edits"][0]["before"], "SOL");
     assert!(!run("missing").status.success());
 }
+
+#[test]
+fn a_revision_is_private_and_never_overwrites_its_destination() {
+    let dir = std::env::temp_dir().join(format!("pr3-revision-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let out = dir.join("revised.xlsx");
+    let run = |value: &str| {
+        Command::new(env!("CARGO_BIN_EXE_pr3-node"))
+            .args([
+                "analyze-excel",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../pr3-workbook/tests/trades.xlsx"
+                ),
+                "--output",
+            ])
+            .arg(&out)
+            .arg(value)
+            .output()
+            .unwrap()
+    };
+    assert!(run("Set E4 to 7").status.success());
+    let original = std::fs::read(&out).unwrap();
+    assert!(!run("Set E4 to 8").status.success());
+    assert_eq!(std::fs::read(&out).unwrap(), original);
+    let permissions = std::fs::metadata(&out).unwrap().permissions();
+    std::fs::remove_dir_all(dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(permissions.mode() & 0o077, 0);
+    }
+    #[cfg(not(unix))]
+    assert!(!permissions.readonly());
+}

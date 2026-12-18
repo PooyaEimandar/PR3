@@ -2,6 +2,22 @@
 
 Part of the [PR3 documentation](README.md). Newest first; each version records what changed in the design and why.
 
+## Unreleased - Excel in chat
+
+- Workbook questions, reviews and proposed changes stay in the current conversation. Remove the attachment to resume ordinary chat.
+- Reviews recognize repeated subtotals and identify missing calculations. PR3 can propose formulas for blank cells and verify them against the original before saving a copy.
+- Worksheet totals avoid counting line items and their verified subtotals twice. Column-specific repairs use the 32-change limit after selecting the column.
+- Export keeps manual edits and respects removed formulas. PR3 checks for missing inputs and text substitutions before saving.
+- **Export report** saves the analysis. **Save revised copy** keeps the original worksheets and applies the pending changes. Android opens a local file picker for the revised workbook.
+
+## Unreleased - Voice conversations
+
+- The selected chat model answers substantive questions directly. Spoken corrections take precedence over earlier guesses.
+- With Web enabled and a search key, calls can look up public questions and use technical documentation. Ordinary questions still work offline.
+- On Android with echo cancellation, interrupting PR3 stops playback and gives the caller extra time to finish speaking.
+- Greetings vary across calls and use a confirmed first name when available.
+- Automatic searches check for public intent even when the question mentions prices. Current answers exclude stale or future-dated results. A partial microphone frame recorded while muted stays silent after unmuting.
+
 ## Unreleased (17 December 2026) - Quiet pauses in voice calls
 
 - **Mute PR3** stops playback during a call and keeps captions and responses flowing. **Mute mic** controls the microphone independently.

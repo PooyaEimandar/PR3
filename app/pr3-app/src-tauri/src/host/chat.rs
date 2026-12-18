@@ -55,6 +55,19 @@ const REMEMBER_FIRST: &str = " When the latest message tells you such a fact, fi
 
 pub(crate) const ROUTE_REQUEST: RequestId = RequestId(u64::MAX - 2);
 pub(crate) const ROUTE_PROMPT: &str = include_str!("search-route.txt");
+/// Always classify only the user's new words, including on a voice call.
+pub(crate) fn route_request(session: SessionId, text: &str) -> InferenceRequest {
+    InferenceRequest {
+        id: ROUTE_REQUEST,
+        session,
+        messages: vec![
+            Message::new(Role::System, ROUTE_PROMPT.into(), now()),
+            Message::new(Role::User, text.into(), now()),
+        ],
+        tools: Vec::new(),
+    }
+}
+
 pub(crate) const ROUTE_GRAMMAR: &str = r#"root ::= "Intent: " ("public knowledge" | "saved material" | "local task")
 "#;
 
@@ -345,15 +358,7 @@ impl Host {
         session: SessionId,
         text: &str,
     ) -> Result<SearchRoute, HostError> {
-        let request = InferenceRequest {
-            id: ROUTE_REQUEST,
-            session,
-            messages: vec![
-                Message::new(Role::System, ROUTE_PROMPT.into(), now()),
-                Message::new(Role::User, text.into(), now()),
-            ],
-            tools: Vec::new(),
-        };
+        let request = route_request(session, text);
         let decision = self.infer(request, Arc::new(Mutex::new(|_| {}))).await?;
         self.cancelled(session)?;
         let decision = decision.map_err(HostError::Host)?;

@@ -105,12 +105,13 @@ jobs:
       - name: Linux desktop keyring round trip
         if: runner.os == 'Linux'
         run: |
-          dbus-run-session -- bash -ec '
-            export XDG_RUNTIME_DIR="$(mktemp -d)"
+          dbus-run-session -- bash -e <<'KEYRING_TEST'
+            XDG_RUNTIME_DIR="$(mktemp -d)"
+            export XDG_RUNTIME_DIR
             export XDG_DATA_HOME="$XDG_RUNTIME_DIR/data"
             printf "%s" "temporary-ci-keyring" | gnome-keyring-daemon --unlock --components=secrets
             cargo test -p pr3-vault --locked desktop_key_round_trip -- --ignored
-          '
+          KEYRING_TEST
       - if: runner.os == 'macOS'
         name: no_std builds
         run: |
@@ -153,7 +154,7 @@ jobs:
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           tool: cargo-audit
-      - run: cargo audit
+      - run: cargo audit --deny warnings
 
   workflows:
     # A real native Tauri webview, IPC, Host, approval gate and SQLite; only model,

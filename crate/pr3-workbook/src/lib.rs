@@ -4,6 +4,7 @@
 
 extern crate alloc;
 use alloc::{
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
@@ -12,6 +13,7 @@ use serde::Serialize;
 
 mod analysis;
 mod conversation;
+mod repair;
 mod review;
 pub use conversation::{Exchange, INSTRUCTIONS, Prompt, Response, ask, supported};
 pub use review::Edit;
@@ -58,6 +60,10 @@ pub struct Sheet {
     #[cfg(feature = "xlsx")]
     source: String,
     details: Vec<CellInfo>,
+    // Physical subtotal rows and columns that duplicate the details above.
+    subtotals: BTreeMap<u32, Vec<usize>>,
+    // Excel SUM ignores text even when the analysis parser accepts its digits.
+    numeric_text: Vec<(u32, usize)>,
     pub header_row: Option<u32>,
 }
 
@@ -108,6 +114,12 @@ impl Sheet {
             .and_then(|i| self.details[i].formula.as_deref())
     }
 
+    fn subtotal(&self, row: &Row, col: usize) -> bool {
+        self.subtotals
+            .get(&row.number)
+            .is_some_and(|cols| cols.contains(&col))
+    }
+
     fn blank(&self, row: &Row, col: usize) -> bool {
         row.get(col).trim().is_empty() && self.formula(row.number, col).is_none()
     }
@@ -115,7 +127,33 @@ impl Sheet {
     /// Preserve physical Excel row numbers. Missing cells are empty strings.
     pub fn from_rows(name: String, mut rows: Vec<Row>) -> Result<Self, &'static str> {
         rows.retain(|r| r.cells.iter().any(|v| !v.trim().is_empty()));
-        Self::from_populated_rows(name, rows)
+        let width = rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+        let photo = photo_export(&name, &rows, width);
+        let mut sheet = Self::from_populated_rows(name, rows)?;
+        sheet.exclude_footer(photo);
+        Ok(sheet)
+    }
+
+    // Exclude a conventional totals footer only after inspecting XLSX formulas.
+    // Repeated, verified section totals must remain addressable for repairs.
+    fn exclude_footer(&mut self, photo: bool) {
+        let start = usize::from(photo);
+        let end = self.headers.len() - start;
+        if self.rows.len() > 1
+            && self.rows.last().is_some_and(|r| {
+                (self.subtotals.len() < 2 || !self.subtotals.contains_key(&r.number))
+                    && matches!(
+                        r.get(start).trim().to_ascii_lowercase().as_str(),
+                        "total" | "grand total" | "subtotal"
+                    )
+                    && (start + 1..end).any(|i| analysis::number(r.get(i)).is_some())
+            })
+            && let Some(footer) = self.rows.pop()
+        {
+            self.subtotals.remove(&footer.number);
+            self.notes
+                .push(format!("Excluded totals footer at row {}.", footer.number));
+        }
     }
 
     // The XLSX reader can distinguish genuinely empty rows from formula rows
@@ -177,19 +215,6 @@ impl Sheet {
         } else if width > 0 {
             notes.push("Using column letters. The first row is included in calculations.".into());
         }
-        // A conventional labelled totals footer duplicates the amounts above it.
-        // Retain rows with a non-empty key, even if a later cell says "total".
-        if rows.len() > 1
-            && rows.last().is_some_and(|r| {
-                matches!(
-                    r.get(start).trim().to_ascii_lowercase().as_str(),
-                    "total" | "grand total" | "subtotal"
-                ) && (start + 1..end).any(|i| analysis::number(r.get(i)).is_some())
-            })
-            && let Some(footer) = rows.pop()
-        {
-            notes.push(format!("Excluded totals footer at row {}.", footer.number));
-        }
         // Duplicate headings need unambiguous names for follow-up questions.
         let labels: Vec<_> = headers.iter().map(|s| s.to_lowercase()).collect();
         for (i, header) in headers.iter_mut().enumerate() {
@@ -201,6 +226,8 @@ impl Sheet {
             #[cfg(feature = "xlsx")]
             source: String::new(),
             details: Vec::new(),
+            subtotals: BTreeMap::new(),
+            numeric_text: Vec::new(),
             header_row,
             name,
             headers,

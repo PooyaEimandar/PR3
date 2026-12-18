@@ -8,7 +8,8 @@
 //! [`VoiceChat::hear`] while the user talks: the model hears it as it comes, under its
 //! speech-recognition prompt ("Perform ASR in Arabic."), so once the user stops
 //! ([`VoiceChat::answer`]) what they said is written out in about a tenth of a second.
-//! The model drafts its own answer, greedily as the model card advises for text, on a
+//! A configured writer can take the question first. Otherwise the speech model
+//! drafts an answer, greedily as the model card advises for text, on a
 //! copy of the conversation. On replayed live calls it answered clear turns well, in
 //! about a tenth of a second, but lost its way on unclear ones: to a sound or half a
 //! sentence it said who it was ("I'm PR3, made by Pooya Eimandar", or "LFM3-Omni, built
@@ -106,7 +107,7 @@ pub struct VoiceConfig {
     /// CPU threads for the model's work: by default as many as the device has, up to
     /// four.
     pub threads: usize,
-    /// Answers in place of the model when its own answer would not do; without one,
+    /// Answers selected turns directly and replaces poor drafts. Without one,
     /// the model's own is always said.
     pub writer: Option<Arc<dyn Writer>>,
     /// Whether the writer waits while speech is made, for a writer on the same CPU: on a
@@ -116,17 +117,24 @@ pub struct VoiceConfig {
     pub writer_waits: bool,
 }
 
-/// Writes PR3's answer when the call model's own would not do: told the call's
+/// Writes an answer before or in place of the speech model. Told the call's
 /// exchanges so far, each what the user said and what PR3 said back, what the user just
 /// said, and what the answer `need`s, it calls `piece` with each piece of its answer as
 /// it is written, and stops early once `piece` returns false. The answer is said in the
 /// call's language and voice.
 pub trait Writer: Send + Sync {
+    /// Route to this writer before drafting. A writer may leave quick exchanges
+    /// to the speech model and handle questions and corrections directly.
+    fn prefers(&self, _heard: &str) -> bool {
+        false
+    }
+
     fn write(
         &self,
         before: &[(String, String)],
         heard: &str,
         need: Need,
+        stop: &AtomicBool,
         piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String>;
 }
@@ -134,7 +142,7 @@ pub trait Writer: Send + Sync {
 /// What a [`Writer`] is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
-    /// An answer, as the call model lost its way.
+    /// A conversational answer or a correction to the call model's draft.
     Answer,
     /// An answer with current facts: the call model, which knows nothing after its
     /// training, turned the question down for want of them, as when asked what Bitcoin
@@ -279,6 +287,56 @@ pub fn greeting(language: &str, name: Option<&str>) -> String {
     name.map_or_else(|| without.to_string(), |name| with.replacen("{}", name, 1))
 }
 
+/// Short openings rotate independently of the fixed sample used for timing
+/// speech during warm-up. The name comes only from a confirmed memory.
+pub fn call_opening(language: &str, name: Option<&str>, turn: usize) -> String {
+    let name = name.map(str::trim).filter(|s| !s.is_empty());
+    let lines = match language {
+        "ar" => ["أهلاً{}.", "مرحباً{}، أنا أسمعك.", "أهلاً بك{}."],
+        "da" => ["Hej{}.", "Hej{}, jeg lytter.", "Godt at høre fra dig{}."],
+        "de" => ["Hallo{}.", "Hi{}, ich höre zu.", "Schön, dich zu hören{}."],
+        "el" => ["Γεια σου{}.", "Σε ακούω{}.", "Χαίρομαι που σε ακούω{}."],
+        "es" => ["Hola{}.", "Te escucho{}.", "Qué gusto oírte{}."],
+        "fi" => ["Hei{}.", "Moi{}, kuuntelen.", "Kiva kuulla sinusta{}."],
+        "fr" => [
+            "Salut{}.",
+            "Bonjour{}, je t’écoute.",
+            "Ça fait plaisir de t’entendre{}.",
+        ],
+        "he" => ["שלום{}.", "היי{}, אני כאן.", "טוב לשמוע אותך{}."],
+        "it" => ["Ciao{}.", "Ti ascolto{}.", "Che bello sentirti{}."],
+        "ja" => [
+            "こんにちは{}。",
+            "もしもし{}。",
+            "お話を聞かせてください{}。",
+        ],
+        "ko" => ["안녕하세요{}.", "듣고 있어요{}.", "반가워요{}."],
+        "nl" => ["Hoi{}.", "Hallo{}, ik luister.", "Fijn je te horen{}."],
+        "pl" => ["Cześć{}.", "Słucham{}.", "Miło cię słyszeć{}."],
+        "pt" => ["Olá{}.", "Oi{}, estou ouvindo.", "Que bom ouvir você{}."],
+        "sv" => [
+            "Hej{}.",
+            "Hallå{}, jag lyssnar.",
+            "Kul att höra från dig{}.",
+        ],
+        "tr" => ["Selam{}.", "Seni dinliyorum{}.", "Sesini duymak güzel{}."],
+        "zh" => ["你好{}。", "嗨{}，我在听。", "很高兴听到你的声音{}。"],
+        _ => [
+            "Hey{}.",
+            "Hi{}, what's on your mind?",
+            "Good to hear from you{}.",
+        ],
+    };
+    let address = name.map_or_else(String::new, |name| match language {
+        "ja" => format!("、{name}さん"),
+        "ko" => format!(", {name}님"),
+        "zh" => format!("，{name}"),
+        "ar" => format!(" يا {name}"),
+        _ => format!(", {name}"),
+    });
+    lines[turn % lines.len()].replace("{}", &address)
+}
+
 /// Why the model's own answer to `heard` would not do, if it would not. Its clearest
 /// signs of having lost its way, from replays of two live calls: it names itself or its
 /// maker (it said who it was to sounds and half sentences, and the user asking who it is
@@ -307,8 +365,18 @@ fn lost(heard: &str, draft: &str, before: &[(String, String)]) -> Option<Lost> {
         return Some(Lost::Echo);
     }
     let mine = trigrams(&draft_plain);
+    let length = draft_plain.chars().count();
     let repeats = before.iter().any(|(_, said)| {
-        let theirs = trigrams(&plain(said));
+        let earlier = plain(said);
+        // At the decision point only the opening is available. Comparing
+        // it with a much longer reply hides even a nearly verbatim copy.
+        if length >= 60 && earlier.chars().count() > length {
+            let opening = trigrams(&earlier.chars().take(length).collect::<String>());
+            if mine.intersection(&opening).count() * 5 >= mine.len().max(opening.len()) * 4 {
+                return true;
+            }
+        }
+        let theirs = trigrams(&earlier);
         let more = mine.len().max(theirs.len()).max(1);
         // Three in five of the longer answer's runs of three letters: much the same
         // answer, not one fact of an earlier answer said again.
@@ -368,7 +436,7 @@ fn asks_current_facts(heard: &str) -> bool {
         || heard.split(|c: char| !c.is_alphanumeric()).any(|word| {
             matches!(
                 word.to_lowercase().as_str(),
-                "forecast" | "forecasts" | "predict" | "prediction" | "predictions"
+                "forecast" | "forecasts" | "weather" | "headlines"
             )
         })
 }
@@ -689,9 +757,10 @@ const LONGEST_HEARD: usize = 300;
 /// A turn with less speech than this, 0.1 s, is not heard: in silence the model's
 /// hearing wrote "you". The caller decides when someone talks; this is a floor.
 const QUIETEST_TURN: usize = HEARD_RATE as usize / 10;
-/// Speech is judged in frames of 20 ms, loud enough at -40 dBFS.
+/// Match the duplex microphone gate (-46 dBFS). Otherwise an interruption
+/// loud enough to stop playback can still be discarded as silence.
 const FRAME: usize = HEARD_RATE as usize / 50;
-const SPEECH_LEVEL: f32 = 0.01;
+const SPEECH_LEVEL: f32 = 0.005;
 
 /// The samples of `audio` in frames loud enough to be speech.
 fn voiced(audio: &[f32]) -> usize {
@@ -1104,23 +1173,30 @@ impl Conversation {
             text: String::new(),
             ended: false,
         };
-        // Asked after a price or a market, or doubting the facts just given, the writer
-        // answers at once: the model's own answer would rest on what it knew when it was
-        // trained, and drafting it first delayed the answer by 1.5 to 3 seconds on a
-        // phone.
+        // Skip both the draft cost and its influence on a substantive answer.
         let facts_last = std::mem::take(&mut self.facts_last);
-        let asked_at_once = (asks_current_facts(heard) || (facts_last && doubts_facts(heard)))
-            && self.writer.is_some();
-        if asked_at_once
-            && let Some(writer) = self.writer.clone()
-            && let Some(written) = self.consult(&writer, heard, Need::CurrentFacts, spoken, stop)?
-        {
-            self.facts_last = true;
-            return Ok(written);
+        let current = asks_current_facts(heard) || (facts_last && doubts_facts(heard));
+        let asked_at_once = self
+            .writer
+            .as_ref()
+            .is_some_and(|w| current || w.prefers(heard));
+        if asked_at_once && let Some(writer) = self.writer.clone() {
+            let need = if current {
+                Need::CurrentFacts
+            } else {
+                Need::Answer
+            };
+            if let Some(written) = self.consult(&writer, heard, need, spoken, stop)? {
+                self.facts_last = current && !written.1;
+                return Ok(written);
+            }
         }
         let mut ready = Vec::new();
         while ready.len() < DECIDE_ON && !draft.ended {
-            ready.extend(self.draft_more(&mut draft)?);
+            if stop.load(Ordering::Acquire) {
+                return Ok((String::new(), true));
+            }
+            ready.extend(self.draft_more(&mut draft, stop)?);
         }
         let why = lost(heard, &draft.text, &self.exchanges);
         let need = if why == Some(Lost::Outdated) {
@@ -1145,10 +1221,10 @@ impl Conversation {
                     return Ok((said.text, stopped));
                 }
             }
-            if draft.ended {
-                return Ok((said.text, false));
+            if draft.ended || stop.load(Ordering::Acquire) {
+                return Ok((said.text, stop.load(Ordering::Acquire)));
             }
-            ready = self.draft_more(&mut draft)?;
+            ready = self.draft_more(&mut draft, stop)?;
         }
     }
 
@@ -1156,8 +1232,12 @@ impl Conversation {
     /// answers the pieces: once it has ended, all that is left, then nothing. Each
     /// token goes into the draft only as the next is picked: saying a piece uses the
     /// context too, and the next token is picked from the draft's last decode.
-    fn draft_more(&mut self, draft: &mut Draft) -> Result<Vec<String>, EngineError> {
-        while !draft.ended {
+    fn draft_more(
+        &mut self,
+        draft: &mut Draft,
+        stop: &AtomicBool,
+    ) -> Result<Vec<String>, EngineError> {
+        while !draft.ended && !stop.load(Ordering::Acquire) {
             if let Some(token) = draft.picked.take() {
                 if draft.at + ROOM / 4 >= self.llama.n_ctx {
                     draft.ended = true;
@@ -1214,7 +1294,7 @@ impl Conversation {
             .name("pr3-call-writer".to_string())
             .spawn(move || {
                 let (writer, before, heard, stop, making) = job;
-                let result = writer.write(&before, &heard, need, &mut |piece| {
+                let result = writer.write(&before, &heard, need, &stop, &mut |piece| {
                     // Held between its pieces, the writer's model does no work.
                     while making.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
                         std::thread::sleep(WAIT_STEP);
@@ -1609,6 +1689,11 @@ mod tests {
     #[test]
     fn a_draft_turning_down_a_question_for_want_of_current_facts_goes_to_the_writer() {
         let none: &[(String, String)] = &[];
+        // Prediction alone does not make an engineering question a news search.
+        assert!(!asks_current_facts(
+            "How does a model predict the next frame?"
+        ));
+        assert!(asks_current_facts("What are today's headlines?"));
         // From a live call on a phone.
         for draft in [
             "I can't predict Bitcoin prices, but I can help with other tasks.",
@@ -1704,6 +1789,21 @@ mod tests {
     }
 
     #[test]
+    fn openings_vary_by_call_with_or_without_a_confirmed_name() {
+        for &(language, _) in LANGUAGES {
+            for name in [None, Some("Ada")] {
+                let lines: std::collections::HashSet<_> =
+                    (0..3).map(|i| call_opening(language, name, i)).collect();
+                assert_eq!(lines.len(), 3);
+                for line in lines {
+                    assert_eq!(line.contains("Ada"), name.is_some());
+                    assert!(!line.contains("{}") && !line.contains("how can I help"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_call_greets_the_user_by_name_in_its_language() {
         assert_eq!(
             greeting("en", Some("Pooya")),
@@ -1724,6 +1824,23 @@ mod tests {
             assert!(named.contains("Ada") && !named.contains("{}"), "{tag}");
             assert!(!greeting(tag, None).contains("{}"), "{tag}");
         }
+    }
+
+    #[test]
+    fn comparing_openings_catches_the_repeated_stack_answer_before_playback() {
+        let old = "To implement a neural network-based game engine in C++, you would typically use a stack of layers, each containing a neural network model. Each layer would process the input frame and produce the output frame. The stack would allow you to build up the neural network architecture, with each layer adding complexity and capability.";
+        let before = [("What kind of stack?".into(), old.into())];
+        let heard = "I mean, what kind of technical stack should I use?";
+        let prefix = "For implementing a neural network-based game engine in C++, you would typically use a stack of layers, each containing a neural network model.";
+        assert_eq!(lost(heard, prefix, &before), Some(Lost::Repeats));
+        assert_eq!(
+            lost(
+                heard,
+                "I would use C++ for the engine and PyTorch for training the model.",
+                &before
+            ),
+            None
+        );
     }
 
     #[test]
@@ -1890,6 +2007,9 @@ mod tests {
             .map(|i| if i % 2 == 0 { 0.001 } else { -0.001 })
             .collect();
         assert_eq!(voiced(&hiss), 0);
+        // Quiet speech at about -44 dBFS still counts after a cut-in.
+        let quiet: Vec<_> = hiss.iter().map(|s| s * 6.0).collect();
+        assert_eq!(voiced(&quiet), 1600);
         // Speech at -20 dBFS for 60 ms between quiet: three frames.
         let mut said = vec![0.0; 320];
         said.extend((0..960).map(|i| 0.1 * (i as f32 * 0.2).sin().signum()));

@@ -6,7 +6,7 @@
 //! Turns are told apart by loudness, the way the speech pack cuts its stretches: a turn
 //! starts once someone has spoken for a moment, and ends after a pause. Where the
 //! platform cancels PR3's echo, talking over an answer stops it; elsewhere PR3 listens
-//! only once it has finished speaking.
+//! while a reply is still silent and once playback finishes.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -106,6 +106,8 @@ const START: usize = 8;
 const CUT_IN: usize = 12;
 /// A turn ends after this much quiet.
 const PAUSE: usize = SAMPLE_RATE * 7 / 10;
+/// Give someone interrupting time to pause between "wait" and their correction.
+const AFTER_CUT_IN: usize = SAMPLE_RATE * 11 / 10;
 /// And at this length regardless: the model takes 30 seconds at once.
 const LONGEST_TURN: usize = SAMPLE_RATE * 30;
 /// Audio kept from before a turn starts, whose first sounds are quiet.
@@ -169,11 +171,9 @@ impl Call {
         greeting: Option<String>,
         on_event: OnCall,
     ) -> Result<Self, SpeechError> {
-        let duplex = microphone.begin_call();
-        if let Err(e) = microphone.start() {
-            microphone.end_call();
-            return Err(e);
-        }
+        let duplex = microphone
+            .start_call()
+            .inspect_err(|_| microphone.end_call())?;
         let control = Arc::new(Control {
             ended: AtomicBool::new(false),
             muted: AtomicBool::new(false),
@@ -248,6 +248,7 @@ enum Phase {
     Turn {
         quiet: usize,
         length: usize,
+        pause: usize,
     },
     Answering {
         reply: Box<dyn Reply>,
@@ -325,14 +326,20 @@ impl<'a> Turns<'a> {
         }
         let mut pending: Vec<f32> = Vec::new();
         while !self.control.ended.load(Ordering::SeqCst) {
+            // A read can span the unmute event. Never accept an audio buffer
+            // that started muted or carry its trailing partial frame forward.
+            let muted = self.control.muted.load(Ordering::SeqCst);
             let read = self.microphone.read(READ)?;
-            let deaf = self.control.muted.load(Ordering::SeqCst)
+            let deaf = muted
+                || self.control.muted.load(Ordering::SeqCst)
                 || Instant::now() < self.deaf_until
-                || (!self.duplex && matches!(self.phase, Phase::Answering { .. }));
+                || (!self.duplex && matches!(self.phase, Phase::Answering { speaking: true, .. }));
             pending.extend(read);
+            if deaf {
+                pending.fill(0.0);
+            }
             let (frames, _) = pending.as_chunks::<FRAME>();
             for frame in frames {
-                let frame: &[f32] = if deaf { &[0.0; FRAME] } else { frame };
                 // What is not listened to does not teach the gate the room: learned
                 // as its floor, the silence put in while PR3 spoke made the room's own
                 // hiss sound like speech for half a minute after.
@@ -358,14 +365,18 @@ impl<'a> Turns<'a> {
             Phase::Listening => {
                 self.keep_lead(frame);
                 if self.voiced_frames() >= START {
-                    self.open_turn();
+                    self.open_turn(PAUSE);
                 }
             }
-            Phase::Turn { quiet, length } => {
+            Phase::Turn {
+                quiet,
+                length,
+                pause,
+            } => {
                 self.heard.extend_from_slice(frame);
                 *length += frame.len();
                 *quiet = if voiced { 0 } else { *quiet + frame.len() };
-                if *quiet >= PAUSE || *length >= LONGEST_TURN {
+                if *quiet >= *pause || *length >= LONGEST_TURN {
                     self.talker.hear(std::mem::take(&mut self.heard))?;
                     let reply = self.talker.answer()?;
                     self.phase = Phase::Answering {
@@ -376,10 +387,13 @@ impl<'a> Turns<'a> {
                     (self.on_event)(CallEvent::Thinking);
                 }
             }
-            Phase::Answering { .. } => {
+            Phase::Answering { speaking, .. } => {
+                // Even without echo cancellation a quiet search or muted answer
+                // can be interrupted. Discard playback frames on those devices.
+                let listening = self.duplex || !*speaking;
                 self.keep_lead(frame);
-                if self.duplex && self.voiced_frames() >= CUT_IN {
-                    self.cut_in()?;
+                if listening && voiced && self.voiced_frames() >= CUT_IN {
+                    self.cut_in();
                 }
             }
         }
@@ -393,32 +407,31 @@ impl<'a> Turns<'a> {
     }
 
     /// The user started talking: their turn opens with what came just before.
-    fn open_turn(&mut self) {
+    fn open_turn(&mut self, pause: usize) {
         self.heard = self.lead.drain(..).collect();
         let length = self.heard.len();
-        self.phase = Phase::Turn { quiet: 0, length };
+        self.phase = Phase::Turn {
+            quiet: 0,
+            length,
+            pause,
+        };
         (self.on_event)(CallEvent::Hearing);
     }
 
     /// The user talked over PR3: the answer stops, and their turn opens.
-    fn cut_in(&mut self) -> Result<(), SpeechError> {
+    fn cut_in(&mut self) {
         let Phase::Answering { reply, done, .. } = &mut self.phase else {
-            return Ok(());
+            return;
         };
+        // Flush the hardware queue even if generation has already finished.
+        // The model serializes its jobs. Drop the old reply channel instead of
+        // waiting for the writer or synthesizer while the caller is talking.
+        self.speaker.stop();
         if done.is_none() {
             reply.stop();
-            // What is left of it is dropped, up to its end.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                if let Some(Said::Done { .. }) = reply.next(Duration::from_millis(50))? {
-                    break;
-                }
-            }
         }
-        self.speaker.stop();
         (self.on_event)(CallEvent::Answered { stopped: true });
-        self.open_turn();
-        Ok(())
+        self.open_turn(AFTER_CUT_IN);
     }
 
     /// Keep stop and play on the same worker. A platform audio queue can outlive
@@ -483,9 +496,9 @@ impl<'a> Turns<'a> {
             let spoke = *speaking;
             (self.on_event)(CallEvent::Answered { stopped });
             self.phase = Phase::Listening;
-            self.window.clear();
-            self.lead.clear();
             if spoke && !self.duplex {
+                self.window.clear();
+                self.lead.clear();
                 self.deaf_until = Instant::now() + SETTLE;
             }
             (self.on_event)(CallEvent::Listening);
@@ -768,7 +781,13 @@ mod tests {
     #[test]
     fn talking_over_an_answer_stops_it_and_opens_the_next_turn() {
         let mic = Played::new(
-            vec![speech(800), quiet(900), quiet(300), speech(800), quiet(900)],
+            vec![
+                speech(800),
+                quiet(900),
+                quiet(300),
+                speech(800),
+                quiet(1300),
+            ],
             true,
         );
         let speaker = Arc::new(Heard::default());
@@ -786,6 +805,37 @@ mod tests {
             .expect("the first answer is cut");
         assert_eq!(events[cut + 1], CallEvent::Hearing);
         assert!(*speaker.stops.lock().unwrap() >= 1);
+    }
+
+    #[test]
+    fn an_interruption_waits_through_a_pause_and_discards_the_queued_voice() {
+        let mic = Played::new(
+            vec![
+                speech(600),
+                quiet(850),
+                speech(400),
+                quiet(800),
+                speech(800),
+                quiet(1300),
+            ],
+            true,
+        );
+        let model = Model::new(false);
+        let speaker = Arc::new(Heard::default());
+        let (seen, on_event) = events();
+        let call = Call::start(mic, speaker.clone(), model.clone(), on_event).unwrap();
+        wait_for(&seen, |e| answered(e) == 2);
+        let events = seen.lock().unwrap().clone();
+        assert!(
+            events
+                .windows(2)
+                .any(|pair| pair == [CallEvent::Answered { stopped: true }, CallEvent::Hearing])
+        );
+        assert_eq!(*speaker.stops.lock().unwrap(), 1);
+        let heard = model.heard.lock().unwrap().clone();
+        assert_eq!(heard.len(), 2);
+        assert!(heard[1] >= 2 * SAMPLE_RATE + AFTER_CUT_IN, "{heard:?}");
+        drop(call);
     }
 
     #[test]
@@ -899,6 +949,38 @@ mod tests {
         assert!(!model.stopped.load(Ordering::SeqCst));
         call.mute_output(false);
         wait_for(&seen, |_| speaker.played.lock().unwrap().len() > played);
+    }
+
+    #[test]
+    fn a_partial_frame_captured_on_mute_never_enters_the_next_turn() {
+        struct Unmute<'a>(&'a Control);
+        impl Microphone for Unmute<'_> {
+            fn start(&self) -> Result<(), SpeechError> {
+                Ok(())
+            }
+            fn stop(&self) {}
+            fn read(&self, _: Duration) -> Result<Vec<f32>, SpeechError> {
+                if self.0.muted.swap(false, Ordering::SeqCst) {
+                    Ok(vec![0.8; FRAME + FRAME / 2])
+                } else {
+                    self.0.ended.store(true, Ordering::SeqCst);
+                    Ok(vec![0.0; FRAME / 2])
+                }
+            }
+        }
+        let control = Control {
+            muted: AtomicBool::new(true),
+            output_muted: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        };
+        let mic = Unmute(&control);
+        let speaker = Heard::default();
+        let model = Model::new(false);
+        let (_, handler) = events();
+        let mut turns = Turns::new(true, &mic, &speaker, &*model, &handler, &control);
+        turns.run(None).unwrap();
+        assert_eq!(turns.lead.len(), FRAME * 2);
+        assert!(turns.lead.iter().all(|&v| v == 0.0));
     }
 
     #[test]

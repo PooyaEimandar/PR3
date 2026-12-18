@@ -1,0 +1,44 @@
+# Source https://static.crates.io/crates/glib-macros/glib-macros-0.18.5.crate
+# Archive SHA-256: 0bb0228f477c0900c880fd78c8759b95c7636dbd7842707f49e132378aa2acdc
+# See ../README.md for PR3 changes.
+
+[package]
+edition = "2021"
+rust-version = "1.70"
+name = "glib-macros"
+version = "0.18.5"
+authors = ["The gtk-rs Project Developers"]
+description = "Rust bindings for the GLib library, proc macros crate"
+homepage = "https://gtk-rs.org/"
+documentation = "https://gtk-rs.org/gtk-rs-core/stable/latest/docs/glib_macros/"
+keywords = [
+    "glib",
+    "gtk-rs",
+    "gnome",
+    "GUI",
+]
+license = "MIT"
+repository = "https://github.com/gtk-rs/gtk-rs-core"
+
+[lib]
+proc-macro = true
+
+[dependencies.heck]
+version = "0.4"
+
+[dependencies.proc-macro-crate]
+version = "2.0"
+
+[dependencies.proc-macro-error3]
+# Version 3.1 switched to syn 3. The GTK 3 macros use syn 2.
+version = "~3.0.1"
+
+[dependencies.proc-macro2]
+version = "1.0"
+
+[dependencies.quote]
+version = "1.0"
+
+[dependencies.syn]
+version = "2.0"
+features = ["full"]

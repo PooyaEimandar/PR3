@@ -1,4 +1,5 @@
 import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
@@ -25,9 +26,28 @@ val ciVersionName = System.getenv("PR3_ANDROID_VERSION_NAME")?.also { value ->
     }
 }
 
+// Wry regenerates these files when building the native library. Adapt the
+// build copy so the originals remain available to Tauri and Android Studio.
+val sourceDir = layout.buildDirectory.dir("generated/pr3")
+val androidSources by tasks.registering(Sync::class) {
+    from("src/main/java") { include("**/*.kt", "**/*.java") }
+    into(sourceDir)
+    filesMatching("**/generated/RustWebView.kt") {
+        // PR3 uses DOM storage. WebSQL is obsolete.
+        filter { line: String -> line.replace("settings.databaseEnabled = true", "") }
+    }
+    filesMatching("**/generated/WryActivity.kt") {
+        filter { line: String ->
+            line.replace("this@WryActivity.onBackPressed()",
+                "this@WryActivity.onBackPressedDispatcher.onBackPressed()")
+        }
+    }
+}
+
 android {
     compileSdk = 36
     namespace = "ai.pooya.pr3"
+    sourceSets["main"].java.setSrcDirs(listOf(sourceDir))
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "ai.pooya.pr3"
@@ -59,12 +79,19 @@ android {
             )
         }
     }
-    kotlinOptions {
-        jvmTarget = "1.8"
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures {
         buildConfig = true
     }
+}
+
+tasks.named("preBuild") { dependsOn(androidSources) }
+
+kotlin {
+    compilerOptions.jvmTarget.set(JvmTarget.JVM_17)
 }
 
 rust {

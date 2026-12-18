@@ -38,6 +38,14 @@ pub trait Microphone: Send + Sync {
         false
     }
 
+    /// Some platforms only learn whether echo cancellation is active after
+    /// opening the recorder and attaching to its audio session.
+    fn start_call(&self) -> Result<bool, SpeechError> {
+        let duplex = self.begin_call();
+        self.start()?;
+        Ok(duplex)
+    }
+
     /// As [`Recognizer::end_call`].
     fn end_call(&self) {}
 }
@@ -439,10 +447,24 @@ mod tests {
             heard.iter().all(|l| l.starts_with("partial: ")),
             "{heard:?}"
         );
-        // A partial came while the first stretch was still being said.
-        assert_eq!(heard[0], "partial: w7", "{heard:?}");
-        // Partials while each stretch was said, then each stretch whole.
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        // Heartbeats may precede the first words. The first preview, first
+        // complete stretch and joined transcript must arrive in that order.
+        let mut words = heard.iter().filter(|s| s.as_str() != "partial: ");
+        assert_eq!(
+            words.next().map(String::as_str),
+            Some("partial: w7"),
+            "{heard:?}"
+        );
+        assert!(words.any(|s| s == "partial: w15"), "{heard:?}");
+        assert!(words.any(|s| s == "partial: w15 w8"), "{heard:?}");
+        // Each stretch is transcribed whole. At least one and at most three
+        // previews fit. The real-time backoff can skip later previews when
+        // the simulated microphone delivers audio faster than transcription.
+        let count = calls.load(Ordering::SeqCst);
+        assert!(
+            (3..=5).contains(&count),
+            "{count} transcriptions, {heard:?}"
+        );
     }
 
     #[test]

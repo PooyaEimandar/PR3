@@ -1,3 +1,9 @@
 include ':app'
 
 apply from: 'tauri.settings.gradle'
+
+// Tauri supplies the SDK path. Build the SDK with PR3's Kotlin and JVM
+// settings without modifying the shared Cargo registry.
+def sdk = project(':tauri-android')
+gradle.ext.tauriAndroidSource = sdk.projectDir
+sdk.projectDir = file('tauri-android')

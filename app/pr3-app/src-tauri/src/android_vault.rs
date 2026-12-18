@@ -11,7 +11,7 @@ use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{Manager, Wry};
 
 /// The Kotlin plugin, registered at startup.
-pub struct VaultHandle(pub PluginHandle<Wry>);
+pub(crate) struct VaultHandle(PluginHandle<Wry>);
 
 #[derive(Deserialize)]
 struct StorageKeyReply {
@@ -68,7 +68,17 @@ struct SignReply {
     signature: String,
 }
 
-pub struct KeystoreVault {
+/// Open the approval vault for a native host that installs a trusted action
+/// connector. Keep this out of the WebView command surface and defer key
+/// creation until the host needs approval signing.
+pub fn open(app: &tauri::AppHandle<Wry>) -> Result<Box<dyn Vault>, VaultError> {
+    let plugin = app
+        .try_state::<VaultHandle>()
+        .ok_or_else(|| VaultError::Platform("Android vault plugin is not ready".into()))?;
+    Ok(Box::new(KeystoreVault::open(plugin.0.clone())?))
+}
+
+struct KeystoreVault {
     handle: PluginHandle<Wry>,
     public: Vec<u8>,
     label: &'static str,
@@ -77,7 +87,7 @@ pub struct KeystoreVault {
 impl KeystoreVault {
     /// Creates the key the first time. Fails if the phone has no secure screen lock:
     /// without one there is nothing to approve with.
-    pub fn open(handle: PluginHandle<Wry>) -> Result<Self, VaultError> {
+    fn open(handle: PluginHandle<Wry>) -> Result<Self, VaultError> {
         let reply: PublicKeyReply = handle
             .run_mobile_plugin("publicKey", ())
             .map_err(platform)?;

@@ -1,8 +1,8 @@
 //! Standalone local batch job. Does not load the node config, contact a model,
 //! open a socket, or accept paths from paired devices.
 use pr3_photos::{MAX_PHOTOS, Scanner};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 const MAX_FILE: u64 = 32 * 1024 * 1024;
@@ -44,21 +44,7 @@ pub fn convert(args: &[String]) -> Result<(), String> {
         }
     }
     let result = pr3_photos::workbook(&rows, numbers)?;
-    let mut options = OpenOptions::new();
-    options.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("Cannot create output: {e}"))?;
-    if let Err(e) = file.write_all(&result).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(e.to_string());
-    }
+    super::save_workbook(path, &result)?;
     println!(
         "Wrote {} rows from {} photos. Check all digits against the originals.",
         rows.len(),

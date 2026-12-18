@@ -13,6 +13,9 @@ pub struct Edit {
     pub cell: String,
     pub before: String,
     pub value: String,
+    /// Only independently re-derived, local formula proposals may set this.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub formula: bool,
 }
 
 pub(crate) fn address(text: &str) -> Option<(usize, u32)> {
@@ -78,6 +81,21 @@ fn plan(a: &mut Answer, s: &Sheet, raw: &str) -> Result<(), &'static str> {
                 .find_map(|pre| tail.strip_prefix(pre))
                 .ok_or("Specify a new value, for example “Set C5 to 12.5”.")?
                 .trim_start();
+            if any(
+                rest,
+                &[
+                    "and export",
+                    "then export",
+                    "and save",
+                    "then save",
+                    "and download",
+                    "then download",
+                ],
+            ) {
+                return Err(
+                    "Preview the cell change first, then ask to export the revised file separately.",
+                );
+            }
             if rest.is_empty() || rest.contains(" and set ") || rest.contains(" and change ") {
                 return Err(
                     "Separate edits with a semicolon or a new line. Use “Clear C5” to remove a value.",
@@ -101,6 +119,7 @@ fn plan(a: &mut Answer, s: &Sheet, raw: &str) -> Result<(), &'static str> {
             cell: format!("{}{row}", letter(col)),
             before: before.into(),
             value: value.into(),
+            formula: false,
         });
     }
     if edits.is_empty() {
@@ -240,6 +259,10 @@ pub(crate) fn respond(
         q,
         &[
             "revise",
+            "revised",
+            "fixed",
+            "updated",
+            "fixes",
             "regenerate",
             "re generate",
             "repair",
@@ -341,7 +364,21 @@ pub(crate) fn respond(
 }
 
 fn inspect(a: &mut Answer, s: &Sheet, q: &str, revise: bool) -> Result<(), &'static str> {
-    let target = field(s, q)?;
+    // A short heading such as "In" must not turn "issues in this
+    // workbook" into a review of that one column.
+    let scope = [
+        "in this workbook",
+        "in the workbook",
+        "in this file",
+        "in the file",
+        "in this sheet",
+        "in the sheet",
+        "in this spreadsheet",
+        "in the spreadsheet",
+    ]
+    .iter()
+    .fold(String::from(q), |text, phrase| text.replace(phrase, " "));
+    let target = field(s, scope.trim())?;
     let show_formulas = any(q, &["formula", "formulas"]);
     let skipped_only = any(q, &["skipped", "excluded", "non numeric"]);
     a.title = if revise {
@@ -353,6 +390,28 @@ fn inspect(a: &mut Answer, s: &Sheet, q: &str, revise: bool) -> Result<(), &'sta
     }
     .into();
     a.headers = names(&["Location", "Finding", "Evidence"]);
+    let plan = super::repair::check(s, |i, _| target.is_none_or(|col| col == i));
+    let mut findings = Vec::new();
+    if !skipped_only {
+        if !plan.edits.is_empty() {
+            findings.push(if plan.edits.len() > 32 {
+                "More than 32 blank cells match formula patterns".into()
+            } else {
+                format!("{} blank cells match formula patterns", plan.edits.len())
+            });
+            for edit in &plan.edits {
+                a.show(vec![
+                    edit.cell.clone(),
+                    "Possible missing formula".into(),
+                    edit.value.clone(),
+                ]);
+            }
+        }
+        for check in plan.checks {
+            findings.push(format!("Check {} against the earlier section", check[0]));
+            a.show(check);
+        }
+    }
     let mut blockers = 0;
     let mut overlap = 0;
     let mut uncached = 0;
@@ -392,6 +451,7 @@ fn inspect(a: &mut Answer, s: &Sheet, q: &str, revise: bool) -> Result<(), &'sta
                     .iter()
                     .any(|name| upper.starts_with(name))
                     && (upper.contains(&same) || upper.contains(&format!(",{}", letter(d.col))))
+                    && !plan.totals.contains(&d.row)
                     && s.rows.binary_search_by_key(&d.row, |r| r.number).is_ok()
                     && number(&d.saved).is_some()
                 {
@@ -417,6 +477,12 @@ fn inspect(a: &mut Answer, s: &Sheet, q: &str, revise: bool) -> Result<(), &'sta
         let mut other = Vec::new();
         let mut empty = Vec::new();
         for row in &s.rows {
+            if !skipped_only
+                && (plan.totals.contains(&row.number)
+                    || plan.first.is_some_and(|first| row.number < first))
+            {
+                continue;
+            }
             let v = row.get(i).trim();
             if v.is_empty() {
                 if s.blank(row, i) {
@@ -474,7 +540,6 @@ fn inspect(a: &mut Answer, s: &Sheet, q: &str, revise: bool) -> Result<(), &'sta
         }
     }
     mixed.sort_by_key(|(n, _)| core::cmp::Reverse(*n));
-    let mut findings = Vec::new();
     if !skipped_only && !gaps.is_empty() {
         findings.push(format!(
             "Check the blanks in {}",
@@ -575,7 +640,7 @@ fn inspect(a: &mut Answer, s: &Sheet, q: &str, revise: bool) -> Result<(), &'sta
             " Labels can be intentional. Check whether any excluded values should be numbers.",
         );
     }
-    if s.header_row.is_none() && count > 0 {
+    if s.header_row.is_none() && count > 0 && plan.first.is_none() {
         result.push_str(" No header was detected. The first row counts as data.");
     }
     if formulas > 0 {
@@ -583,10 +648,18 @@ fn inspect(a: &mut Answer, s: &Sheet, q: &str, revise: bool) -> Result<(), &'sta
             " {formulas} formulas were inspected without recalculation."
         ));
     }
-    if revise {
-        result.push_str(
-            " Specify the replacement, for example “Set C5 to 12.5”, then review and save a copy.",
-        );
+    if revise && !skipped_only && !plan.edits.is_empty() && plan.edits.len() <= 32 {
+        a.title = "Proposed formula repairs".into();
+        result.push_str(" Check the proposed formulas before saving a separate copy. Existing values and formulas will stay in place.");
+        a.edits = plan.edits;
+    } else if revise {
+        result.push_str(if plan.edits.len() > 32 {
+            " More than 32 candidates. Narrow the request to one column."
+        } else {
+            " I need an exact replacement before I can make a revised file. For example, “Set C5 to 12.5”."
+        });
+    } else if !skipped_only && !plan.edits.is_empty() {
+        result.push_str(" Ask me to fix the missing formulas to preview the changes.");
     }
     a.summary = result;
     Ok(())

@@ -1,0 +1,10 @@
+[package]
+name = "serde_with"
+version = "3.17.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+description = "PR3 macro-only adapter for tauri-utils configuration"
+
+[dependencies]
+serde_with_macros = "=3.17.0"

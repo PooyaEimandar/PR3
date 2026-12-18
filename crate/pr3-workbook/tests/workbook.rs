@@ -563,3 +563,186 @@ fn revisions_do_not_write_invisible_merged_values_or_overwrite_array_results() {
         assert!(pr3_workbook::revise(&input, &edits).is_err());
     }
 }
+
+// Synthetic stock counts. Rows 5 and 9 are independent subtotals. The file
+// uses prefixed SpreadsheetML and omits blank <c> elements entirely.
+const SECTIONS: &[u8] = include_bytes!("sections.xlsx");
+
+#[test]
+fn reviewed_formulas_round_trip_in_the_original_sheet_with_mobile_results() {
+    let book = read(SECTIONS).unwrap();
+    let review = analyze(&book, "find issues", None, None).unwrap();
+    assert!(review.edits.is_empty());
+    assert_eq!(review.rows.len(), 4);
+    assert!(!review.summary.contains("double count"));
+    let fixed = pr3_workbook::ask(
+        &book,
+        "fix it and export the revised file",
+        Some("Stock"),
+        None,
+        &[pr3_workbook::Exchange {
+            question: "find issues".into(),
+            answer: review.summary,
+        }],
+    )
+    .unwrap();
+    assert!(fixed.prompt.is_none());
+    let edits = fixed.answer.edits;
+    assert_eq!(edits.len(), 4);
+    assert!(edits.iter().all(|e| {
+        e.formula
+            && e.before.is_empty()
+            && review
+                .rows
+                .iter()
+                .any(|row| row[0] == e.cell && row[2] == e.value)
+    }));
+    let copy = pr3_workbook::revise(SECTIONS, &edits).unwrap();
+    let after = read(&copy).unwrap();
+    assert_eq!(after[0].name, "Stock");
+    for (cell, value, f) in [
+        ("H3", "14", "=C3+E3"),
+        ("E9", "5", "=SUM(E7:E8)"),
+        ("F9", "45", "=C9-D9"),
+        ("G9", "50", "=F9+E9"),
+        ("G5", "27", "=F5+E5"),
+    ] {
+        let answer = analyze(&after, &format!("Show {cell}"), None, None).unwrap();
+        assert_eq!(answer.rows[0][2..], [value, f]);
+    }
+    assert!(
+        analyze(&after, "fix it", None, None)
+            .unwrap()
+            .edits
+            .is_empty()
+    );
+    assert!(pr3_workbook::revise(&copy, &edits).is_err());
+    let mut forged = edits.clone();
+    forged[0].value = "=HYPERLINK(\"https://example.invalid\")".into();
+    assert!(pr3_workbook::revise(SECTIONS, &forged).is_err());
+    assert!(pr3_workbook::revise(SECTIONS, &edits[1..]).is_err());
+    let mut literal = edits[0].clone();
+    literal.formula = false;
+    let text_copy = pr3_workbook::revise(SECTIONS, &[literal]).unwrap();
+    let text = analyze(&read(&text_copy).unwrap(), "Show E9", None, None).unwrap();
+    assert_eq!(text.rows[0][2..], ["=SUM(E7:E8)", ""]);
+}
+
+#[test]
+fn repairs_require_matching_local_evidence_and_leave_unrelated_cells_alone() {
+    for expression in ["A4-B4", "$A4*B4", "A4*B4+1", "Other!A4*B4", "A4*B4"] {
+        let bytes = package(&format!(
+            r#"<worksheet><sheetData>
+        <row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>3</v></c><c r="C2" cm="1"><f t="array" ref="C2">A2*B2</f><v>6</v></c></row>
+        <row r="3"><c r="A3"><v>5</v></c><c r="B3"><v>6</v></c><c r="C3" s="3"/><c r="D3"><f>UNSUPPORTED(A3)</f><v>100</v></c></row>
+        <row r="4"><c r="A4"><v>4</v></c><c r="B4"><v>5</v></c><c r="C4"><f>{expression}</f><v>20</v></c></row>
+        </sheetData></worksheet>"#
+        ));
+        let book = read(&bytes).unwrap();
+        let a = analyze(&book, "fix the issues", None, None).unwrap();
+        if expression != "A4*B4" {
+            assert!(a.edits.is_empty());
+            continue;
+        }
+        assert_eq!(a.edits.len(), 1);
+        let copy = pr3_workbook::revise(&bytes, &a.edits).unwrap();
+        let after = read(&copy).unwrap();
+        assert_eq!(after[0].rows[1].get(2), "30");
+        assert_eq!(after[0].rows[1].get(3), "");
+        assert_eq!(after[0].rows[0].get(2), "6");
+    }
+}
+
+#[test]
+fn repeated_subtotals_are_visible_but_do_not_inflate_their_inputs() {
+    let book = read(SECTIONS).unwrap();
+    let query = |q| analyze(&book, q, None, None).unwrap();
+    assert_eq!(query("total column C").rows[0][1], "100");
+    assert_eq!(query("sum In").rows[0][1], "100");
+    assert_eq!(query("Summary").rows[0][2], "100");
+    assert_eq!(query("Top 1 In").rows[0][1], "50");
+    assert_eq!(query("total Balance").rows[0][1], "24");
+    assert_eq!(query("Show C5").rows[0][2], "40");
+    assert_eq!(query("find issues in this workbook").rows.len(), 4);
+    assert_eq!(query("count rows").summary, "5 · 5 of 5 rows");
+}
+
+#[test]
+fn section_totals_in_the_first_column_and_numeric_text() {
+    let source = r#"<worksheet><sheetData>
+    <row r="1"><c r="A1" t="str"><v>Item</v></c><c r="B1" t="str"><v>Qty</v></c></row>
+    <row r="2"><c r="B2"><v>3</v></c><c r="C2"><v>4</v></c><c r="D2"><v>5</v></c></row>
+    <row r="3"><c r="A3" t="str"><v>Total</v></c><c r="B3"><f>SUM(B2:B2)</f><v>3</v></c><c r="C3"><f>SUM(C2:C2)</f><v>4</v></c><c r="D3"><f>SUM(D2:D2)</f><v>5</v></c></row>
+    <row r="4"><c r="B4"><v>5</v></c><c r="C4"><v>6</v></c><c r="D4"><v>7</v></c></row>
+    <row r="5"><c r="A5" t="str"><v>Total</v></c><c r="B5"><f>SUM(B4:B4)</f><v>5</v></c><c r="C5"><f>SUM(C4:C4)</f><v>6</v></c></row>
+    </sheetData></worksheet>"#;
+    let book = read(&package(source)).unwrap();
+    assert_eq!(
+        analyze(&book, "sum Qty", None, None).unwrap().rows[0][1],
+        "8"
+    );
+    let edits = analyze(&book, "fix it", None, None).unwrap().edits;
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].cell, "D5");
+    // Excel SUM ignores text, even when the text looks numeric to PR3.
+    let as_text = source.replace("r=\"D4\"", "r=\"D4\" t=\"str\"");
+    let other = read(&package(&as_text)).unwrap();
+    assert!(
+        analyze(&other, "fix it", None, None)
+            .unwrap()
+            .edits
+            .is_empty()
+    );
+    assert!(pr3_workbook::revise(&package(&as_text), &edits).is_err());
+    // Repeated labels alone do not establish a section. Keep the normal
+    // footer rule when there is no evidence for the final range.
+    let unverified = source.replace("<f>SUM(B4:B4)</f>", "");
+    let plain = read(&package(&unverified)).unwrap();
+    assert_eq!(plain[0].rows.last().unwrap().number, 4);
+}
+
+#[test]
+fn column_repairs_are_limited_after_selecting_the_column() {
+    let mut source = String::from("<worksheet><sheetData>");
+    for n in 1..=41 {
+        source.push_str(&format!(
+            r#"<row r="{n}"><c r="A{n}"><v>2</v></c><c r="B{n}"><v>3</v></c>"#
+        ));
+        if n % 2 == 1 {
+            source.push_str(&format!(r#"<c r="C{n}"><f>A{n}+B{n}</f><v>5</v></c><c r="D{n}"><f>A{n}*B{n}</f><v>6</v></c>"#));
+        }
+        source.push_str("</row>");
+    }
+    source.push_str("</sheetData></worksheet>");
+    let bytes = package(&source);
+    let book = read(&bytes).unwrap();
+    let all = analyze(&book, "fix issues", None, None).unwrap();
+    assert!(all.edits.is_empty());
+    assert!(all.summary.contains("More than 32"));
+    let answer = analyze(&book, "fix issues in column D", None, None).unwrap();
+    assert_eq!(answer.edits.len(), 20);
+    let copy = pr3_workbook::revise(&bytes, &answer.edits).unwrap();
+    let after = read(&copy).unwrap();
+    assert_eq!(after[0].rows[39].get(3), "6");
+    assert_eq!(after[0].rows[39].get(2), "");
+}
+
+#[test]
+fn pending_text_and_removed_inputs_cannot_silently_change_a_repair() {
+    let book = read(SECTIONS).unwrap();
+    for command in ["Set C3 to unknown", "Clear E3", "Set E7 to 0001"] {
+        let mut edits = analyze(&book, "fix it", None, None).unwrap().edits;
+        let manual = analyze(&book, command, None, None).unwrap();
+        assert_eq!(manual.edits.len(), 1);
+        edits.extend(manual.edits);
+        assert!(pr3_workbook::revise(SECTIONS, &edits).is_err(), "{command}");
+    }
+    let ambiguous = analyze(
+        &book,
+        "Set C3 to 11 and export the revised file",
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(ambiguous.edits.is_empty());
+}

@@ -529,7 +529,7 @@ function setBusy(busy: boolean): void {
     if (!b.isConnected) memoryChoices.delete(b);
     else b.disabled = busy;
   }
-  button.disabled = busy || storageLocked || attaching || voiceCall !== null;
+  button.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null;
   attachButton.disabled = button.disabled;
   button.hidden = busy;
   stopButton.hidden = !busy;
@@ -538,12 +538,12 @@ function setBusy(busy: boolean): void {
   if (!busy) {
     for (const close of pendingApprovals) close("Request closed. Review the recorded result below.");
   }
-  talk.disabled = !call && (busy || storageLocked || attaching || voiceCall !== null);
+  talk.disabled = !call && (busy || workbooks.busy || storageLocked || attaching || voiceCall !== null);
   input.disabled = storageLocked;
   languageSelect.disabled = busy || call !== null;
   renderLanguageSwitch();
   newThread.disabled = busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
-  input.placeholder = storageLocked ? "Unlock storage in Settings" : voiceCall ? "In a call with PR3…" : busy ? "PR3 is answering…" : "Ask PR3…";
+  input.placeholder = storageLocked ? "Unlock storage in Settings" : voiceCall ? "In a call with PR3…" : busy || workbooks.busy ? "PR3 is answering…" : workbooks.pending ? "Ask about this workbook…" : "Ask PR3…";
   find("#research-online", HTMLInputElement).disabled = busy || storageLocked || attaching || attachments.size > 0 || photoFiles.pending || workbooks.pending;
   find("#research-websites", HTMLInputElement).disabled = busy || storageLocked;
   if (call) renderCall();
@@ -1484,8 +1484,7 @@ async function sendInCall(current: Call): Promise<void> {
   // An answer the user cut short is still stopping; this one waits for it.
   for (let i = 0; answering && i < 100; i++) await new Promise((done) => setTimeout(done, 100));
   if (call !== current) return;
-  // End dictation before opening the workbook. Otherwise the next utterance
-  // can be sent to ordinary chat while the private workbook is on screen.
+  // Finish dictation after each private workbook question.
   if (workbooks.pending) {
     void endCall();
     if (workbooks.consume(text) === "blocked") input.value = text;
@@ -2477,7 +2476,7 @@ let endingVoiceCall = false;
 function renderCallButton(): void {
   const c = callStatus;
   callButton.hidden = !c?.offered || !c.available;
-  callButton.disabled = endingVoiceCall || voiceCall !== null || call !== null || answering || storageLocked || attaching;
+  callButton.disabled = workbooks.pending || endingVoiceCall || voiceCall !== null || call !== null || answering || storageLocked || attaching;
 }
 
 // "1:05", or "1:02:05" past an hour.
@@ -2737,7 +2736,7 @@ async function renderWeb(problem?: string): Promise<void> {
     toggle,
     el(
       "p",
-      "Chat reads links you provide. Research can also read search results when you include the web. " +
+      "Chat reads links you provide. With a search key, calls can also look up public questions. " +
         "Only public HTTPS pages are read. Sources never authorize actions.",
       "meta",
     ),
@@ -3057,6 +3056,7 @@ function attachmentChanged(): void {
 }
 const photoFiles = photoQueue(openPhotos, attachmentChanged);
 const workbooks = workbookQueue({
+  message: show,
   analyze: (file, query, signal) => {
     const next = importQueue.then(() => sendChunks<WorkbookAnswer>(file, "analyze_workbook_chunk", {query}, signal));
     importQueue = next.catch(() => {});
@@ -3189,7 +3189,7 @@ async function renderDocuments(): Promise<void> {
             await invoke("remove_document", {id: doc.id});
             selectedDocuments.delete(doc.id); attachments.delete(doc.id);
             drawAttachments(); drawSelection();
-            log.replaceChildren(); currentTask = null; await restoreConversation();
+            workbooks.clear(); log.replaceChildren(); currentTask = null; await restoreConversation();
             refreshTaskAfterTurn();
             await refresh();
           } catch (err) { status.textContent = String(err); remove.disabled = false; }
@@ -3326,6 +3326,7 @@ async function refreshStorage(): Promise<StorageInfo> {
   try { info = await invoke<StorageInfo>("storage_info"); }
   catch { info = { encrypted: false, can_show_recovery_code: false, locked: true, problem: "Storage status is unavailable. Close and reopen PR3 to retry." }; }
   storageLocked = info.locked;
+  if (storageLocked && workbooks.pending) workbooks.clear();
   find("#storage-warning", HTMLElement).hidden = !info.locked;
   setBusy(answering);
   return info;
@@ -3822,6 +3823,7 @@ async function followUp(id: number, status: HTMLElement): Promise<void> {
 // The next message follows up a finished task: what was on screen folds away under a
 // "Following up" line that opens it, then `after` shows.
 function followingUp(id: number, next: FollowingUp, after: Node[] = []): void {
+  workbooks.clear();
   log.replaceChildren();
   currentTask = null;
   void synchronizeChatScope(true);
@@ -3854,6 +3856,7 @@ async function startNewTopic(): Promise<void> {
 
 // History holds previous threads. A follow-up keeps a link to its parent.
 function clearConversation(from?: Element): void {
+  if (workbooks.pending) workbooks.clear();
   for (const node of [...log.children]) {
     if (node === from) break;
     if (!from || !node.classList.contains("following")) node.remove();

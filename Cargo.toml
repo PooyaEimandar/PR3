@@ -19,7 +19,7 @@ members = [
     "bench/agentdojo/bridge",
     "bench/documents",
 ]
-exclude = ["vendor/snow"]
+exclude = ["vendor/*"]
 
 [workspace.package]
 version = "0.1.1"
@@ -55,8 +55,14 @@ serde = { version = "1", default-features = false, features = [
 # No "preserve_order": maps stay sorted, so serialized tool arguments are canonical.
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
-# Remove this override once Snow releases support for curve25519-dalek >= 5.1.
 [patch.crates-io]
+# Backports and compatibility adapters for pinned dependencies. See vendor/README.md.
+glib = { path = "vendor/glib" }
+glib-macros = { path = "vendor/glib-macros" }
+gtk3-macros = { path = "vendor/gtk3-macros" }
+paste = { path = "vendor/paste" }
+serde_with = { path = "vendor/serde_with" }
+# Remove this override once Snow releases support for curve25519-dalek >= 5.1.
 snow = { path = "vendor/snow" }
 
 [profile.release]

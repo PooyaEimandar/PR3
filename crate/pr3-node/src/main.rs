@@ -26,6 +26,29 @@ Commands:
 
 The config is FILE, $PR3_NODE_CONFIG, or ./pr3-node.toml (see example/pr3-node.toml).";
 
+/// Both offline commands create a private file, and never replace an input
+/// or leave a truncated workbook behind after a failed write.
+fn save_workbook(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("Cannot create output: {e}"))?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
         Ok(code) => code,

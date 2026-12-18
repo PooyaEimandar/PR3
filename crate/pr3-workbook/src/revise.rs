@@ -1,9 +1,10 @@
 //! Make a new package, preserving the original worksheets, formatting and
-//! formulas. Only a user-confirmed list of literal changes can enter here.
+//! formulas. Generated formulas must match a fresh plan from the original file.
 use super::{
     Edit, MAX_BYTES, read,
     xlsx::{column, named, xml},
 };
+use rust_decimal::Decimal;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read, Write},
@@ -17,7 +18,33 @@ const UNSUPPORTED: &str =
 const INVALID: &str = "The source cells changed. Review the workbook again before exporting.";
 type Changes<'a> = BTreeMap<(u32, usize), &'a Edit>;
 
-fn cell(edit: &Edit, style: Option<u32>) -> Result<String> {
+// Some writers prefix every SpreadsheetML element (x:worksheet, x:c, …).
+// Give new, unprefixed fragments the same namespace as their parent.
+fn namespace(parent: roxmltree::Node<'_, '_>) -> Result<&'static str> {
+    if parent.tag_name().namespace() == parent.default_namespace() {
+        return Ok("");
+    }
+    match parent.tag_name().namespace() {
+        Some("http://schemas.openxmlformats.org/spreadsheetml/2006/main") => {
+            Ok(r#" xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#)
+        }
+        Some("http://purl.oclc.org/ooxml/spreadsheetml/main") => {
+            Ok(r#" xmlns="http://purl.oclc.org/ooxml/spreadsheetml/main""#)
+        }
+        _ => Err(UNSUPPORTED),
+    }
+}
+
+fn numeric_literal(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.starts_with('.')
+        && !digits.ends_with('.')
+        && digits.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        && digits.bytes().filter(u8::is_ascii_digit).count() <= 15
+        && super::analysis::number(value).is_some()
+}
+
+fn cell(edit: &Edit, style: Option<u32>, ns: &str) -> Result<String> {
     let value = &edit.value;
     if value.len() > 1024
         || value.chars().any(|c| {
@@ -27,17 +54,15 @@ fn cell(edit: &Edit, style: Option<u32>) -> Result<String> {
         return Err("Invalid or oversized replacement.");
     }
     let style = style.map_or(String::new(), |v| format!(r#" s="{v}""#));
-    let key = format!(r#"<c r="{}"{style}"#, edit.cell);
+    let key = format!(r#"<c{ns} r="{}"{style}"#, edit.cell);
     if value.is_empty() {
         return Ok(format!("{key}/>"));
     }
-    let digits = value.strip_prefix('-').unwrap_or(value);
-    if !digits.starts_with('.')
-        && !digits.ends_with('.')
-        && digits.bytes().all(|c| c.is_ascii_digit() || c == b'.')
-        && digits.bytes().filter(u8::is_ascii_digit).count() <= 15
-        && super::analysis::number(value).is_some()
-    {
+    if edit.formula {
+        let f = value.strip_prefix('=').ok_or(INVALID)?;
+        return Ok(format!(r#"{key}><f>{f}</f></c>"#));
+    }
+    if numeric_literal(value) {
         return Ok(format!(r#"{key} t="n"><v>{value}</v></c>"#));
     }
     let mut text = String::new();
@@ -101,10 +126,7 @@ fn update_sheet(text: &str, changes: Option<&Changes<'_>>) -> Result<String> {
     if !named(root, "worksheet") {
         return Err(UNSUPPORTED);
     }
-    if changes.is_some()
-        && (root.children().any(|n| named(n, "sheetProtection"))
-            || !text[root.range()].starts_with("<worksheet"))
-    {
+    if changes.is_some() && root.children().any(|n| named(n, "sheetProtection")) {
         return Err(UNSUPPORTED);
     }
     if let Some(map) = changes {
@@ -157,7 +179,7 @@ fn update_sheet(text: &str, changes: Option<&Changes<'_>>) -> Result<String> {
                     .map(str::parse::<u32>)
                     .transpose()
                     .map_err(|_| UNSUPPORTED)?;
-                replacements.push((c.range(), cell(ed, style)?));
+                replacements.push((c.range(), cell(ed, style, namespace(r)?)?));
                 done += 1;
             }
             cols.push((col, c.range()));
@@ -172,7 +194,7 @@ fn update_sheet(text: &str, changes: Option<&Changes<'_>>) -> Result<String> {
                 } else {
                     cols.last().ok_or(UNSUPPORTED)?.1.end
                 };
-                replacements.push((at..at, cell(ed, None)?));
+                replacements.push((at..at, cell(ed, None, namespace(r)?)?));
                 done += 1;
             }
         }
@@ -180,15 +202,84 @@ fn update_sheet(text: &str, changes: Option<&Changes<'_>>) -> Result<String> {
     if done != changes.map_or(0, BTreeMap::len) {
         return Err(INVALID);
     }
+    let output = patch(text, replacements)?;
+    if changes.is_some_and(|edits| edits.values().any(|e| e.formula)) {
+        cache_repairs(&output)
+    } else {
+        Ok(output)
+    }
+}
+
+// Mobile viewers may only display cached values. Rebuild a small, checked
+// subset from raw numeric inputs after patching, never from old formula results.
+// Anything else (including forward dependencies) waits for Excel on open.
+fn cache_repairs(text: &str) -> Result<String> {
+    use super::{
+        repair::{binary, vertical_sum},
+        review::address,
+    };
+    let doc = xml(text)?;
+    let mut values = BTreeMap::new();
+    let mut formulas = Vec::new();
+    for c in doc.descendants().filter(|n| named(*n, "c")) {
+        let Some(coord) = c.attribute("r").and_then(address) else {
+            // Implicit coordinates could be inside a SUM range.
+            return Ok(text.into());
+        };
+        if let Some(f) = c.children().find(|n| named(*n, "f")) {
+            values.insert(coord, None);
+            formulas.push((coord, f));
+        } else if let Some(raw) = c.children().find(|n| named(*n, "v")).and_then(|v| v.text()) {
+            let value = match c.attribute("t") {
+                None | Some("n") => super::analysis::number(raw),
+                _ => None,
+            };
+            values.insert(coord, value);
+        }
+    }
+    let mut replacements = Vec::new();
+    let mut budget = super::MAX_CELLS;
+    for (coord, f) in formulas {
+        if !matches!(f.parent().and_then(|c| c.attribute("t")), None | Some("n"))
+            || !matches!(f.attribute("t"), None | Some("normal" | "array"))
+        {
+            continue;
+        }
+        let raw = f.text().unwrap_or_default();
+        let result = if let Some((r, (a, op, b))) = binary(raw) {
+            match (values.get(&(a, r)), values.get(&(b, r))) {
+                (Some(Some(x)), Some(Some(y))) => match op {
+                    '+' => x.checked_add(*y),
+                    '-' => x.checked_sub(*y),
+                    '*' => x.checked_mul(*y),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else if let Some((col, start, end)) = vertical_sum(raw) {
+            values
+                .range((col, start)..=(col, end))
+                .try_fold(Decimal::ZERO, |acc, (_, v)| {
+                    budget = budget.checked_sub(1)?;
+                    acc.checked_add((*v)?)
+                })
+        } else {
+            None
+        };
+        if let Some(value) = result {
+            values.insert(coord, Some(value));
+            let at = f.range().end;
+            let ns = namespace(f.parent().ok_or(UNSUPPORTED)?)?;
+            replacements.push((at..at, format!("<v{ns}>{}</v>", value.normalize())));
+        }
+    }
     patch(text, replacements)
 }
 
 fn recalculate(text: &str) -> Result<String> {
     let doc = xml(text)?;
     let root = doc.root_element();
-    if !text[root.range()].starts_with("<workbook")
-        || root.children().any(|n| named(n, "workbookProtection"))
-    {
+    if !named(root, "workbook") || root.children().any(|n| named(n, "workbookProtection")) {
         return Err(UNSUPPORTED);
     }
     let range = if let Some(node) = root.children().find(|n| named(*n, "calcPr")) {
@@ -207,8 +298,9 @@ fn recalculate(text: &str) -> Result<String> {
             .ok_or(UNSUPPORTED)?;
         pos..pos
     };
+    let ns = namespace(root)?;
     let mut settings =
-        String::from(r#"<calcPr calcId="0" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1""#);
+        format!(r#"<calcPr{ns} calcId="0" calcMode="auto" fullCalcOnLoad="1" forceFullCalc="1""#);
     if let Some(node) = root.children().find(|n| named(*n, "calcPr")) {
         for attribute in node.attributes().filter(|a| {
             !matches!(
@@ -230,9 +322,56 @@ pub fn revise(bytes: &[u8], edits: &[Edit]) -> Result<Vec<u8>> {
     }
     let book = read(bytes)?;
     let mut plan: BTreeMap<&str, Changes<'_>> = BTreeMap::new();
+    let mut proposals = BTreeMap::new();
     for ed in edits {
         let s = book.iter().find(|s| s.name == ed.sheet).ok_or(INVALID)?;
         let (col, row, before) = s.data_cell(&ed.cell)?;
+        if ed.formula {
+            let candidates = proposals.entry(&s.name).or_insert_with(|| {
+                let requested: BTreeSet<_> = edits
+                    .iter()
+                    .filter(|e| e.sheet == s.name && e.formula)
+                    .filter_map(|e| super::review::address(&e.cell))
+                    .collect();
+                super::repair::check(s, |i, n| requested.contains(&(i, n))).edits
+            });
+            if !candidates.contains(ed) {
+                return Err(INVALID);
+            }
+            // A literal edit in the same draft can remove a required input
+            // or turn it into text that Excel SUM silently ignores.
+            let changed_inputs = edits
+                .iter()
+                .filter(|e| e.sheet == ed.sheet && !e.formula && !numeric_literal(&e.value));
+            let f = &ed.value[1..];
+            if let Some((_, (left, _, right))) = super::repair::binary(f) {
+                let source = s
+                    .rows
+                    .binary_search_by_key(&row, |r| r.number)
+                    .map_err(|_| INVALID)?;
+                for input in [left, right] {
+                    let cell = format!("{}{row}", super::letter(input));
+                    let available = edits
+                        .iter()
+                        .find(|e| e.sheet == ed.sheet && e.cell == cell)
+                        .map_or_else(
+                            || !s.blank(&s.rows[source], input),
+                            |e| e.formula || numeric_literal(&e.value),
+                        );
+                    if !available {
+                        return Err(
+                            "Keep numeric inputs for each proposed formula or remove the dependent formula too.",
+                        );
+                    }
+                }
+            } else if let Some((column, first, last)) = super::repair::vertical_sum(f)
+                && changed_inputs
+                    .filter_map(|e| super::review::address(&e.cell))
+                    .any(|(i, n)| i == column && (first..=last).contains(&n))
+            {
+                return Err("Keep numeric inputs for each proposed sum or remove that sum.");
+            }
+        }
         if ed.cell != format!("{}{row}", super::letter(col))
             || ed.before != before
             || plan

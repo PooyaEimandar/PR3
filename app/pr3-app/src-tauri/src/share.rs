@@ -202,6 +202,37 @@ mod android {
     use tauri::Wry;
     use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 
+    pub async fn save_revision(
+        app: &tauri::AppHandle,
+        copy: Vec<u8>,
+    ) -> Result<Option<String>, String> {
+        use std::{io::Write, os::fd::FromRawFd};
+        #[derive(serde::Deserialize)]
+        struct Destination {
+            fd: Option<i32>,
+        }
+        let picked: Destination = app
+            .state::<ShareHandle>()
+            .0
+            .run_mobile_plugin_async("saveWorkbook", ())
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some(fd) = picked.fd else {
+            return Ok(Some("Save cancelled.".into()));
+        };
+        if fd < 0 {
+            return Err("Cannot open the destination.".into());
+        }
+        // SAFETY: workbookDestination transfers the new document's descriptor
+        // once with detachFd in this process. File now owns it until close.
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        tauri::async_runtime::spawn_blocking(move || file.write_all(&copy))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        Ok(Some("Saved the revised workbook.".into()))
+    }
+
     /// The Kotlin plugin, registered at startup.
     pub struct ShareHandle(pub PluginHandle<Wry>);
 
@@ -217,7 +248,7 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::plugin;
+pub use android::{plugin, save_revision};
 
 #[cfg(all(test, desktop))]
 mod tests {

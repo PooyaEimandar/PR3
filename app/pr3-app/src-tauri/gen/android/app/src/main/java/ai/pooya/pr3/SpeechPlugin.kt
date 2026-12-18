@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -258,7 +259,9 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
         return@post
       }
       capture = started
-      invoke.resolve()
+      val status = JSObject()
+      status.put("duplex", started.duplex)
+      invoke.resolve(status)
     }
   }
 
@@ -605,6 +608,27 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
   private class Capture(private val events: Channel, private val call: Boolean) {
     @Volatile private var running = true
     private var record: AudioRecord? = null
+    private var echo: AcousticEchoCanceler? = null
+    val duplex: Boolean get() = echo != null
+
+    // Bind to this recorder's session. VOICE_COMMUNICATION may have enabled it
+    // already. Only let the caller interrupt when we can verify echo removal.
+    private fun attachEchoCanceler(session: Int) {
+      try {
+        val effect = AcousticEchoCanceler.create(session) ?: return
+        echo = effect
+        if (!effect.enabled) effect.setEnabled(true)
+        if (!effect.enabled) releaseEchoCanceler()
+      } catch (_: RuntimeException) {
+        releaseEchoCanceler()
+      }
+    }
+
+    private fun releaseEchoCanceler() {
+      val effect = echo
+      echo = null
+      effect?.release()
+    }
 
     /** Starts recording; answers why it cannot, or null. */
     @SuppressLint("MissingPermission") // the caller has the microphone permission
@@ -626,9 +650,11 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
         made.release()
         return "the microphone is unavailable"
       }
+      if (call) attachEchoCanceler(made.audioSessionId)
       try {
         made.startRecording()
       } catch (e: IllegalStateException) {
+        releaseEchoCanceler()
         made.release()
         return e.message ?: "the microphone failed"
       }
@@ -638,7 +664,7 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun pump(record: AudioRecord) {
-      val chunk = ShortArray(RATE / 10)
+      val chunk = ShortArray(if (call) RATE / 25 else RATE / 10)
       val bytes = ByteBuffer.allocate(chunk.size * 2).order(ByteOrder.LITTLE_ENDIAN)
       try {
         while (running) {
@@ -659,6 +685,7 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
           events.send(event)
         }
       } finally {
+        releaseEchoCanceler()
         record.release()
       }
     }

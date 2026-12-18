@@ -11,12 +11,12 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pr3_llamacpp::voice::{
-    Gender, HEARD_RATE, Need, SPOKEN_RATE, Spoken, VoiceChat, VoiceConfig, Writer, greeting,
+    Gender, HEARD_RATE, Need, SPOKEN_RATE, Spoken, VoiceChat, VoiceConfig, Writer, call_opening,
 };
 
 const MODEL: &str = "LFM3-Omni-2B-Q4_K_M.gguf";
@@ -243,7 +243,7 @@ fn a_call_greets_first_and_goes_on_from_its_greeting() {
     let mut config = VoiceConfig::new("en", Gender::Female);
     config.seed = Some(7);
     let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
-    let hello = greeting("en", Some("Lena"));
+    let hello = call_opening("en", Some("Lena"), 1);
     let started = Instant::now();
     let greeted = chat.greet(&hello).unwrap();
     let (mut text, mut speech, mut first_sound) = (String::new(), Vec::new(), None);
@@ -271,7 +271,7 @@ fn a_call_greets_first_and_goes_on_from_its_greeting() {
         first_sound,
         speech.len() as f64 / f64::from(SPOKEN_RATE)
     );
-    assert_eq!(text, "Hello Lena, how can I help you?");
+    assert_eq!(text, "Hi, Lena, what's on your mind?");
     assert!(
         speech.len() > SPOKEN_RATE as usize,
         "under a second of speech"
@@ -331,6 +331,7 @@ impl Writer for Slow {
         before: &[(String, String)],
         heard: &str,
         need: Need,
+        _stop: &AtomicBool,
         piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String> {
         self.told
@@ -412,6 +413,81 @@ fn a_slow_writer_gets_the_conversation_and_the_call_waits_quietly() {
     assert_waited_for_answer(&fourth);
 }
 
+/// An answer that waits for the caller to interrupt a lookup.
+struct Waiting {
+    started: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl Writer for Waiting {
+    fn prefers(&self, _: &str) -> bool {
+        true
+    }
+
+    fn write(
+        &self,
+        _: &[(String, String)],
+        _: &str,
+        _: Need,
+        stop: &AtomicBool,
+        piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
+        if self.started.swap(true, Ordering::SeqCst) {
+            piece("Use a GPU.");
+            return Ok(());
+        }
+        let limit = Instant::now() + Duration::from_secs(10);
+        while !stop.load(Ordering::Acquire) && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.cancelled
+            .store(stop.load(Ordering::Acquire), Ordering::Release);
+        piece("An obsolete answer.");
+        Ok(())
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs the call model in model/lfm3-omni"]
+fn interrupting_a_direct_writer_cancels_it_and_discards_late_speech() {
+    let dir = folder();
+    let writer = Arc::new(Waiting {
+        started: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+    });
+    let mut config = VoiceConfig::new("en", Gender::Female);
+    config.writer = Some(writer.clone());
+    config.writer_waits = true;
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+    chat.hear(said("Samantha", "What is the capital of France?"))
+        .unwrap();
+    let reply = chat.answer().unwrap();
+    let read = || {
+        reply
+            .spoken
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap()
+    };
+    assert!(matches!(read(), Spoken::Heard(_)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !writer.started.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(writer.started.load(Ordering::Acquire));
+    reply.stop();
+    assert_eq!(read(), Spoken::Done { stopped: true });
+    let next = turn(
+        &chat,
+        &said("Samantha", "What should I use for rendering?"),
+        None,
+    );
+    assert!(writer.cancelled.load(Ordering::Acquire));
+    assert_eq!(next.text, "Use a GPU.");
+    assert!(!next.speech.is_empty());
+}
+
 /// A writer that fails after a delay.
 struct Failing;
 
@@ -421,6 +497,7 @@ impl Writer for Failing {
         _: &[(String, String)],
         _: &str,
         _: Need,
+        _: &AtomicBool,
         _: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String> {
         std::thread::sleep(WRITER_DELAY);
@@ -441,6 +518,7 @@ fn when_the_writer_says_nothing_the_model_s_own_answer_is_said() {
     // The model resumes its own draft when the writer fails.
     let first = turn(&chat, &said("Samantha", "Who are you?"), None);
     assert!(first.text.contains("PR3"), "{}", first.text);
+    assert!(!first.text.contains("Liquid AI"), "{}", first.text);
     assert_waited_for_answer(&first);
     assert!(!first.stopped);
 

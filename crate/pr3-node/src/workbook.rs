@@ -1,9 +1,5 @@
 //! A local job, separate from the paired model service.
-use std::{
-    fs::File,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{fs::File, io::Read, path::Path};
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let Some((input, rest)) = args.split_first() else {
@@ -52,8 +48,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return Err("Revisions require .xlsx files.".into());
         }
         let copy = pr3_workbook::revise(&bytes, &answer.answer.edits)?;
-        let mut file = File::create_new(dest).map_err(|e| e.to_string())?;
-        file.write_all(&copy).map_err(|e| e.to_string())?;
+        super::save_workbook(Path::new(dest), &copy)?;
     }
     println!(
         "{}",

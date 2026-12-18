@@ -232,11 +232,7 @@ fn format_number(raw: &str, fmt: Format, epoch_1904: bool) -> Result<String> {
 
 // Photos to Excel can contain unrelated tables on one physical tab. Keep
 // matching headings together, but never treat a balance as a unit price.
-fn tables(name: String, mut rows: Vec<Row>) -> Result<Vec<Sheet>> {
-    let width = rows.first().map_or(0, |r| r.cells.len());
-    if !super::photo_export(&name, &rows, width) {
-        return Sheet::from_populated_rows(name, rows).map(|s| vec![s]);
-    }
+fn photo_tables(name: String, mut rows: Vec<Row>, width: usize) -> Result<Vec<Sheet>> {
     let mut sources = BTreeSet::new();
     let mut split = false;
     for row in rows.iter().skip(1) {
@@ -313,6 +309,7 @@ fn worksheet(
     let (mut formulas, mut missing, mut errors, mut hidden) = (0, 0, 0, 0);
     let mut last = 0;
     let mut details = Vec::new();
+    let mut numeric_text = Vec::new();
     for r in table.children().filter(|n| named(*n, "row")) {
         let row = match r.attribute("r") {
             Some(v) => v.parse::<u32>().map_err(|_| INVALID)?,
@@ -390,6 +387,9 @@ fn worksheet(
             };
             pkg.text = pkg.text.checked_sub(value.len()).ok_or(LARGE)?;
             pkg.cells = pkg.cells.checked_sub(col + 1 - cells.len()).ok_or(LARGE)?;
+            if kind != "n" && super::analysis::number(&value).is_some() {
+                numeric_text.push((row, col));
+            }
             if formula || kind == "e" {
                 details.push(super::CellInfo {
                     row,
@@ -406,11 +406,22 @@ fn worksheet(
             rows.push(Row { number: row, cells });
         }
     }
-    let mut sheets = tables(name, rows)?;
+    let width = rows.first().map_or(0, |r| r.cells.len());
+    let photo = super::photo_export(&name, &rows, width);
+    let mut sheets = if photo {
+        photo_tables(name, rows, width)?
+    } else {
+        vec![Sheet::from_populated_rows(name, rows)?]
+    };
     let split = sheets.len() > 1;
     for sheet in &mut sheets {
         sheet.source = path.to_owned();
         if split {
+            sheet.numeric_text = numeric_text
+                .iter()
+                .copied()
+                .filter(|(n, _)| sheet.rows.binary_search_by_key(n, |r| r.number).is_ok())
+                .collect();
             sheet.details = details
                 .iter()
                 .filter(|d| {
@@ -422,9 +433,17 @@ fn worksheet(
                 .cloned()
                 .collect();
         } else {
+            sheet.numeric_text = core::mem::take(&mut numeric_text);
             sheet.details = core::mem::take(&mut details);
         }
         if formulas > 0 {
+            sheet.subtotals = super::repair::subtotals(sheet);
+        }
+        sheet.exclude_footer(photo);
+        if formulas > 0 {
+            if !sheet.subtotals.is_empty() {
+                sheet.notes.push("Calculations skip repeated section subtotals when the detail amounts are present.".into());
+            }
             let noun = if formulas == 1 { "formula" } else { "formulas" };
             let mut warning = format!("{formulas} {noun}. Saved results may be stale.");
             if missing > 0 {

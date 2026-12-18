@@ -5,10 +5,13 @@ import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import androidx.core.content.FileProvider
+import androidx.activity.result.ActivityResult
+import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
 
@@ -24,6 +27,39 @@ class ShareArgs {
  */
 @TauriPlugin
 class SharePlugin(private val activity: Activity) : Plugin(activity) {
+  // A revised workbook needs a durable local destination even on phones
+  // without a spreadsheet app or a Save target in the share sheet.
+  @Command
+  fun saveWorkbook(invoke: Invoke) {
+    try {
+      startActivityForResult(invoke, Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+        addCategory(Intent.CATEGORY_OPENABLE)
+        type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        putExtra(Intent.EXTRA_TITLE, "PR3 Revised.xlsx")
+        putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+      }, "workbookDestination")
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Could not open the file picker")
+    }
+  }
+
+  @ActivityCallback
+  private fun workbookDestination(invoke: Invoke, result: ActivityResult) {
+    val uri = result.data?.data
+    if (result.resultCode != Activity.RESULT_OK || uri == null) {
+      invoke.resolve(JSObject())
+      return
+    }
+    try {
+      require(uri.scheme == "content")
+      val file = activity.contentResolver.openFileDescriptor(uri, "w")
+        ?: error("Could not open the new workbook")
+      invoke.resolve(JSObject().apply { put("fd", file.detachFd()) })
+    } catch (e: Exception) {
+      invoke.reject(e.message ?: "Could not create the new workbook")
+    }
+  }
+
   @Command
   fun share(invoke: Invoke) {
     try {

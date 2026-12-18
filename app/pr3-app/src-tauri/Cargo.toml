@@ -82,6 +82,10 @@ block2 = "0.6"
 
 # Excluding the data folder from iCloud and computer backups.
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Exercise the actual GTK 3 backport on the Linux CI runner.
+glib = "0.18"
+
 [dev-dependencies]
 # File-backed storage failure injection, using the same bundled SQLite as production.
 rusqlite = { version = "0.42", features = ["bundled"] }

@@ -131,6 +131,16 @@ impl Measure {
             Self::Count => "Rows".into(),
         }
     }
+    fn repeated(self, sheet: &Sheet, row: &Row) -> bool {
+        match self {
+            Self::Count => sheet.subtotals.contains_key(&row.number),
+            Self::Column(i) | Self::Present(i) => sheet.subtotal(row, i),
+            Self::Product(a, b) | Self::Difference(a, b) => {
+                sheet.subtotal(row, a) || sheet.subtotal(row, b)
+            }
+        }
+    }
+
     fn eval(self, row: &Row) -> Result<Option<Decimal>> {
         let n = |i| number(row.get(i));
         Ok(match self {
@@ -515,7 +525,9 @@ fn overview(
     let mut skipped = 0;
     for &i in numeric {
         let st = &stats[i];
+        let repeated = rows.iter().filter(|r| s.subtotal(r, i)).count();
         let blank = rows.iter().filter(|r| s.blank(r, i)).count();
+        let other = rows.len() - repeated - blank - st.n;
         a.show(vec![
             s.headers[i].clone(),
             st.n.to_string(),
@@ -524,9 +536,9 @@ fn overview(
             fmt(st.min.ok_or(RANGE)?),
             fmt(st.max.ok_or(RANGE)?),
             blank.to_string(),
-            (rows.len() - blank - st.n).to_string(),
+            other.to_string(),
         ]);
-        skipped += rows.len() - blank - st.n;
+        skipped += other;
     }
     if skipped > 0 {
         a.notes.push(format!("Other counts {skipped} nonblank cells excluded from numeric calculations. Ask which cells were skipped to see their locations."));
@@ -672,6 +684,14 @@ fn filtered<'a, 'b>(s: &'a Sheet, raw: &'b str) -> Result<(&'b str, Vec<&'a Row>
             }
             for row in &rows {
                 let value = row.get(i).trim();
+                if s.subtotals.contains_key(&row.number)
+                    && matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "total" | "subtotal" | "grand total"
+                    )
+                {
+                    continue;
+                }
                 if (2..=64).contains(&value.len())
                     && value.starts_with(char::is_alphabetic)
                     && has(&prompt, &words(value))
@@ -716,7 +736,9 @@ fn compare_columns(a: &mut Answer, book: &[Sheet], q: &str) -> Result<()> {
     let sum = |sheet: &Sheet, i: usize| -> Result<Option<(Decimal, usize)>> {
         let mut stats = Stats::default();
         for row in &sheet.rows {
-            if let Some(value) = number(row.get(i)) {
+            if !sheet.subtotal(row, i)
+                && let Some(value) = number(row.get(i))
+            {
                 stats.add(value)?;
             }
         }
@@ -744,7 +766,7 @@ fn compare_columns(a: &mut Answer, book: &[Sheet], q: &str) -> Result<()> {
     }
     if skipped > 0 {
         a.notes.push(format!(
-            "Skipped {skipped} blank or non-numeric cells in these measures."
+            "Skipped {skipped} blank, non-numeric or subtotal cells in these measures."
         ));
     }
     for sheet in [left, right] {
@@ -880,7 +902,9 @@ fn compare_measure(
         };
         let mut stat = Stats::default();
         for row in &sheet.rows {
-            if let Some(v) = m.eval(row)? {
+            if !m.repeated(sheet, row)
+                && let Some(v) = m.eval(row)?
+            {
                 stat.add(v)?;
             }
         }
@@ -1042,7 +1066,9 @@ fn report(
         let mut stat = Stats::default();
         if !identifier(header) {
             for row in &rows {
-                if let Some(v) = number(row.get(i)) {
+                if !s.subtotal(row, i)
+                    && let Some(v) = number(row.get(i))
+                {
                     stat.add(v)?;
                 }
             }
@@ -1168,6 +1194,7 @@ fn report(
         }
         return compare_measure(a, s, book, q, measure, op, heading);
     }
+    rows.retain(|r| !measure.repeated(s, r));
     let mut used = Vec::new();
     let mut stat = Stats::default();
     for row in &rows {

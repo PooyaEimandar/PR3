@@ -14,6 +14,7 @@ const photos = photoAdapter();
 const openPhotos = photosToExcel(photos);
 const photoFiles = photoQueue(openPhotos, controls);
 const workbooks = workbookQueue({
+    message: (kind, text) => entry(kind, kind === "user" ? "You" : "Workbook answer", text),
     async analyze(file, query, signal) {
         const answer = await photos.analyze(file, query, signal);
         if (answer.prompt) {
@@ -43,9 +44,9 @@ const libraryControls = modelLibrary(loadModel, () => !busy, () => model?.digest
 function controls() {
     libraryControls();
     message.disabled = busy;
-    byId("attach-file").disabled = busy;
-    message.placeholder = turn ? "PR3 is answering…" : "Ask PR3…";
-    byId("send").disabled = busy || !message.value.trim();
+    byId("attach-file").disabled = busy || workbooks.busy;
+    message.placeholder = turn || workbooks.busy ? "PR3 is answering…" : workbooks.pending ? "Ask about this workbook…" : "Ask PR3…";
+    byId("send").disabled = busy || workbooks.busy || !message.value.trim();
     byId("send").hidden = Boolean(turn);
     byId("clear").disabled = busy || (!chat.childElementCount && !photoFiles.pending && !workbooks.pending);
     picker.disabled = busy || Boolean(model);
@@ -95,6 +96,7 @@ function entry(kind, label, content) {
     block.append(time);
     chat.append(block);
     chat.scrollTop = chat.scrollHeight;
+    return block;
 }
 
 function show(action) {

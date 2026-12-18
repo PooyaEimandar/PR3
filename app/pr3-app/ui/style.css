@@ -1113,27 +1113,15 @@ body.macos #call-speaker { display: none; }
   .photo-grid td:last-child button { padding-inline: 8px; min-width: 32px; }
 }
 
-/* Local workbook questions use the same composer and an isolated review window. */
-#workbook-attachment:not(:empty) { margin: 4px 4px 8px; }
-#workbook {
-  background: var(--panel); color: var(--text); padding: 0;
-  width: min(94vw, 780px); max-width: none; max-height: 90vh; max-height: 90dvh;
-  border: 1px solid var(--line); border-radius: 20px; box-shadow: 0 20px 65px #0003;
-}
-#workbook[open] { display: flex; flex-direction: column; }
-#workbook::backdrop { background: #06160ec2; }
-.workbook-heading, .workbook-scope { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.workbook-heading { padding: 12px 16px 6px; }
-.workbook-heading h2 { font-size: 18px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.workbook-scope { padding: 4px 16px 12px; border-bottom: 1px solid var(--line); }
-.workbook-scope select { color: var(--accent); font: inherit; font-weight: 600; max-width: 50%; border: 0; background: var(--user); border-radius: 8px; padding: 6px; }
-.workbook-scope .meta { text-align: right; }
-.workbook-view { min-height: 110px; padding: 0 16px 14px; overflow: auto; overflow-wrap: anywhere; }
+/* Local workbook answers share the timeline. Tables scroll inside each turn. */
+#workbook-attachment:not(:empty) { margin: 4px 4px 8px; align-items: center; flex-wrap: nowrap; }
+#workbook-attachment .file-chip { min-width: 0; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+#workbook-attachment select { max-width: 45%; background: var(--user); color: var(--accent); border: 0; border-radius: 8px; padding: 6px; font: inherit; }
+.workbook-turn { min-width: 0; width: 100%; flex: none; }
+.workbook-view { min-width: 0; overflow-wrap: anywhere; }
 .workbook-view h3 { margin: 12px 0 4px; color: var(--muted); font-size: 14px; }
 .workbook-view .meta, .workbook-status, .workbook-fields { font-size: 13px; margin: 7px 0; }
 .workbook-view summary { color: var(--accent); padding: 5px 0; font-size: 14px; }
-.workbook-view article { display: flow-root; }
-.workbook-question { font-size: 14px; margin: 12px 0 8px auto; width: fit-content; max-width: 90%; background: var(--user); border-radius: 12px; padding: 8px 12px; }
 .workbook-result { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 0 0 12px; }
 .workbook-status:empty { display: none; }
 .workbook-table { overflow: auto; max-height: 37vh; border: 1px solid var(--line); border-radius: 12px; }
@@ -1145,9 +1133,7 @@ body.macos #call-speaker { display: none; }
 .workbook-table progress::-webkit-progress-bar { background: var(--user); }
 .workbook-table progress::-webkit-progress-value { background: var(--accent); }
 .workbook-table progress.negative::-webkit-progress-value { background: var(--error); }
-#workbook .composer-line { margin: 0 14px 14px; flex: none; }
-#workbook input { background: transparent; color: inherit; font: inherit; border: none; min-width: 0; flex: 1; padding: 8px; outline: 0; }
-#workbook button { min-height: 38px; }
+.workbook-turn button { min-height: 40px; }
 .workbook-reply, .workbook-description { white-space: pre-wrap; line-height: 1.5; margin: 8px 0 12px; }
 .workbook-reply { font-size: 16px; }
 .workbook-description { font-size: 15px; }
@@ -1158,7 +1144,7 @@ body.macos #call-speaker { display: none; }
 .workbook-draft td { white-space: pre-wrap; }
 .workbook-draft td:first-child { white-space: nowrap; }
 .workbook-draft td:last-child { padding: 2px; }
-#workbook .workbook-draft .quiet { width: 36px; padding: 0; font-size: 20px; }
+.workbook-turn .workbook-draft .quiet { width: 36px; padding: 0; font-size: 20px; }
 @media (max-width: 480px) {
   .workbook-draft table, .workbook-findings { font-size: 13px; }
   .workbook-findings td, .workbook-findings th { padding: 8px; }

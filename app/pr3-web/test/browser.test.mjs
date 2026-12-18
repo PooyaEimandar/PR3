@@ -469,7 +469,7 @@ test("a blocked OCR worker leaves the composer usable and never sends a photo to
     await page.locator(".reply").filter({ hasText: "216" }).waitFor();
 });
 
-test("workbooks answer follow-ups and export a report offline without any chat turns", { timeout: 90000 }, async t => {
+test("workbooks answer inline through the composer and export the selected file offline", { timeout: 90000 }, async t => {
     const page = await open(t);
     await page.locator('#composer[data-photos-ready="true"]').waitFor();
     const requests = [];
@@ -483,18 +483,19 @@ test("workbooks answer follow-ups and export a report offline without any chat t
     assert.ok(await page.locator("#research-online").isDisabled());
     assert.equal(await page.locator("#workbook").count(), 0);
     await submit(page, "Total revenue by region");
-    const dialog = page.locator("#workbook");
-    const report = dialog.locator("article");
+    const report = page.locator("#log .workbook-turn:last-child article");
+    const sheet = page.locator("#workbook-attachment select");
     const ask = async question => {
-        await dialog.getByLabel("Workbook question").fill(question);
-        await dialog.getByRole("button", { name: "Ask", exact: true }).click();
-        await report.locator(".workbook-question").filter({ hasText: question }).waitFor();
+        await submit(page, question);
+        await report.locator("h3").waitFor();
+        assert.match(await page.locator("#log .workbook-question").last().textContent(), new RegExp(question.replace("?", "")));
     };
     await report.getByText(/502\.7/).waitFor();
     assert.match(await report.textContent(), /240\.2/);
     assert.equal(await report.locator("progress").count(), 3);
-    assert.equal(await page.locator("#workbook select option").count(), 2);
-    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    assert.equal(await sheet.locator("option").count(), 2);
+    assert.ok(await page.locator("#log").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    assert.equal(await page.locator("dialog[open]").count(), 0);
     await ask("What is the average?");
     assert.match(await report.textContent(), /125\.675/);
     await ask("Is it correct?");
@@ -507,18 +508,18 @@ test("workbooks answer follow-ups and export a report offline without any chat t
     await ask("compare revenue across sheets");
     assert.match(await report.textContent(), /103/);
     const downloading = page.waitForEvent("download");
-    await report.getByRole("button", { name: "Export .xlsx" }).click();
+    await report.getByRole("button", { name: "Export report" }).click();
     const download = await downloading;
     assert.equal(download.suggestedFilename(), "PR3 Analysis.xlsx");
     const bytes = await readFile(await download.path());
     assert.ok(bytes.includes("502.7") && bytes.includes("605.7"));
     assert.ok(!bytes.includes("<f>"));
     await ask("Set A2 to February");
-    assert.equal(await dialog.locator("select").inputValue(), "January");
-    assert.match(await dialog.locator(".workbook-draft").textContent(), /January!A2/);
+    assert.equal(await sheet.inputValue(), "January");
+    assert.match(await page.locator("#log .workbook-draft").textContent(), /January!A2/);
     await ask("Set E4 to 10.25");
     await ask("Set B3 to 5");
-    const draft = dialog.locator(".workbook-draft");
+    const draft = page.locator("#log .workbook-draft");
     assert.match(await draft.textContent(), /January!E4/);
     await ask("Set B3 to 2.5");
     assert.doesNotMatch(await draft.textContent(), /January!B3/);
@@ -526,17 +527,18 @@ test("workbooks answer follow-ups and export a report offline without any chat t
     await draft.getByRole("button", { name: "Remove" }).last().click();
     assert.doesNotMatch(await draft.textContent(), /January!B3/);
     const copyDownload = page.waitForEvent("download");
-    await draft.getByRole("button", { name: "Save revised copy" }).click();
+    assert.equal(await page.getByRole("button", {name: "Export report"}).count(), 0);
+    await submit(page, "Export the revised file");
     const copy = await copyDownload;
     assert.equal(copy.suggestedFilename(), "PR3 Revised.xlsx");
     const copyPath = await copy.path();
-    await dialog.getByLabel("Worksheet", { exact: true }).selectOption("February");
+    await sheet.selectOption("February");
     await report.getByText(/1 data row/).waitFor();
     await ask("show rows");
     assert.match(await report.textContent(), /SOL/);
-    await dialog.getByRole("button", { name: "Close" }).click();
-    assert.equal(await page.locator("#workbook").count(), 0);
-    assert.equal(await page.locator("#log").textContent(), "");
+    await page.getByRole("button", {name: "Remove workbook trades.xlsx"}).click();
+    assert.equal(await page.locator("#log .workbook-draft").count(), 0);
+    assert.match(await page.locator("#log").textContent(), /502\.7/);
     assert.equal(await page.locator("#workbook-attachment button").count(), 0);
     await page.locator("#attachment-picker").setInputFiles({
         name: "edited.xlsx", mimeType: "application/octet-stream", buffer: await readFile(copyPath),
@@ -545,13 +547,97 @@ test("workbooks answer follow-ups and export a report offline without any chat t
     await report.getByText(/E4 · Cost · 10.25/).waitFor();
     await ask("Show A2");
     assert.match(await report.textContent(), /A2 · Asset · February/);
-    await dialog.getByLabel("Worksheet", { exact: true }).selectOption("February");
+    await sheet.selectOption("February");
     await report.getByText(/1 data row/).waitFor();
     await ask("Show A2");
     assert.match(await report.textContent(), /A2 · Asset · SOL/);
-    assert.equal(await dialog.locator("select option").count(), 2);
+    assert.equal(await sheet.locator("option").count(), 2);
+    assert.equal(await page.locator("#log .workbook-question").count(), await page.locator("#log .workbook-turn").count());
+    assert.deepEqual(requests, []);
+});
+
+test("review then fix and export produces the original worksheet with calculated cells on mobile", async t => {
+    const page = await open(t);
+    await page.locator('#composer[data-photos-ready="true"]').waitFor();
+    const requests = [];
+    page.on("request", request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
+    await page.context().setOffline(true);
+    const picker = page.locator("#attachment-picker");
+    const sections = fileURLToPath(new URL("../../../crate/pr3-workbook/tests/sections.xlsx", import.meta.url));
+    await picker.setInputFiles(sections);
+    await submit(page, "Find issues");
+    const latest = page.locator("#log .workbook-turn:last-child");
+    await latest.getByText("=F9+E9", {exact: true}).waitFor();
+    assert.equal(await page.locator("dialog[open]").count(), 0);
+    const downloading = page.waitForEvent("download");
+    await submit(page, "Fix it and export the revised file");
+    const copy = await downloading;
+    assert.equal(copy.suggestedFilename(), "PR3 Revised.xlsx");
+    assert.equal(await page.locator("#log .workbook-turn").count(), 2);
+    assert.equal(await page.getByRole("button", { name: "Export report" }).count(), 0);
+    assert.equal(await latest.locator(".workbook-draft tbody tr").count(), 4);
+    assert.ok(await page.locator("#log").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+    await page.getByRole("button", {name: "Remove workbook sections.xlsx"}).click();
+    await picker.setInputFiles({ name: "result.xlsx", mimeType: "application/octet-stream", buffer: await readFile(await copy.path()) });
+    await submit(page, "Show G9");
+    await latest.getByText(/G9 · Available · 50/).waitFor();
+    assert.match(await latest.textContent(), /=F9\+E9/);
+    await submit(page, "Fix it and export the revised file");
+    await latest.getByText(/exact replacement/).waitFor();
+    assert.equal(await page.locator("#log .workbook-draft button").count(), 0);
+    assert.equal(await page.getByRole("button", {name: "Export report"}).count(), 0);
+    await page.getByRole("button", { name: "History" }).click();
+    await page.locator("#clear").click();
+    await page.locator("#workbook-attachment button").waitFor({state: "detached"});
     assert.equal(await page.locator("#log").textContent(), "");
     assert.deepEqual(requests, []);
+});
+
+test("a pending manual edit cannot hide the reviewed repairs on export", async t => {
+    const page = await open(t);
+    await page.locator('#composer[data-photos-ready="true"]').waitFor();
+    await page.context().setOffline(true);
+    const picker = page.locator("#attachment-picker");
+    await picker.setInputFiles(fileURLToPath(new URL("../../../crate/pr3-workbook/tests/sections.xlsx", import.meta.url)));
+    const latest = page.locator("#log .workbook-turn:last-child");
+    await submit(page, "Set C7 to 55");
+    await latest.getByText("Stock!C7", {exact: true}).waitFor();
+    await submit(page, "Find issues");
+    await latest.getByText("=F9+E9", {exact:true}).waitFor();
+    const download = page.waitForEvent("download", {timeout: 10000});
+    await submit(page, "Fix it and export the revised file");
+    const result = await download;
+    assert.equal(await latest.locator(".workbook-draft tbody tr").count(), 5);
+    await page.getByRole("button", {name: "Remove workbook sections.xlsx"}).click();
+    await picker.setInputFiles({name:"new.xlsx", mimeType:"application/octet-stream", buffer:await readFile(await result.path())});
+    await submit(page, "Show G9");
+    await latest.locator("h3").waitFor();
+    assert.match(await latest.textContent(), /G9 · Available · 55/);
+    assert.match(await latest.textContent(), /=F9\+E9/);
+});
+
+test("a second review cannot silently restore a declined formula on export", async t => {
+    const page = await open(t);
+    await page.locator('#composer[data-photos-ready="true"]').waitFor();
+    await page.context().setOffline(true);
+    const picker = page.locator("#attachment-picker");
+    await picker.setInputFiles(fileURLToPath(new URL("../../../crate/pr3-workbook/tests/sections.xlsx", import.meta.url)));
+    const latest = page.locator("#log .workbook-turn:last-child");
+    await submit(page, "Fix the issues");
+    await latest.getByTitle("Remove Stock!H3").click();
+    await submit(page, "Find issues");
+    await latest.getByText("=C3+E3", {exact: true}).waitFor();
+    const downloading = page.waitForEvent("download", {timeout: 10000});
+    await submit(page, "Fix it and export the revised file");
+    const copy = await downloading;
+    assert.equal(await latest.locator(".workbook-draft tbody tr").count(), 3);
+    await page.locator("#text").fill("private workbook note");
+    await page.getByRole("button", {name: "Remove workbook sections.xlsx"}).click();
+    assert.equal(await page.locator("#text").inputValue(), "");
+    await picker.setInputFiles({name: "result.xlsx", mimeType: "application/octet-stream", buffer: await readFile(await copy.path())});
+    await submit(page, "Find issues");
+    await latest.getByText("=C3+E3", {exact: true}).waitFor();
+    assert.doesNotMatch(await latest.textContent(), /=F9\+E9/);
 });
 
 test("corrupt Excel data fails locally and leaves the next selection usable", async t => {
@@ -567,13 +653,12 @@ test("corrupt Excel data fails locally and leaves the next selection usable", as
         name: "bad.xlsx", mimeType: "application/octet-stream", buffer: Buffer.from("broken")
     });
     await submit(page, "Analyze this file");
-    await page.locator("#workbook").getByText(/unencrypted/).waitFor();
-    await page.keyboard.press("Escape");
-    await page.locator("#workbook").waitFor({ state: "detached" });
+    await page.locator("#log .workbook-status").filter({hasText: /unencrypted/}).waitFor();
+    await page.getByRole("button", { name: "Remove workbook bad.xlsx" }).click();
     await page.locator("#attachment-picker").setInputFiles(
         fileURLToPath(new URL("../../../crate/pr3-workbook/tests/trades.xlsx", import.meta.url)));
     await page.getByRole("button", { name: "Remove workbook trades.xlsx" }).click();
-    assert.equal(await page.locator("#log").textContent(), "");
+    assert.match(await page.locator("#log").textContent(), /unencrypted/);
     assert.equal(await page.locator("#research-online").isDisabled(), false);
 });
 
@@ -591,13 +676,12 @@ test("the offline chat model can discuss the attached workbook in its own conver
     await page.locator("#attachment-picker").setInputFiles(
         fileURLToPath(new URL("../../../crate/pr3-workbook/tests/trades.xlsx", import.meta.url)));
     await submit(page, "Which asset appears in A2? Only give me the asset name.");
-    const reply = page.locator("#workbook article .workbook-reply");
+    const reply = page.locator("#log .workbook-turn:last-child .workbook-reply");
     await reply.waitFor({timeout: 90000});
     assert.match(await reply.textContent(), /BTC/i);
-    await page.locator("#workbook input").fill("Could you explain what you just found in one sentence?");
-    await page.locator("#workbook button[type=submit]").click();
-    await page.locator("#workbook article .workbook-question").filter({hasText: "explain"}).waitFor({timeout: 90000});
+    await submit(page, "Could you explain what you just found in one sentence?");
+    await reply.waitFor({timeout: 90000});
     assert.ok((await reply.textContent()).length);
-    assert.equal(await page.locator("#log").textContent(), "");
+    assert.equal(await page.locator("#log .workbook-turn").count(), 2);
     assert.deepEqual(requests, []);
 });

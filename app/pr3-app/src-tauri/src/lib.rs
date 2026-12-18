@@ -7,6 +7,8 @@ mod actions;
 mod android_speech;
 #[cfg(target_os = "android")]
 mod android_vault;
+#[cfg(target_os = "android")]
+pub use android_vault::open as open_android_vault;
 mod backup;
 mod config;
 mod continuity;

@@ -1,5 +1,5 @@
 // Shared by native and browser hosts. Spreadsheet text is untrusted data.
-// Render it literally, outside the chat log, generation, search and sync.
+// Render directly in the log. Never send workbook turns to chat, search or sync.
 export interface WorkbookAnswer {
   sheet: string;
   sheets: string[];
@@ -16,10 +16,11 @@ export interface WorkbookAnswer {
   edits?: Edit[];
   unchanged?: string[];
 }
-type Edit = { sheet: string; cell: string; before: string; value: string };
+type Edit = { sheet: string; cell: string; before: string; value: string; formula?: boolean };
 type Exchange = { question: string; answer: string };
 type Question = { question: string; sheet: string | null; metric: string | null; history: Exchange[] };
 type Adapter = {
+  message: (kind: "user" | "assistant", text: string) => HTMLElement;
   analyze: (file: File, query: Question, signal: AbortSignal) => Promise<WorkbookAnswer>;
   save: (rows: string[][]) => Promise<string | null>;
   revise: (file: File, edits: Edit[]) => Promise<string | null>;
@@ -79,72 +80,58 @@ function tableFor(answer: WorkbookAnswer): HTMLElement {
   return wrap;
 }
 
-function openWorkbook(file: File, first: string, adapter: Adapter): void {
-  const dialog = el("dialog");
-  dialog.id = "workbook";
-  dialog.setAttribute("aria-label", "Workbook analysis");
+// A standalone save command approves the visible draft. A combined fix and
+// export can only use formulas already shown in this file's review.
+const saveCommand = /^(?:(?:please|can you|could you)\s+)*(?:export|save|download|share)(?:\s+(?:it|this|that|a|the|my|as|an|new|revised|fixed|updated|corrected|excel|workbook|file|copy|xlsx|changes|version|please))*[.!?]*$/i;
+const fixAndSave = /^(?:(?:please|can you|could you)\s+)*(?:fix|repair|correct|apply)(?:\s+(?:it|them|these|those|the|all|issues|errors|problems|formulas|missing|fixes|changes))*[ ,]+(?:and |then |and then )?(.+)$/i;
+
+function workbookSession(file: File, adapter: Adapter, chips: HTMLElement, remove: HTMLButtonElement, changed: () => void) {
   const session = new AbortController();
-  const close = el("button", "Close", "quiet");
-  const heading = el("div", "", "workbook-heading");
-  heading.append(el("h2", file.name), close);
-  const scope = el("div", "", "workbook-scope");
   const sheets = el("select");
   sheets.setAttribute("aria-label", "Worksheet");
-  const size = el("span", "", "meta");
-  scope.hidden = true;
-  scope.append(sheets, size);
-  const view = el("div", "", "workbook-view");
-  const history = el("div");
-  const report = el("article");
-  const status = el("div", "", "workbook-status meta");
-  status.setAttribute("role", "status");
+  sheets.hidden = true;
+  chips.append(sheets);
   const draft = el("section", "", "workbook-draft");
   const edits = new Map<string, Edit>();
+  const declined = new Set<string>();
   const exchanges: Exchange[] = [];
-  view.append(history, report, draft, status);
-  const form = el("form", "", "composer-line");
-  const question = el("input");
-  question.type = "text";
-  question.setAttribute("aria-label", "Workbook question");
-  question.placeholder = "Ask about this workbook…";
-  question.autocomplete = "off";
-  question.spellcheck = false;
-  const ask = el("button", "Ask", "small");
-  ask.type = "submit";
-  const save = el("button", "Export .xlsx", "secondary small");
-  save.type = "button";
-  form.append(question, ask);
-  dialog.append(heading, scope, view, form);
-  document.body.append(dialog);
+  let reviewed: string[][] = [];
+  // A visible formula draft has already been reviewed. Preserve removals
+  // when the user subsequently asks to save that draft.
+  let proposed = false;
   let busy = false;
   let saving = false;
   let metric: string | null = null;
-  let output: string[][] = [];
+  let status = el("div");
+  const save = el("button", "Export report", "secondary small");
+  save.type = "button";
 
   function controls(): void {
     sheets.disabled = busy;
-    ask.disabled = busy || !question.value.trim();
     save.disabled = busy;
-    close.disabled = saving;
+    remove.disabled = saving;
     for (const button of draft.querySelectorAll("button")) button.disabled = busy;
+    changed();
   }
-  function discard(): void {
-    if (saving) return;
-    session.abort();
-    dialog.close();
-    dialog.remove();
-  }
-  close.onclick = discard;
-  dialog.oncancel = event => { event.preventDefault(); discard(); };
-  save.onclick = async () => {
-    if (busy || !output.length) return;
+
+  async function exportFile(rows?: string[][]): Promise<void> {
+    if (saving || session.signal.aborted || (!rows && !edits.size)) return;
     saving = busy = true;
     controls();
+    status.textContent = rows ? "Preparing the report…" : "Preparing the revised workbook…";
     try {
-      status.textContent = (await adapter.save(output)) ?? "";
-    } catch (error) { status.textContent = String(error); }
-    finally { saving = busy = false; controls(); }
-  };
+      const result = rows ? await adapter.save(rows) : await adapter.revise(file, Array.from(edits.values()));
+      status.textContent = result ?? "";
+    } catch (error) {
+      status.textContent = String(error);
+    } finally {
+      saving = busy = false;
+      if (!session.signal.aborted) {
+        controls();
+        status.scrollIntoView({ block: "nearest" });
+      }
+    }
+  }
 
   function showDraft(): void {
     draft.replaceChildren();
@@ -164,56 +151,68 @@ function openWorkbook(file: File, first: string, adapter: Adapter): void {
       remove.setAttribute("aria-label", "Remove");
       remove.title = "Remove " + key;
       remove.type = "button";
-      remove.onclick = () => { edits.delete(key); showDraft(); };
+      remove.onclick = () => {
+        if (change.formula) declined.add(key);
+        edits.delete(key);
+        showDraft();
+      };
       row.insertCell().append(remove);
     }
     list.append(table);
     const apply = el("button", "Save revised copy", "small");
     apply.type = "button";
-    apply.onclick = async () => {
-      if (busy || !edits.size) return;
-      saving = busy = true;
-      controls();
-      status.textContent = "Preparing a copy…";
-      try {
-        status.textContent = (await adapter.revise(file, Array.from(edits.values()))) ?? "";
-      } catch (error) { status.textContent = String(error); }
-      finally { saving = busy = false; controls(); view.scrollTop = view.scrollHeight; }
-    };
+    apply.onclick = () => { if (!busy) void exportFile(); };
+    const guidance = Array.from(edits.values()).some(edit => !edit.formula && edit.value.startsWith("="))
+      ? " Your typed formulas will be stored as text." : "";
     draft.append(el("h3", "Pending changes"), list,
-      el("p", "Questions still use the original. New formulas are saved as text. Open the copy in Excel to recalculate existing formulas.", "meta"), apply);
+      el("p", "Questions use the original. Open the copy in Excel to recalculate formulas." + guidance, "meta"), apply);
   }
 
   async function submit(text: string): Promise<void> {
-    if (!text || busy) return;
+    if (!text || busy || session.signal.aborted) return;
     busy = true;
+    save.remove();
+    draft.remove();
     controls();
-    question.value = "";
-    status.textContent = "Reading workbook…";
+    adapter.message("user", text).classList.add("workbook-question");
+    const bubble = adapter.message("assistant", "");
+    bubble.classList.add("workbook-turn");
+    const report = el("article", "", "workbook-view");
+    status = el("div", "Reading workbook…", "workbook-status meta");
+    status.setAttribute("role", "status");
+    bubble.prepend(report, draft, status);
     const sheet = sheets.value || null;
+    const label = el("div", file.name, "meta");
+    report.append(label);
+    bubble.scrollIntoView({ block: "nearest" });
     try {
+      const combined = saveCommand.test(fixAndSave.exec(text)?.[1] ?? "");
+      const saveOnly = saveCommand.test(text);
+      if (saveOnly || (combined && proposed)) {
+        if (edits.size) await exportFile();
+        else status.textContent = "There are no pending changes. Ask me to fix the issues or specify a cell to change.";
+        return;
+      }
       const answer = await adapter.analyze(file, { question: text, sheet, metric, history: exchanges }, session.signal);
       if (session.signal.aborted) return;
-      if (answer.sheet !== sheet) exchanges.length = 0;
+      if (answer.sheet !== sheet) { exchanges.length = 0; reviewed = []; proposed = false; }
       if (answer.sheet !== sheet || answer.title === "Worksheet summary") metric = null;
       metric = answer.metric ?? metric;
       sheets.replaceChildren(...answer.sheets.map(s => new Option(s, s)));
       sheets.value = answer.sheet;
-      scope.hidden = false;
-      const count = (n: number, noun: string) => n + " " + noun + (n === 1 ? "" : "s");
-      size.textContent = count(answer.row_count, "row") + " · " + count(answer.columns.length, "column");
-      save.remove();
-      if (report.firstChild) {
-        const item = el("details");
-        item.append(el("summary", report.querySelector(".workbook-question")?.textContent ?? ""));
-        item.append(...Array.from(report.childNodes).slice(1));
-        history.append(item);
-        if (history.childElementCount > 5) history.firstElementChild?.remove();
+      sheets.hidden = answer.sheets.length < 2;
+      label.textContent = file.name + " · " + answer.sheet;
+      const previewed = !!answer.edits?.length && answer.edits.every(edit => edit.formula &&
+        reviewed.some(row => row[0] === edit.cell && row[2] === edit.value));
+      if (answer.headers[0] === "Location" && !answer.edits?.length) {
+        reviewed = answer.rows;
+        proposed = false;
       }
+      let merged = false;
       const prose = answer.reply?.trim();
       const generic = answer.title === "Workbook question" || answer.title === "Check the question";
       const title = prose && generic ? "Workbook answer" : answer.title;
-      report.replaceChildren(el("p", text, "workbook-question"), el("h3", title));
+      report.append(el("h3", title));
       if (prose) report.append(el("p", prose, "workbook-reply"));
       if (!prose || !generic) report.append(el("p", answer.summary, answer.summary.length > 70 ? "workbook-description" : "workbook-result"));
       if (answer.edits?.length || answer.unchanged?.length) {
@@ -221,16 +220,28 @@ function openWorkbook(file: File, first: string, adapter: Adapter): void {
           answer.notes.push("Save a macro-free .xlsx copy before revising this file.");
         } else {
           const next = new Map(edits);
+          const accepted: string[] = [];
           for (const cell of answer.unchanged ?? []) next.delete(answer.sheet + "!" + cell);
-          for (const edit of answer.edits ?? []) next.set(edit.sheet + "!" + edit.cell, edit);
+          for (const edit of answer.edits ?? []) {
+            const key = edit.sheet + "!" + edit.cell;
+            // Don't silently reapply a declined formula or overwrite a
+            // specific value on export. A fresh preview can offer it again.
+            if (edit.formula && (next.has(key) || (combined && declined.has(key)))) continue;
+            next.set(key, edit);
+            accepted.push(key);
+          }
           if (next.size > 32) answer.notes.push("Remove a pending change first. The maximum is 32.");
           else {
             edits.clear();
+            for (const key of accepted) declined.delete(key);
             for (const [key, edit] of next) edits.set(key, edit);
+            merged = true;
+            if (answer.edits?.some(edit => edit.formula)) proposed = true;
             showDraft();
           }
         }
-      } else if (answer.rows.length) report.append(tableFor(answer));
+      }
+      if (answer.rows.length && (!answer.edits?.length || !merged)) report.append(tableFor(answer));
       const context = [answer.sheet, prose, !prose || !generic ? answer.summary : "", ...answer.rows.slice(0, 4).map(row => row.join(" "))].filter(Boolean).join("\n");
       exchanges.push({ question: text, answer: Array.from(context).slice(0, 1000).join("") });
       if (exchanges.length > 5) exchanges.shift();
@@ -243,43 +254,59 @@ function openWorkbook(file: File, first: string, adapter: Adapter): void {
         if (answer.edits?.length && edits.size && !note.startsWith("Remove a pending") && !note.startsWith("Save a macro-free")) continue;
         report.append(el("p", note, "meta"));
       }
-      output = [[title, answer.sheet], ["Question", text]];
+      const output = [[title, answer.sheet], ["Question", text]];
       if (prose) output.push(["Local model", prose]);
       if (!prose || !generic) output.push(["Result", answer.summary]);
       output.push(answer.headers, ...answer.rows, ...answer.notes.map(note => [note]));
-      if (!answer.edits?.length && !answer.unchanged?.length && (prose || !generic)) report.append(save);
       status.textContent = "";
-      const offset = report.getBoundingClientRect().top - view.getBoundingClientRect().top;
-      view.scrollTop += offset;
+      if (combined && previewed && merged && edits.size) {
+        await exportFile();
+      } else if (!edits.size && !answer.edits?.length && !answer.unchanged?.length && !generic &&
+                 !combined && answer.title !== "Review before revising") {
+        save.onclick = () => { if (!busy) void exportFile(output); };
+        report.append(save);
+      }
     } catch (error) {
-      if (session.signal.aborted) return;
-      status.textContent = String(error);
-      if (!question.value) question.value = text;
-      view.scrollTop = view.scrollHeight;
+      if (!session.signal.aborted) status.textContent = String(error);
     } finally {
       busy = false;
-      controls();
+      if (!session.signal.aborted) {
+        controls();
+        if (!status.textContent || !edits.size) bubble.scrollIntoView({ block: "start" });
+      }
     }
   }
 
-  question.oninput = controls;
-  form.onsubmit = e => { e.preventDefault(); void submit(question.value.trim()); };
-  sheets.onchange = () => { exchanges.length = 0; metric = null; void submit("Summary"); };
-  dialog.showModal();
-  void submit(first);
+  sheets.onchange = () => { exchanges.length = 0; reviewed = []; proposed = false; metric = null; void submit("Summary"); };
+  return {
+    get busy() { return busy; },
+    submit,
+    close() {
+      session.abort();
+      if (busy) status.textContent = "Workbook closed.";
+      save.remove();
+      draft.remove();
+    },
+  };
 }
 
-// The composer keeps a File reference until submission. A workbook question
-// can never fall through to another attachment, chat, or web search.
+// Keep the original File only for this thread, until explicitly detached.
+// A workbook question must never fall through to regular chat or web search.
 export function workbookQueue(adapter: Adapter, changed: () => void) {
   const chips = el("div", "", "file-chips");
   chips.id = "workbook-attachment";
   const error = el("div", "", "meta");
   error.setAttribute("role", "status");
   document.getElementById("composer")!.prepend(chips);
-  let file: File | undefined;
+  let active: ReturnType<typeof workbookSession> | undefined;
   function clear(): void {
-    file = undefined;
+    // Don't carry an unsent private question into a web-enabled turn.
+    if (active || error.textContent) {
+      const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>("#composer #text");
+      if (input) input.value = "";
+    }
+    active?.close();
+    active = undefined;
     chips.replaceChildren();
     error.textContent = "";
     changed();
@@ -289,6 +316,10 @@ export function workbookQueue(adapter: Adapter, changed: () => void) {
     const dismiss = el("button", "Dismiss", "quiet");
     dismiss.type = "button";
     dismiss.onclick = () => {
+      if (!active) {
+        clear();
+        return;
+      }
       error.remove();
       error.textContent = "";
       changed();
@@ -298,10 +329,11 @@ export function workbookQueue(adapter: Adapter, changed: () => void) {
     changed();
   }
   return {
-    get pending() { return Boolean(file || error.textContent); },
+    get pending() { return Boolean(active || error.textContent); },
+    get busy() { return !!active?.busy; },
     clear,
     attach(files: File[], otherFiles: boolean): void {
-      if (otherFiles || file || files.length !== 1 || !files[0] || !isWorkbook(files[0])) {
+      if (otherFiles || active || files.length !== 1 || !files[0] || !isWorkbook(files[0])) {
         reject("Choose one workbook separately from other files.");
         return;
       }
@@ -311,20 +343,19 @@ export function workbookQueue(adapter: Adapter, changed: () => void) {
         return;
       }
       error.textContent = "";
-      file = next;
-      const remove = el("button", file.name + " ×", "file-chip");
+      const remove = el("button", next.name + " ×", "file-chip");
       remove.type = "button";
-      remove.setAttribute("aria-label", "Remove workbook " + file.name);
+      remove.setAttribute("aria-label", "Remove workbook " + next.name);
       remove.onclick = clear;
       chips.replaceChildren(remove);
+      active = workbookSession(next, adapter, chips, remove, changed);
       changed();
     },
     consume(text: string): "blocked" | "opened" | null {
       if (error.textContent) return "blocked";
-      if (!file) return null;
-      const selected = file;
-      clear();
-      openWorkbook(selected, text, adapter);
+      if (!active) return null;
+      if (active.busy) return "blocked";
+      void active.submit(text);
       return "opened";
     },
   };

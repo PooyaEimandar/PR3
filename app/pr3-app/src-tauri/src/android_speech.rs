@@ -232,8 +232,8 @@ fn samples(pcm: &[u8]) -> impl Iterator<Item = f32> + '_ {
         .map(|pair| f32::from(i16::from_le_bytes(*pair)) / 32768.0)
 }
 
-impl Microphone for AndroidMicrophone {
-    fn start(&self) -> Result<(), SpeechError> {
+impl AndroidMicrophone {
+    fn start_capture(&self, call: bool) -> Result<bool, SpeechError> {
         let capture: Capture = Arc::default();
         let sink = Arc::clone(&capture);
         let channel: Channel<Value> = Channel::new(move |body| {
@@ -263,12 +263,20 @@ impl Microphone for AndroidMicrophone {
         });
         *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(capture);
         self.handle
-            .run_mobile_plugin::<Value>(
-                "captureStart",
-                json!({ "onAudio": channel, "call": self.call.load(Ordering::SeqCst) }),
-            )
-            .map(drop)
+            .run_mobile_plugin::<Value>("captureStart", json!({ "onAudio": channel, "call": call }))
+            .map(|v| v.get("duplex").and_then(Value::as_bool).unwrap_or(false))
             .map_err(|e| speech_error(&e))
+    }
+}
+
+impl Microphone for AndroidMicrophone {
+    fn start(&self) -> Result<(), SpeechError> {
+        self.start_capture(self.call.load(Ordering::SeqCst))
+            .map(drop)
+    }
+
+    fn start_call(&self) -> Result<bool, SpeechError> {
+        self.start_capture(true)
     }
 
     fn read(&self, timeout: Duration) -> Result<Vec<f32>, SpeechError> {
@@ -309,11 +317,8 @@ impl Microphone for AndroidMicrophone {
         let _ = self.handle.run_mobile_plugin::<Value>("captureStop", ());
     }
 
-    /// A call records from the source meant for voice calls, which evens out the
-    /// voice's loudness and quietens the room: from the one meant for speech
-    /// recognition, a Galaxy S25 Ultra heard a voice a metre away at -54 dBFS, under
-    /// where a call hears speech. PR3 still listens only between its answers, as its
-    /// own voice, taken out by the phone, was not tried against talking over it.
+    /// The separate speech-pack conversation starts capture later, so it
+    /// cannot promise echo removal before the recorder opens.
     fn begin_call(&self) -> bool {
         self.call.store(true, Ordering::SeqCst);
         false
