@@ -2,7 +2,7 @@
 
 PR3 is an open-source, privacy-first personal AI runtime that works **offline on mobile and desktop**, or **cooperatively in a private hybrid** with a computer the user owns. It is not another assistant but the layer underneath one: an embeddable runtime that decides what an agent may do, owned by the user and portable across Apple, Android, Windows and Linux.
 
-**[Releases](https://github.com/PooyaEimandar/PR3/releases)** · [Development builds](https://github.com/PooyaEimandar/PR3/actions/workflows/app.yml?query=branch%3Amain) · [Android APK paths](#downloads) · [Quick start](#quick-start)
+**[Releases](https://github.com/PooyaEimandar/PR3/releases)** · [Development builds](https://github.com/PooyaEimandar/PR3/actions/workflows/app.yml?query=branch%3Amain) · [Quick start](#quick-start)
 
 <img src="pr3.gif" alt="PR3 on an Android call explaining AI to a five-year-old. The green waveform moves as PR3 speaks, then settles as it listens." width="320">
 
