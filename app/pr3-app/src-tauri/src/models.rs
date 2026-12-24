@@ -29,6 +29,9 @@ use crate::host::{Backend, Host, LoadingBackend, MockBackend};
 use crate::llama;
 use crate::network;
 
+#[cfg(windows)]
+mod windows;
+
 /// Event the UI listens to while a model downloads.
 const MODEL_DOWNLOAD: &str = "model-download";
 /// How often a download reports its progress.
@@ -314,9 +317,14 @@ struct FileStamp {
     created: Option<std::time::SystemTime>,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: Option<(u64, i64)>,
 }
 
 fn file_stamp(path: &Path, size: u64) -> Option<FileStamp> {
+    #[cfg(windows)]
+    let (m, identity) = windows::metadata_and_version(path).ok()?;
+    #[cfg(not(windows))]
     let m = path.metadata().ok()?;
     if !m.is_file() || m.len() != size {
         return None;
@@ -325,6 +333,8 @@ fn file_stamp(path: &Path, size: u64) -> Option<FileStamp> {
         size,
         modified: m.modified().ok()?,
         created: m.created().ok(),
+        #[cfg(windows)]
+        identity,
         #[cfg(unix)]
         identity: {
             use std::os::unix::fs::MetadataExt;
@@ -352,7 +362,14 @@ fn verified_file(
     let Some(stamp) = file_stamp(path, size) else {
         return Ok(false);
     };
-    if let Some(v) = lock(&VERIFIED).get(path)
+    // A Windows volume without a usable change journal can return identical
+    // timestamps for distinct writes. Rehash on every check on such volumes.
+    #[cfg(windows)]
+    let cacheable = stamp.identity.is_some();
+    #[cfg(not(windows))]
+    let cacheable = true;
+    if cacheable
+        && let Some(v) = lock(&VERIFIED).get(path)
         && v.stamp == stamp
         && v.sha == sha
         && v.revision == revision
@@ -367,15 +384,17 @@ fn verified_file(
         )));
     }
     let valid = hex_digest(&hash.finalize()).eq_ignore_ascii_case(sha);
-    lock(&VERIFIED).insert(
-        path.to_owned(),
-        Verification {
-            stamp,
-            revision: revision.to_owned(),
-            sha: sha.to_owned(),
-            valid,
-        },
-    );
+    if cacheable {
+        lock(&VERIFIED).insert(
+            path.to_owned(),
+            Verification {
+                stamp,
+                revision: revision.to_owned(),
+                sha: sha.to_owned(),
+                valid,
+            },
+        );
+    }
     Ok(valid)
 }
 
@@ -1298,6 +1317,26 @@ mod tests {
         remove_model_files(&dir, &model).unwrap();
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn verification_detects_same_size_rewrites_with_the_original_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf");
+        let sha = hex_digest(&Sha256::digest(b"good"));
+        fs::write(&path, b"oops").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let verified = || verified_file(&path, 4, &sha, "pin", &|| false).unwrap();
+        let overwrite = |bytes: &[u8]| {
+            let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(bytes).unwrap();
+            file.set_modified(modified).unwrap();
+        };
+        assert!(!verified());
+        overwrite(b"good");
+        assert!(verified(), "a repair must invalidate a cached failure");
+        overwrite(b"oops");
+        assert!(!verified(), "a rewrite must invalidate a cached success");
     }
 
     #[test]

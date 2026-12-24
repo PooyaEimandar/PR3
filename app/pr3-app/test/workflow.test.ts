@@ -1220,6 +1220,17 @@ async function scriptedCall(heard: string) {
   await click('#call');
 }
 
+// The call starts in Listening and publishes the caption before playback ends.
+// Check both in one WebView snapshot so only the return to Listening can pass.
+async function completedCallReply(expected: string) {
+  await browser().waitUntil(() => browser().execute((expected: string) => {
+    const screen = document.querySelector('#call-screen:not([hidden])');
+    const caption = screen?.querySelector<HTMLElement>('#call-caption');
+    const state = screen?.querySelector<HTMLElement>('#call-state');
+    return caption?.checkVisibility() && caption.innerText.includes(expected) && state?.innerText === 'Listening';
+  }, expected), { timeout: 15000, timeoutMsg: `Expected the call to finish speaking "${expected}" and resume listening` });
+}
+
 test('a reloaded WebView releases the old microphone and can call again', { timeout: 60000 }, async () => {
   await scriptedCall('Hi, how are you?');
   await textIncludes('#call-state', 'Listening', 15000);
@@ -1249,8 +1260,7 @@ test('document search from a released note carries its verified sources into a c
   await idle();
   const id = (await currentTask()).id;
   await scriptedCall('Continue with the saved sources');
-  await textIncludes('#call-caption', 'Beta price is 40.', 15000);
-  await textIncludes('#call-state', 'Listening');
+  await completedCallReply('Beta price is 40.');
   assert.doesNotMatch(await browser().$('#call-caption').getText(), /document:|research:|INVENTED|sent your files/);
   await click('#call-end');
   await idle();
@@ -1271,8 +1281,7 @@ test('social speech gets one compact response in a note and a call, with follow-
   await idle();
   const id = (await currentTask()).id;
   await scriptedCall('How are you doing today?');
-  await textIncludes('#call-caption', 'Short spoken reply to How are you doing today?', 15000);
-  await textIncludes('#call-state', 'Listening');
+  await completedCallReply('Short spoken reply to How are you doing today?');
   await click('#call-end');
   await idle();
   await send('121 + 34');
@@ -1292,8 +1301,7 @@ test('a hands-free turn uses the same calculator and thread as a released note',
   await idle();
   const id = (await currentTask())!.id;
   await scriptedCall('241 + 68');
-  await textIncludes('#call-caption', '309', 15000);
-  await textIncludes('#call-state', 'Listening');
+  await completedCallReply('309');
   await click('#call-end');
   await idle();
   const task = await currentTask();
@@ -1313,8 +1321,7 @@ test('memories saved through either voice input are marked as spoken', async () 
   await textIncludes('#log', 'Saved to memory');
   await idle();
   await scriptedCall('Remember that I enjoy hiking.');
-  await textIncludes('#call-caption', 'Saved to memory', 15000);
-  await textIncludes('#call-state', 'Listening');
+  await completedCallReply('Saved to memory');
   await click('#call-end');
   await idle();
   const saved = await invoke('list_memories') as {source: string; spoken: boolean}[];
@@ -1367,8 +1374,7 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
   await browser().waitUntil(async () => /^\d+:\d\d$/.test(await browser().$('#call-time').getText()), { timeout: 10000, timeoutMsg: 'The call did not connect' });
   await textIncludes('#log', 'What should I cook tonight?', 15000);
   await textIncludes('#log', 'Try a quick vegetable pasta.');
-  await textIncludes('#call-caption', 'Try a quick vegetable pasta.');
-  await textIncludes('#call-state', 'Listening');
+  await completedCallReply('Try a quick vegetable pasta.');
   assert.equal(await browser().$('#call-state').getAttribute('data-before-speech'), 'Thinking');
   assert.equal((await readFile(resolve(dir, 'call-voice.txt'), 'utf8')), 'de, male');
   const motion = await browser().execute(() => matchMedia('(prefers-reduced-motion: no-preference)').matches);

@@ -181,6 +181,8 @@ jobs:
         working-directory: app/pr3-app
       - run: npm run test:e2e:build
         working-directory: app/pr3-app
+      - name: Check scripted microphone timing under delayed reads
+        run: 'cargo test --locked -p pr3-app --features e2e --lib e2e::'
       - run: npm run test:e2e
         working-directory: app/pr3-app
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

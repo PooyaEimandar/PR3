@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pr3_core::{InferenceRequest, ProposedToolCall, Role};
 use tauri::Manager;
@@ -497,8 +497,30 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 #[derive(Default)]
 struct PlayedMicrophone {
     fail_start: bool,
-    /// Samples played so far, and whether it is capturing.
-    played: Mutex<(usize, bool)>,
+    playback: Mutex<Playback>,
+}
+
+#[derive(Default)]
+struct Playback {
+    last_read: Option<Instant>,
+    next_sample: usize,
+}
+
+impl Playback {
+    fn capture(&mut self, now: Instant) -> Result<std::ops::Range<usize>, pr3_speech::SpeechError> {
+        let Some(last) = self.last_read.as_mut() else {
+            return Err(pr3_speech::SpeechError::Platform("not capturing".into()));
+        };
+        // Like a real microphone, accumulate samples while the reader is
+        // descheduled. The read timeout is only how long to wait for input.
+        // Bound a single allocation if the test process was suspended.
+        let elapsed = now.duration_since(*last).min(Duration::from_secs(1));
+        *last = now;
+        let count = elapsed.as_nanos() * pr3_speech::SAMPLE_RATE as u128 / 1_000_000_000;
+        let start = self.next_sample;
+        self.next_sample += count as usize;
+        Ok(start..self.next_sample)
+    }
 }
 
 impl pr3_speech::Microphone for PlayedMicrophone {
@@ -508,22 +530,23 @@ impl pr3_speech::Microphone for PlayedMicrophone {
                 "call microphone disconnected".into(),
             ));
         }
-        self.played.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
+        self.playback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_read = Some(Instant::now());
         Ok(())
     }
 
     fn read(&self, timeout: Duration) -> Result<Vec<f32>, pr3_speech::SpeechError> {
-        let chunk = Duration::from_millis(100).min(timeout);
-        std::thread::sleep(chunk);
-        let mut played = self.played.lock().unwrap_or_else(PoisonError::into_inner);
-        let (start, capturing) = *played;
-        if !capturing {
-            return Err(pr3_speech::SpeechError::Platform("not capturing".into()));
-        }
+        std::thread::sleep(Duration::from_millis(100).min(timeout));
+        let captured = self
+            .playback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .capture(Instant::now())?;
         let rate = pr3_speech::SAMPLE_RATE;
-        let count = rate * usize::try_from(chunk.as_millis()).unwrap_or(100) / 1000;
         let tone = rate * 12 / 10;
-        let samples = (start..start + count)
+        Ok(captured
             .map(|i| {
                 if i < tone {
                     0.3 * (i as f32 * 200.0 * std::f32::consts::TAU / rate as f32).sin()
@@ -531,14 +554,46 @@ impl pr3_speech::Microphone for PlayedMicrophone {
                     0.0
                 }
             })
-            .collect();
-        played.0 = start + count;
-        Ok(samples)
+            .collect())
     }
 
     fn stop(&self) {
-        self.played.lock().unwrap_or_else(PoisonError::into_inner).1 = false;
+        self.playback
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_read = None;
     }
+}
+
+#[test]
+fn scripted_microphone_keeps_pace_across_delayed_reads() {
+    let start = Instant::now();
+    let mut playback = Playback {
+        last_read: Some(start),
+        next_sample: 0,
+    };
+    let rate = pr3_speech::SAMPLE_RATE;
+    let mut offset = 0;
+    // A 20 ms poll can wake much later on a busy CI runner.
+    for ms in [20, 180, 440, 1000, 1200, 1900, 2200] {
+        let end = rate * ms / 1000;
+        assert_eq!(
+            playback
+                .capture(start + Duration::from_millis(ms as u64))
+                .unwrap(),
+            offset..end
+        );
+        offset = end;
+    }
+    assert_eq!(
+        playback
+            .capture(start + Duration::from_secs(30))
+            .unwrap()
+            .len(),
+        rate
+    );
+    playback.last_read = None;
+    assert!(playback.capture(start + Duration::from_secs(31)).is_err());
 }
 
 /// The call's scripted ends: a microphone that plays a tone, a speaker into silence, and
