@@ -1,7 +1,7 @@
 const particles = new URL(import.meta.url).searchParams.get("tool") === "simulate_particles";
 const manifest = particles ? import("./particles/integrity.js") : import("./integrity.js");
 
-self.onmessage = async ({ data: input }) => {
+self.onmessage = async ({ data: input }: MessageEvent<unknown>) => {
     try {
         if (!(input instanceof Uint8Array)) throw new Error("Invalid Wasm input");
         if (input.length > 256) throw new Error("expression is longer than 256 characters");
@@ -13,6 +13,9 @@ self.onmessage = async ({ data: input }) => {
         const memory = new WebAssembly.Memory({ initial: 4, maximum: 32 });
         const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), { env: { memory } });
         const { pr3_buffer_v1, pr3_run_v1 } = instance.exports;
+        if (typeof pr3_buffer_v1 !== "function" || typeof pr3_run_v1 !== "function") {
+            throw new Error("Invalid Wasm tool exports");
+        }
         const ptr = pr3_buffer_v1() >>> 0;
         new Uint8Array(memory.buffer, ptr, input.length).set(input);
         const written = pr3_run_v1(input.length);

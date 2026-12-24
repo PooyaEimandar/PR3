@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node"],
+    "rootDirs": ["test", "web", "../pr3-app/src", ".build"],
+    "noEmit": true
+  },
+  "include": ["build.ts", "test/**/*.ts"]
+}

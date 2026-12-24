@@ -1,10 +1,12 @@
+import { messageOf } from "./contracts.ts";
 import init, { ModelDigest } from "./core/pr3_web.js";
-import { cachedModel, changeModel, modelRoot } from "./model-store.js";
+import { cachedModel, changeModel, modelRoot, type DownloadUpdate, type ModelEntry } from "./model-store.ts";
 
+const report = (update: DownloadUpdate) => postMessage(update);
 const cancel = new AbortController();
 const { signal } = cancel;
 
-async function transfer(entry, handle) {
+async function transfer(entry: ModelEntry, handle: FileSystemFileHandle) {
     const writer = await handle.createSyncAccessHandle();
     let bytes = writer.getSize();
     try {
@@ -21,6 +23,7 @@ async function transfer(entry, handle) {
             throw Error("Model host returned an unexpected response (HTTP " + response.status + ").");
         }
         let nextProgress = 0;
+        if (!response.body) throw Error("Model host returned an empty response.");
         const reader = response.body.getReader();
         try {
             while (true) {
@@ -31,7 +34,7 @@ async function transfer(entry, handle) {
                 if (written !== value.length) throw Error("Browser storage could not save the full chunk.");
                 bytes += written;
                 if (bytes >= nextProgress) {
-                    postMessage({ stage: "Downloading", bytes });
+                    report({ stage: "Downloading", bytes });
                     nextProgress = bytes + 1048576;
                 }
             }
@@ -41,16 +44,16 @@ async function transfer(entry, handle) {
     } finally { writer.close(); }
 }
 
-async function download(entry) {
+async function download(entry: ModelEntry) {
     const root = await modelRoot();
     if ((await cachedModel(entry)).file) return;
     const dir = await root.getDirectoryHandle(entry.sha256, { create: true });
-    try { await dir.removeEntry("ready"); } catch (e) { if (e.name !== "NotFoundError") throw e; }
+    try { await dir.removeEntry("ready"); } catch (e) { if (!(e instanceof DOMException) || e.name !== "NotFoundError") throw e; }
     const handle = await dir.getFileHandle(entry.file, { create: true });
     await transfer(entry, handle);
     signal.throwIfAborted();
     await init();
-    let hash = new ModelDigest();
+    let hash: ModelDigest | null = new ModelDigest();
     let bytes = 0;
     const file = await handle.getFile();
     try {
@@ -59,7 +62,7 @@ async function download(entry) {
             const chunk = new Uint8Array(await file.slice(offset, offset + 4 * 1024 * 1024).arrayBuffer());
             hash.update(chunk);
             bytes += chunk.length;
-            postMessage({ stage: "Verifying", bytes });
+            report({ stage: "Verifying", bytes });
         }
         const actual = hash.hex();
         hash = null; // hex consumes the Wasm object
@@ -72,12 +75,12 @@ async function download(entry) {
     } finally { hash?.free(); }
 }
 
-self.onmessage = async ({ data }) => {
+self.onmessage = async ({ data }: MessageEvent<ModelEntry | "cancel">) => {
     if (data === "cancel") { cancel.abort(); return; }
     try {
         await changeModel(data, () => download(data));
-        postMessage({ done: true });
+        report({ done: true });
     } catch (error) {
-        postMessage({ error: signal.aborted ? "Download paused." : error.message });
+        report({ error: signal.aborted ? "Download paused." : messageOf(error) });
     }
 };

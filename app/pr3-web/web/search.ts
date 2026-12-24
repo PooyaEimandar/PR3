@@ -1,32 +1,34 @@
+import { byId } from "./elements.ts";
 import { search_domains } from "./core/pr3_web.js";
+import type { Hit, Search } from "./contracts.ts";
 
-const toggle = document.getElementById("research-online");
-const keyInput = document.getElementById("search-key");
-const scope = document.getElementById("research-scope");
-const websites = document.getElementById("research-websites");
-const sourcesMenu = document.getElementById("chat-sources");
-let savedDomains = [];
+const toggle = byId("research-online", HTMLInputElement);
+const keyInput = byId("search-key", HTMLInputElement);
+const scope = byId("research-scope");
+const websites = byId("research-websites", HTMLInputElement);
+const sourcesMenu = byId("chat-sources", HTMLDetailsElement);
+let savedDomains: string[] = [];
 let key = "";
 let permission = new AbortController();
 
 function changed() {
     permission.abort();
     permission = new AbortController();
-    document.getElementById("message-sources").classList.toggle("online", toggle.checked);
+    byId("message-sources", HTMLDetailsElement).classList.toggle("online", toggle.checked);
     sourcesMenu.hidden = !toggle.checked;
     scope.textContent = !toggle.checked ? "On-device chat" : key ? "Tavily" : "Set a Tavily API key in Settings → Web.";
-    document.getElementById("search-key-status").textContent = key ? "Tavily key set for this tab." : "No Tavily key set.";
-    document.getElementById("forget-key").hidden = !key;
+    byId("search-key-status").textContent = key ? "Tavily key set for this tab." : "No Tavily key set.";
+    byId("forget-key").hidden = !key;
 }
 toggle.checked = false;
 toggle.onchange = changed;
-document.getElementById("search-key-form").onsubmit = event => {
+byId("search-key-form").onsubmit = event => {
     event.preventDefault();
     key = keyInput.value.trim();
     keyInput.value = "";
     changed();
 };
-document.getElementById("forget-key").onclick = () => { key = ""; toggle.checked = false; changed(); };
+byId("forget-key").onclick = () => { key = ""; toggle.checked = false; changed(); };
 export function resetWeb() {
     savedDomains = [];
     websites.value = "";
@@ -34,7 +36,7 @@ export function resetWeb() {
     changed();
 }
 
-async function readResults(body) {
+async function readResults(body: Response["body"]): Promise<unknown> {
     if (!body) throw Error("Tavily returned an empty response.");
     const reader = body.getReader();
     const decoder = new TextDecoder();
@@ -53,7 +55,7 @@ async function readResults(body) {
 
 // Use the provider's extracted page text for evidence. Result descriptions alone
 // are insufficient. Favor a paragraph containing words from the user's question.
-function passage(raw, query) {
+function passage(raw: string, query: string) {
     const words = new Set(query.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
     let best = "", score = -1;
     for (const line of raw.split(/\n+/)) {
@@ -73,7 +75,7 @@ function passage(raw, query) {
     return best;
 }
 
-export function searchForTurn(text) {
+export function searchForTurn(text: string): Search | null {
     if (!toggle.checked) return null;
     const domains = search_domains(savedDomains, text, websites.value);
     savedDomains = domains;
@@ -96,8 +98,9 @@ export function searchForTurn(text) {
             throw Error("Tavily returned HTTP " + response.status + ". Check the key, quota and connection.");
         }
         const data = await readResults(response.body);
-        const sources = [];
-        for (const row of (Array.isArray(data.results) ? data.results : []).slice(0, 3)) {
+        const sources: Hit[] = [];
+        const results = data && typeof data === "object" && "results" in data ? data.results : null;
+        for (const row of (Array.isArray(results) ? results : []).slice(0, 3)) {
             if (typeof row?.raw_content !== "string" || typeof row.url !== "string" || !URL.canParse(row.url)) continue;
             const url = new URL(row.url);
             if (url.protocol !== "https:" || url.username || url.password || url.port || url.href.length > 2048) continue;

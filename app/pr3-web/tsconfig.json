@@ -1,0 +1,12 @@
+{
+  "extends": "../pr3-app/tsconfig.json",
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023", "esnext.disposable", "dom", "dom.iterable"],
+    "rootDir": "../..",
+    "rootDirs": ["web", "../pr3-app/src", ".build"],
+    "outDir": ".build/js"
+  },
+  "include": ["web/**/*.ts"],
+  "exclude": ["web/*-worker.ts"]
+}

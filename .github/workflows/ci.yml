@@ -87,7 +87,7 @@ jobs:
         with:
           tool: wasm-bindgen-cli@0.2.129
       - if: runner.os == 'macOS'
-        name: Build PR3 for the browser and exercise the app in Chrome
+        name: Type-check the browser app, workers and tests, build and run in Chrome
         working-directory: app/pr3-web
         run: |
           npm ci --ignore-scripts
@@ -124,7 +124,7 @@ jobs:
           cargo check -p pr3-protocol --no-default-features --target wasm32-unknown-unknown
 
   ui:
-    # The app's webview script (app/pr3-app/src), type-checked in strict mode.
+    # Strict TypeScript for the native UI, test runners, Wasm package and runtime probe.
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -136,13 +136,15 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: app/pr3-app/package-lock.json
+      - name: Require TypeScript for handwritten scripts
+        run: node ../../script/check-typescript.mts
       - run: npm ci
       - run: npm run check
       - run: npm test
       - name: Exercise the packaged Wasm tool in Chrome
         run: |
           npm run build
-          node --test ../../crate/pr3-tool/test/wasm-browser.mjs
+          npm run test:wasm
 
   audit:
     runs-on: ubuntu-latest

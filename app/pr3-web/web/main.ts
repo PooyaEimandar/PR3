@@ -1,15 +1,16 @@
-import { isWorkbook, workbookQueue } from "./workbook.js";
-import { composerDraft } from "./composer.js";
-import { photosToExcel, photoQueue } from "./photos.js";
-import { photoAdapter } from "./photo-adapter.js";
-import { openSession, runTurn } from "./host.js";
-import { markdown } from "./markdown.js";
-import { closeHistory } from "./navigation.js";
-import { modelLibrary } from "./model-library.js";
-import { previousModel, rememberModel } from "./model-store.js";
-import { resetWeb, searchForTurn } from "./search.js";
+import { messageOf, type LocalModel, type View } from "./contracts.ts";
+import { byId } from "./elements.ts";
+import { isWorkbook, workbookQueue } from "./workbook.ts";
+import { composerDraft } from "./composer.ts";
+import { photosToExcel, photoQueue } from "./photos.ts";
+import { photoAdapter } from "./photo-adapter.ts";
+import { openSession, runTurn } from "./host.ts";
+import { markdown } from "./markdown.ts";
+import { closeHistory } from "./navigation.ts";
+import { modelLibrary, previousModel, rememberModel } from "./model-library.ts";
+import { resetWeb, searchForTurn } from "./search.ts";
+import type { BrowserCore } from "./core/pr3_web.js";
 
-const byId = id => document.getElementById(id);
 const chat = byId("log");
 const photos = photoAdapter();
 const openPhotos = photosToExcel(photos);
@@ -36,38 +37,45 @@ const workbooks = workbookQueue({
     revise: photos.revise,
     save: rows => photos.save(rows, false, true),
 }, controls);
-const message = byId("text");
+const message = byId("text", HTMLTextAreaElement);
 const setDraft = composerDraft(message);
-const picker = byId("model-file");
-let core, model, turn;
+const picker = byId("model-file", HTMLInputElement);
+const sendButton = byId("send", HTMLButtonElement);
+const chooseModel = byId("choose-model", HTMLButtonElement);
+const unload = byId("unload", HTMLButtonElement);
+const clearChat = byId("clear", HTMLButtonElement);
+const attachFile = byId("attach-file", HTMLButtonElement);
+let core: BrowserCore;
+let model: LocalModel | null = null;
+let turn: AbortController | null = null;
 let busy = true;
 const libraryControls = modelLibrary(loadModel, () => !busy, () => model?.digest);
 
 function controls() {
     libraryControls();
     message.disabled = busy;
-    byId("attach-file").disabled = busy || workbooks.busy;
+    attachFile.disabled = busy || workbooks.busy;
     message.placeholder = turn || workbooks.busy ? "PR3 is answering…" : workbooks.pending ? "Ask about this workbook…" : "Ask PR3…";
-    byId("send").disabled = busy || workbooks.busy || !message.value.trim();
-    byId("send").hidden = Boolean(turn);
-    byId("clear").disabled = busy || (!chat.childElementCount && !photoFiles.pending && !workbooks.pending);
+    sendButton.disabled = busy || workbooks.busy || !message.value.trim();
+    sendButton.hidden = Boolean(turn);
+    clearChat.disabled = busy || (!chat.childElementCount && !photoFiles.pending && !workbooks.pending);
     picker.disabled = busy || Boolean(model);
-    byId("choose-model").disabled = picker.disabled;
-    byId("choose-model").hidden = Boolean(model);
-    byId("unload").hidden = !model;
-    byId("unload").disabled = busy;
+    chooseModel.disabled = picker.disabled;
+    chooseModel.hidden = Boolean(model);
+    unload.hidden = !model;
+    unload.disabled = busy;
     byId("stop").hidden = !turn;
-    byId("research-online").disabled = busy || photoFiles.pending || workbooks.pending;
-    byId("research-websites").disabled = busy;
+    byId("research-online", HTMLInputElement).disabled = busy || photoFiles.pending || workbooks.pending;
+    byId("research-websites", HTMLInputElement).disabled = busy;
 }
 
-function entry(kind, label, content) {
+function entry(kind: string, label: string, content: string) {
     const now = new Date();
     const day = now.toLocaleDateString();
-    const lastDay = chat.querySelector(".day.today");
+    const lastDay = chat.querySelector<HTMLElement>(".day.today");
     if (lastDay?.dataset.day !== day) {
         if (lastDay) {
-            lastDay.textContent = lastDay.dataset.day;
+            lastDay.textContent = lastDay.dataset.day ?? "";
             lastDay.classList.remove("today");
         }
         const marker = document.createElement("span");
@@ -101,7 +109,7 @@ function entry(kind, label, content) {
     return block;
 }
 
-function show(action) {
+function show(action: View) {
     switch (action.type) {
         case "searching":
             byId("status").textContent = "Searching the web…";
@@ -151,11 +159,11 @@ function show(action) {
     chat.scrollTop = chat.scrollHeight;
 }
 
-async function send(text) {
+async function send(text: string) {
     if (!text || busy) return;
     const command = workbooks.consume(text) ?? photoFiles.consume(text);
     if (command) {
-        byId("message-sources").open = false;
+        byId("message-sources", HTMLDetailsElement).open = false;
         if (command === "opened") setDraft("");
         controls();
         return;
@@ -163,16 +171,16 @@ async function send(text) {
     let search;
     try { search = searchForTurn(text); }
     catch (error) {
-        byId("message-sources").open = true;
-        byId("chat-sources").open = true;
-        byId("research-scope").textContent = String(error.message ?? error);
-        byId("research-websites").focus();
+        byId("message-sources", HTMLDetailsElement).open = true;
+        byId("chat-sources", HTMLDetailsElement).open = true;
+        byId("research-scope").textContent = messageOf(error);
+        byId("research-websites", HTMLInputElement).focus();
         return;
     }
     busy = true;
     turn = new AbortController();
     controls();
-    byId("message-sources").open = false;
+    byId("message-sources", HTMLDetailsElement).open = false;
     setDraft("");
     entry("user", "You", text);
     byId("status").textContent = "Running…";
@@ -180,7 +188,7 @@ async function send(text) {
     try {
         await runTurn(core, text, model, turn.signal, show, search);
     } catch (error) {
-        entry("error", "Turn ended", String(error.message ?? error));
+        entry("error", "Turn ended", messageOf(error));
     } finally {
         turn = null;
         busy = false;
@@ -198,7 +206,7 @@ byId("composer").addEventListener("submit", event => {
 message.addEventListener("input", controls);
 byId("stop").addEventListener("click", () => turn?.abort());
 
-byId("clear").addEventListener("click", async () => {
+clearChat.addEventListener("click", async () => {
     busy = true;
     controls();
     try {
@@ -218,15 +226,16 @@ byId("clear").addEventListener("click", async () => {
     }
 });
 
-byId("attachment-picker").onchange = event => {
-    const files = Array.from(event.target.files);
-    event.target.value = "";
+const attachments = byId("attachment-picker", HTMLInputElement);
+attachments.onchange = () => {
+    const files = Array.from(attachments.files ?? []);
+    attachments.value = "";
     if (busy || !files.length) return;
-    if (files.length === 1 && /\.gguf$/i.test(files[0].name) && !photoFiles.pending && !workbooks.pending) {
+    if (files.length === 1 && files[0] && /\.gguf$/i.test(files[0].name) && !photoFiles.pending && !workbooks.pending) {
         void loadModel(files[0]);
         return;
     }
-    const online = byId("research-online");
+    const online = byId("research-online", HTMLInputElement);
     online.checked = false;
     online.dispatchEvent(new Event("change"));
     if (workbooks.pending || files.some(isWorkbook)) {
@@ -236,18 +245,18 @@ byId("attachment-picker").onchange = event => {
     }
     message.focus();
 };
-byId("choose-model").onclick = () => picker.click();
+chooseModel.onclick = () => picker.click();
 picker.addEventListener("change", async () => {
-    const file = picker.files[0];
+    const file = picker.files?.[0];
     if (file) await loadModel(file);
 });
-async function loadModel(file, sha = null) {
+async function loadModel(file: File, sha: string | null = null) {
     if (busy) return;
     busy = true;
     controls();
     byId("model-status").textContent = "Loading " + file.name + "…";
     try {
-        const { openModel } = await import("./model.js");
+        const { openModel } = await import("./model.ts");
         if (model) { await model.close(); model = null; }
         model = await openModel(file, sha);
         rememberModel(sha);
@@ -258,21 +267,21 @@ async function loadModel(file, sha = null) {
         rememberModel(null);
         byId("mode").textContent = model?.name ?? "No model loaded";
         if (!model) byId("model-help").textContent = "Download a model or open a GGUF file.";
-        byId("model-status").textContent = "Model load failed. " + String(error.message ?? error);
+        byId("model-status").textContent = "Model load failed. " + messageOf(error);
     } finally {
         picker.value = "";
         busy = false;
         controls();
     }
 }
-byId("unload").addEventListener("click", async () => {
+unload.addEventListener("click", async () => {
     busy = true;
     controls();
     try {
-        await model.close();
+        await model?.close();
         byId("model-status").textContent = "Model unloaded";
     } catch (error) {
-        byId("model-status").textContent = String(error.message ?? error);
+        byId("model-status").textContent = messageOf(error);
     } finally {
         model = null;
         rememberModel(null);
@@ -292,5 +301,5 @@ try {
     byId("status").textContent = "Ready";
     byId("status").classList.add("ready");
 } catch (error) {
-    byId("status").textContent = "Could not start PR3. " + String(error.message ?? error);
+    byId("status").textContent = "Could not start PR3. " + messageOf(error);
 }

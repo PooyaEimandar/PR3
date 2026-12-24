@@ -4,15 +4,18 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node build.mjs",
+    "build": "node build.ts",
+    "check": "node build.ts --check",
     "start": "python3 -m http.server 8080 --bind 127.0.0.1 --directory dist",
-    "test": "node --test test/browser.test.mjs"
+    "test": "node --test test/browser.test.ts"
   },
   "dependencies": {
     "@wllama/wllama": "4.0.0",
     "@wllama/wllama-compat": "4.0.0"
   },
   "devDependencies": {
-    "playwright-core": "1.64.1"
+    "@types/node": "22.20.5",
+    "playwright-core": "1.64.1",
+    "typescript": "7.0.2"
   }
 }

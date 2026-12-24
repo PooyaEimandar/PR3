@@ -3,6 +3,7 @@
   "version": "0.1.1",
   "private": true,
   "type": "module",
-  "exports": "./index.js",
-  "files": ["index.js", "worker.js", "integrity.js", "calculate.wasm", "particles/particles.wasm", "particles/integrity.js"]
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist"]
 }

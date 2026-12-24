@@ -1,0 +1,9 @@
+{
+  "extends": "../../crate/pr3-tool/tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "target/web",
+    "declaration": false
+  },
+  "include": ["web-worker.ts"]
+}

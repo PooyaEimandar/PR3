@@ -28,6 +28,21 @@ fn main() {
         .app_manifest(
             tauri_build::AppManifest::new().permissions_path_pattern("./permission/**/*"),
         );
+    // Tauri's resource compiler attaches its Common Controls v6 manifest only
+    // to binary targets. The library test harness also imports TaskDialogIndirect
+    // and Windows fails to load it with v5. Let MSVC embed the dependency in
+    // every linked target, keeping Tauri's icon and version resources.
+    let attributes = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg=/MANIFESTDEPENDENCY:type='win32' \
+             name='Microsoft.Windows.Common-Controls' version='6.0.0.0' \
+             processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
+        );
+        attributes.windows_attributes(tauri_build::WindowsAttributes::new_without_app_manifest())
+    } else {
+        attributes
+    };
     if let Err(error) = tauri_build::try_build(attributes) {
         panic!("{error:#}");
     }

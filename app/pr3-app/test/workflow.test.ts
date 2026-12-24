@@ -87,6 +87,12 @@ beforeEach(async () => {
   dir = await mkdtemp(resolve(tmpdir(), 'pr3-native-e2e-'));
   await writeFile(resolve(dir, '.pr3-e2e'), 'isolated workflow fixture\n');
   await launch();
+  // A new fixture has no speech pack. Inheriting a previous language can
+  // disable the microphone long before a test presses Hold to talk.
+  const inherited = await browser().execute(() =>
+    ['pr3.voiceLanguage', 'pr3.callLanguage', 'pr3.callVoice'].filter(key => localStorage.getItem(key) !== null)
+  );
+  assert.deepEqual(inherited, [], 'A new workflow inherited voice preferences');
 });
 
 afterEach(async context => {
@@ -265,10 +271,7 @@ test('Settings keeps the theme choice and History reopens the live thread', { ti
   await settings('theme');
   const stored = await browser().execute(() => localStorage.getItem('pr3.theme'));
   assert.equal(await browser().$(`#theme-picker input[value="${stored ?? 'system'}"]`).isSelected(), true);
-  // WebKit may retain White from a previous run, but each fixture starts
-  // with a fresh native folder. Clicking an already checked radio emits no change.
-  const choices = stored === 'white' ? ['dark', 'white', 'dark'] : ['white', 'dark'];
-  for (const theme of choices) {
+  for (const theme of ['white', 'dark']) {
     await click(`#theme-picker input[value="${theme}"] + span`);
     assert.equal(await browser().$('html').getAttribute('data-palette'), theme);
     await browser().waitUntil(async () => (await invoke('platform_info')).theme === theme);
@@ -1125,8 +1128,7 @@ async function turnLanguage(name: string, on: boolean) {
     return true;
   }, name, on), { timeout: 10000, timeoutMsg: `Expected ${name} among the voice languages` });
 }
-// Keeps English alone among the voice languages, listening in it, as a user would with
-// each row's Remove; WebKit keeps the e2e app's storage from one run to the next.
+// Remove other voice languages and select English through Settings.
 async function onlyEnglish() {
   await browser().execute(() => {
     for (const button of document.querySelectorAll<HTMLButtonElement>('#voice-language-list button')) {
@@ -1320,126 +1322,112 @@ test('memories saved through either voice input are marked as spoken', async () 
   assert.ok(saved.every(m => m.spoken && m.source.startsWith('Remember that')), JSON.stringify(saved));
 });
 
-// The call's language and voice are kept in the e2e build's WebKit storage, which
-// outlives a run: each run starts and ends on the defaults.
-async function forgetCallChoices() {
-  await browser().execute(() => {
-    localStorage.removeItem('pr3.callLanguage');
-    localStorage.removeItem('pr3.callVoice');
-  });
-}
-
 test('a call: the model downloaded in Settings, the call screen hears the user, answers in the chosen language and voice, and keeps the exchange in the chat', { timeout: 90000 }, async () => {
-  await forgetCallChoices();
-  try {
-    // Before the model is here, the call button leads to it.
-    await click('#call');
-    assert.ok(await browser().$('#calls').isDisplayed(), 'the call button opens Calls in Settings');
-    await textIncludes('#calls', '1.6 GB download');
-    await textIncludes('#calls', 'LFM Open License v1.0');
-    assert.equal(await browser().$('#calls .settings-help').getProperty('open'), false);
-    assert.ok(await browser().$('#call-language').isDisplayed());
-    await click('#calls .settings-help summary');
-    await textIncludes('#calls', 'hands-free chat');
-    await click('#calls-licence');
-    await textIncludes('#licence-dialog', 'Commercial Use Limitation');
-    await click('#licence-dialog button=Close');
-    await click('#calls button=Download');
-    await textIncludes('#calls', 'On this device · 1.6 GB');
-    assert.equal((await browser().$$('#call-language option')).length, 19);
-    await choose('#call-language', 'de');
-    await choose('#call-voice', 'male');
-    await click('#settings-close');
+  // Before the model is here, the call button leads to it.
+  await click('#call');
+  assert.ok(await browser().$('#calls').isDisplayed(), 'the call button opens Calls in Settings');
+  await textIncludes('#calls', '1.6 GB download');
+  await textIncludes('#calls', 'LFM Open License v1.0');
+  assert.equal(await browser().$('#calls .settings-help').getProperty('open'), false);
+  assert.ok(await browser().$('#call-language').isDisplayed());
+  await click('#calls .settings-help summary');
+  await textIncludes('#calls', 'hands-free chat');
+  await click('#calls-licence');
+  await textIncludes('#licence-dialog', 'Commercial Use Limitation');
+  await click('#licence-dialog button=Close');
+  await click('#calls button=Download');
+  await textIncludes('#calls', 'On this device · 1.6 GB');
+  assert.equal((await browser().$$('#call-language option')).length, 19);
+  await choose('#call-language', 'de');
+  await choose('#call-voice', 'male');
+  await click('#settings-close');
 
-    // The scripted model can answer in a single frame. Observe the status changes
-    // in order so we can check the animation even on a fast machine.
-    await browser().execute(() => {
-      const state = document.querySelector<HTMLElement>('#call-state')!;
-      const watcher = new MutationObserver(records => {
-        for (const record of records) for (const node of record.addedNodes) {
-          if (node instanceof HTMLElement && node.querySelector('.matrix-rain[aria-hidden="true"]')) {
-            state.dataset.waiting = node.textContent ?? '';
-          }
-          if (node.textContent === 'Speaking') {
-            state.dataset.beforeSpeech = state.dataset.waiting ?? '';
-            const light = document.querySelector('.call-wave')!;
-            state.dataset.light = getComputedStyle(light).animationName;
-            watcher.disconnect();
-          }
+  // The scripted model can answer in a single frame. Observe the status changes
+  // in order so we can check the animation even on a fast machine.
+  await browser().execute(() => {
+    const state = document.querySelector<HTMLElement>('#call-state')!;
+    const watcher = new MutationObserver(records => {
+      for (const record of records) for (const node of record.addedNodes) {
+        if (node instanceof HTMLElement && node.querySelector('.matrix-rain[aria-hidden="true"]')) {
+          state.dataset.waiting = node.textContent ?? '';
         }
-      });
-      watcher.observe(state, { childList: true });
+        if (node.textContent === 'Speaking') {
+          state.dataset.beforeSpeech = state.dataset.waiting ?? '';
+          const light = document.querySelector('.call-wave')!;
+          state.dataset.light = getComputedStyle(light).animationName;
+          watcher.disconnect();
+        }
+      }
     });
-    await click('#call');
-    assert.ok(await browser().$('#call-screen').isDisplayed());
-    await textIncludes('#call-name', 'PR3');
-    await browser().waitUntil(async () => /^\d+:\d\d$/.test(await browser().$('#call-time').getText()), { timeout: 10000, timeoutMsg: 'The call did not connect' });
-    await textIncludes('#log', 'What should I cook tonight?', 15000);
-    await textIncludes('#log', 'Try a quick vegetable pasta.');
-    await textIncludes('#call-caption', 'Try a quick vegetable pasta.');
-    await textIncludes('#call-state', 'Listening');
-    assert.equal(await browser().$('#call-state').getAttribute('data-before-speech'), 'Thinking');
-    assert.equal((await readFile(resolve(dir, 'call-voice.txt'), 'utf8')), 'de, male');
-    const motion = await browser().execute(() => matchMedia('(prefers-reduced-motion: no-preference)').matches);
-    assert.equal(await browser().$('#call-state').getAttribute('data-light'), motion ? 'call-light' : 'none');
-    assert.equal(await browser().execute(() => getComputedStyle(document.querySelector('.call-wave')!).animationName), 'none');
-    assert.equal(await browser().$('#call-state .matrix-rain').isExisting(), false);
-    // Typing waits until the call ends.
-    assert.equal(await browser().$('#composer button[type=submit]').isEnabled(), false);
+    watcher.observe(state, { childList: true });
+  });
+  await click('#call');
+  assert.ok(await browser().$('#call-screen').isDisplayed());
+  await textIncludes('#call-name', 'PR3');
+  await browser().waitUntil(async () => /^\d+:\d\d$/.test(await browser().$('#call-time').getText()), { timeout: 10000, timeoutMsg: 'The call did not connect' });
+  await textIncludes('#log', 'What should I cook tonight?', 15000);
+  await textIncludes('#log', 'Try a quick vegetable pasta.');
+  await textIncludes('#call-caption', 'Try a quick vegetable pasta.');
+  await textIncludes('#call-state', 'Listening');
+  assert.equal(await browser().$('#call-state').getAttribute('data-before-speech'), 'Thinking');
+  assert.equal((await readFile(resolve(dir, 'call-voice.txt'), 'utf8')), 'de, male');
+  const motion = await browser().execute(() => matchMedia('(prefers-reduced-motion: no-preference)').matches);
+  assert.equal(await browser().$('#call-state').getAttribute('data-light'), motion ? 'call-light' : 'none');
+  assert.equal(await browser().execute(() => getComputedStyle(document.querySelector('.call-wave')!).animationName), 'none');
+  assert.equal(await browser().$('#call-state .matrix-rain').isExisting(), false);
+  // Typing waits until the call ends.
+  assert.equal(await browser().$('#composer button[type=submit]').isEnabled(), false);
 
-    // Desktop has no earpiece. Playback mute leaves the microphone and captions on.
-    const micMuted = async (on: boolean) => browser().waitUntil(
-      async () => (await browser().$('#call-mute').getAttribute('aria-pressed')) === String(on),
-      { timeout: 5000, timeoutMsg: 'Microphone mute did not reach ' + on },
-    );
-    assert.equal((await browser().$$('#call-output option')).length, 2);
-    await textIncludes('#call-output-label', 'Speaker');
-    await choose('#call-output', 'mute');
-    await textIncludes('#call-output-label', 'Mute');
-    await micMuted(false);
-    await textIncludes('#call-state', 'Listening');
-    await textIncludes('#call-caption', 'Try a quick vegetable pasta.');
-    // Muted, PR3 hears nothing; the chat stays reachable while the call goes on.
-    await click('#call-mute');
-    await micMuted(true);
-    await textIncludes('#call-mute-label', 'Unmute mic');
-    await textIncludes('#call-state', 'Mic muted');
-    await click('#call-minimize');
-    assert.equal(await browser().$('#call-screen').isDisplayed(), false);
-    await textIncludes('#call-return', 'Call with PR3');
-    assert.equal(await browser().$('#new-thread').isEnabled(), false);
-    await click('#call-return');
-    assert.ok(await browser().$('#call-screen').isDisplayed());
-    await textIncludes('#call-output-label', 'Mute');
-    await choose('#call-output', 'speaker');
-    await textIncludes('#call-output-label', 'Speaker');
-    await micMuted(true);
-    await click('#call-mute');
-    await micMuted(false);
-    await textIncludes('#call-mute-label', 'Mute mic');
-    await textIncludes('#call-state', 'Listening');
-    await click('#call-end');
-    assert.equal(await browser().$('#call-screen').isDisplayed(), false);
-    assert.equal(await browser().$('#call-return').isDisplayed(), false);
-    await idle();
+  // Desktop has no earpiece. Playback mute leaves the microphone and captions on.
+  const micMuted = async (on: boolean) => browser().waitUntil(
+    async () => (await browser().$('#call-mute').getAttribute('aria-pressed')) === String(on),
+    { timeout: 5000, timeoutMsg: 'Microphone mute did not reach ' + on },
+  );
+  assert.equal((await browser().$$('#call-output option')).length, 2);
+  await textIncludes('#call-output-label', 'Speaker');
+  await choose('#call-output', 'mute');
+  await textIncludes('#call-output-label', 'Mute');
+  await micMuted(false);
+  await textIncludes('#call-state', 'Listening');
+  await textIncludes('#call-caption', 'Try a quick vegetable pasta.');
+  // Muted, PR3 hears nothing; the chat stays reachable while the call goes on.
+  await click('#call-mute');
+  await micMuted(true);
+  await textIncludes('#call-mute-label', 'Unmute mic');
+  await textIncludes('#call-state', 'Mic muted');
+  await click('#call-minimize');
+  assert.equal(await browser().$('#call-screen').isDisplayed(), false);
+  await textIncludes('#call-return', 'Call with PR3');
+  assert.equal(await browser().$('#new-thread').isEnabled(), false);
+  await click('#call-return');
+  assert.ok(await browser().$('#call-screen').isDisplayed());
+  await textIncludes('#call-output-label', 'Mute');
+  await choose('#call-output', 'speaker');
+  await textIncludes('#call-output-label', 'Speaker');
+  await micMuted(true);
+  await click('#call-mute');
+  await micMuted(false);
+  await textIncludes('#call-mute-label', 'Mute mic');
+  await textIncludes('#call-state', 'Listening');
+  await click('#call-end');
+  assert.equal(await browser().$('#call-screen').isDisplayed(), false);
+  assert.equal(await browser().$('#call-return').isDisplayed(), false);
+  await idle();
 
-    // Removed, the call button leads to Settings again.
-    await settings('voice');
-    await click('#calls button=Remove');
-    await textIncludes('#remove-item-dialog', 'Remove the call model?');
-    await click('#remove-item-action');
-    await textIncludes('#calls', '1.6 GB download');
-    await click('#settings-close');
+  // Removed, the call button leads to Settings again.
+  await settings('voice');
+  await click('#calls button=Remove');
+  await textIncludes('#remove-item-dialog', 'Remove the call model?');
+  await click('#remove-item-action');
+  await textIncludes('#calls', '1.6 GB download');
+  await click('#settings-close');
 
-    // The exchange is the conversation's, after a restart too.
-    const kept = JSON.stringify(await currentTask());
-    assert.ok(kept.includes('What should I cook tonight?') && kept.includes('Try a quick vegetable pasta.'), kept);
-    await stop();
-    await launch();
-    await textIncludes('#log', 'Try a quick vegetable pasta.', 15000);
-  } finally {
-    await forgetCallChoices();
-  }
+  // The exchange is the conversation's, after a restart too.
+  const kept = JSON.stringify(await currentTask());
+  assert.ok(kept.includes('What should I cook tonight?') && kept.includes('Try a quick vegetable pasta.'), kept);
+  await stop();
+  await launch();
+  await textIncludes('#log', 'Try a quick vegetable pasta.', 15000);
 });
 
 test('the user\'s languages: the switch listens in the next one on, and each language of a reply has its own voice', { timeout: 60000 }, async () => {

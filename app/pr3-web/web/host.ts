@@ -1,7 +1,11 @@
 import initCore, { BrowserCore } from "./core/pr3_web.js";
 import { runWasmTool } from "./tools/index.js";
+import {
+    messageOf, type Action, type Answer, type ChatModel, type Hit, type Inference,
+    type Input, type Search, type ToolSpec, type View,
+} from "./contracts.ts";
 
-const specs = [
+const specs: ToolSpec[] = [
     { name: "calculate", description: "Evaluate an arithmetic expression.",
         field: "expression", requires_confirmation: false },
     { name: "share_note", description: "Preview a note for sharing. This browser can only show the proposal.",
@@ -19,10 +23,10 @@ export async function openSession() {
     return new BrowserCore(JSON.stringify(specs));
 }
 
-function demoResponse(request) {
+function demoResponse(request: Inference): Answer {
     const last = request.messages.findLast(message => message.role !== "system");
     let content = "Load a model in Settings → Models to chat and search the web.";
-    let tool_calls = [];
+    let tool_calls: Answer["tool_calls"] = [];
     if (last?.role === "tool") {
         content = "Sharing requires approval on your native PR3 device. The note stayed in this tab.";
     } else if (last?.role === "user") {
@@ -35,33 +39,34 @@ function demoResponse(request) {
     return { content, tool_calls, info: { model: "No model loaded", engine: "scripted", prompt_tokens: 0, completion_tokens: 0 } };
 }
 
-function formatPassages(hits) {
+function formatPassages(hits: Hit[]) {
     return hits.map((hit, i) => "[" + (i + 1) + "] " + hit.title + "\n" + hit.excerpt).join("\n\n");
 }
 
 /** Drive each correlated action through the core, including tool errors and cancellation. */
-export async function runTurn(core, text, model, signal, show, search = null) {
-    const step = input => JSON.parse(core.step(JSON.stringify({ ...input, at: Date.now() })));
+export async function runTurn(core: BrowserCore, text: string, model: ChatModel | null, signal: AbortSignal,
+    show: (action: View) => void, search: Search | null = null) {
+    const step = (input: Input): Action[] => JSON.parse(core.step(JSON.stringify({ ...input, at: Date.now() })));
     // Validate the current question before the core adds it to conversation history.
     await model?.validateInput?.(text, specs.filter(spec => spec.name !== "search_web"));
     signal.throwIfAborted();
     const arithmetic = /^[\d\s.eE+\-*/×÷%^()]+$/u.test(text) && /\d/.test(text);
-    const actions = !model && arithmetic
+    const actions: Action[] = !model && arithmetic
         ? JSON.parse(core.calculate(text, BigInt(Date.now())))
         : step({ type: "utterance", session: 1, content: text, notes: [] });
-    let routePending = Boolean(search && model);
+    let routePending = !!search;
     let authorizedSearch = false, searched = false, searchError = "";
     let evidence;
     try {
         while (actions.length) {
             signal.throwIfAborted();
-            const action = actions.shift();
+            const action = actions.shift()!;
             if (action.type === "infer") {
-                let input;
+                let input: Input;
                 try {
                     if (searchError) throw Error(searchError);
                     let routing;
-                    if (routePending) {
+                    if (routePending && model) {
                         routePending = false;
                         routing = /^research online:\s*\S/i.test(text)
                             ? { search: true, info: { model: "Research online", engine: "command", prompt_tokens: 0, completion_tokens: 0 } }
@@ -86,18 +91,18 @@ export async function runTurn(core, text, model, signal, show, search = null) {
                     input = { type: "model_output", request: action.id, ...answer };
                 } catch (error) {
                     signal.throwIfAborted();
-                    input = { type: "model_failed", request: action.id, reason: String(error.message ?? error) };
+                    input = { type: "model_failed", request: action.id, reason: messageOf(error) };
                 }
                 signal.throwIfAborted();
                 actions.push(...step(input));
             } else if (action.type === "call_tool" || action.type === "propose") {
-                const args = JSON.parse(action.arguments);
+                const args: { note?: string; expression?: string } = JSON.parse(action.arguments);
                 let success = false;
                 let output;
-                let sources = [];
+                let sources: string[] = [];
                 if (action.name === "search_web") {
                     try {
-                        if (!authorizedSearch || searched) throw Error("Web search was not authorized for this turn.");
+                        if (!search || !authorizedSearch || searched) throw Error("Web search was not authorized for this turn.");
                         searched = true;
                         show({ type: "searching" });
                         const hits = await search(text, signal);
@@ -107,7 +112,7 @@ export async function runTurn(core, text, model, signal, show, search = null) {
                         success = true;
                     } catch (error) {
                         signal.throwIfAborted();
-                        searchError = "Web search failed. " + String(error.message ?? error);
+                        searchError = "Web search failed. " + messageOf(error);
                         output = searchError;
                     }
                 } else if (action.type === "propose") {
@@ -119,17 +124,19 @@ export async function runTurn(core, text, model, signal, show, search = null) {
                         success = true;
                     } catch (error) {
                         signal.throwIfAborted();
-                        output = String(error.message ?? error);
+                        output = messageOf(error);
                     }
                 }
                 signal.throwIfAborted();
                 actions.push(...step({ type: "tool_outcome", call_id: action.id, success, output, sources }));
-            } else {
+            } else if (action.type === "reply" || action.type === "failed" || action.type === "trace") {
                 show(action);
             }
         }
     } catch (error) {
         for (const action of step({ type: "abort", session: 1,
-            reason: signal.aborted ? "Turn stopped." : String(error.message ?? error) })) show(action);
+            reason: signal.aborted ? "Turn stopped." : messageOf(error) })) {
+            if (action.type === "failed" || action.type === "trace" || action.type === "reply") show(action);
+        }
     }
 }

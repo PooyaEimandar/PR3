@@ -531,13 +531,18 @@ pub fn run() {
     let context = {
         let mut context = context;
         context.config_mut().identifier = "ai.pooya.pr3.e2e".into();
-        // The fixture microphone and WebDriver operate in real time. Keep
-        // their timers running if WebKit backgrounds the test window. The
-        // page still observes document.hidden and withholds recovery codes.
-        #[cfg(target_os = "macos")]
         for window in &mut context.config_mut().app.windows {
-            window.background_throttling =
-                Some(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
+            // WebKit otherwise shares voice preferences across independent
+            // fixtures, even when their speech packs and data folders differ.
+            window.incognito = true;
+            #[cfg(target_os = "macos")]
+            {
+                // The fixture microphone and WebDriver operate in real time.
+                // Keep timers running in the background. The page still checks
+                // document.hidden before revealing recovery codes.
+                window.background_throttling =
+                    Some(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
+            }
         }
         context
     };

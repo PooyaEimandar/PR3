@@ -4,29 +4,60 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, extname } from "node:path";
-import { after, before, test } from "node:test";
+import { after, before, test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, type Browser, type Locator, type Page } from "playwright-core";
+import type { View } from "../web/contracts.ts";
+
+interface SearchRequest { query: string; include_domains?: string[] }
+interface Trace {
+    outcome: string;
+    model: string;
+    engine: string;
+    total_tokens: number;
+    result: string;
+    steps: { step_type: string; output?: unknown }[];
+}
+
+async function lastTrace(page: Page): Promise<Trace> {
+    const text = await page.locator("details pre").last().textContent();
+    assert.ok(text, "Expected a trace");
+    return JSON.parse(text);
+}
+
+async function bounds(locator: Locator) {
+    const rect = await locator.boundingBox();
+    assert.ok(rect, "Expected a visible element");
+    return rect;
+}
+
+function modelFile() {
+    const path = process.env.PR3_BROWSER_MODEL;
+    assert.ok(path);
+    return path;
+}
 
 const dist = new URL("../dist/", import.meta.url);
-const types = { ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css",
+const types: Record<string, string> = { ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css",
     ".png": "image/png", ".html": "text/html", ".json": "application/json" };
-let server, browser, url;
+let server: ReturnType<typeof createServer>, browser: Browser, url: string;
 
 before(async () => {
     // A subpath catches accidentally root-relative assets in a static embed.
     server = createServer(async (req, res) => {
-        const path = new URL(req.url, "http://localhost").pathname;
+        const path = new URL(req.url ?? "/", "http://localhost").pathname;
         if (!path.startsWith("/embed/")) return res.writeHead(404).end();
         const file = path.slice(7) || "index.html";
         try {
             const body = await readFile(new URL(file, dist));
-            res.writeHead(200, { "Content-Type": types[extname(file)] }).end(body);
-        } catch { res.writeHead(404).end(); }
+            return res.writeHead(200, { "Content-Type": types[extname(file)] ?? "application/octet-stream" }).end(body);
+        } catch { return res.writeHead(404).end(); }
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
-    url = "http://127.0.0.1:" + server.address().port + "/embed/";
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    url = "http://127.0.0.1:" + address.port + "/embed/";
     browser = await chromium.launch(process.env.CHROME_BIN
         ? { executablePath: process.env.CHROME_BIN } : { channel: "chrome" });
 });
@@ -36,7 +67,7 @@ after(async () => {
     server?.close();
 });
 
-async function open(t) {
+async function open(t: TestContext) {
     const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
     t.after(() => page.close());
     page.on("pageerror", error => t.diagnostic(error.message));
@@ -45,17 +76,17 @@ async function open(t) {
     return page;
 }
 
-async function submit(page, text) {
+async function submit(page: Page, text: string) {
     await page.getByLabel("Message", { exact: true }).fill(text);
     await page.getByRole("button", { name: "Send", exact: true }).click();
 }
 
-async function send(page, text) {
+async function send(page: Page, text: string) {
     await submit(page, text);
     await page.getByText("Ready", { exact: true }).waitFor({ timeout: 180000 });
 }
 
-async function openModels(page) {
+async function openModels(page: Page) {
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     await page.getByRole("button", { name: "Models", exact: true }).click();
 }
@@ -66,9 +97,9 @@ test("chat drafts grow, scroll at the limit, shrink and respect mobile Return", 
     await page.goto(url);
     await page.getByText("Ready", { exact: true }).waitFor();
     const draft = page.locator("#text");
-    const initial = await draft.boundingBox();
+    const initial = await bounds(draft);
     await draft.fill("Compare the margins in January and February and tell me why they changed.");
-    const wrapped = await draft.boundingBox();
+    const wrapped = await bounds(draft);
     assert.ok(wrapped.height > initial.height);
     assert.ok(wrapped.width > initial.width);
     await draft.press("End");
@@ -77,47 +108,47 @@ test("chat drafts grow, scroll at the limit, shrink and respect mobile Return", 
     assert.equal(await page.locator(".msg.user").count(), 0);
     await draft.fill("A".repeat(2000));
     assert.ok(await draft.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight <= 160));
-    const button = await page.locator("#send").boundingBox();
+    const button = await bounds(page.locator("#send"));
     assert.ok(button.y + button.height <= 450);
     assert.ok(button.x + button.width <= 360);
     await draft.fill("24 + 13");
-    assert.equal((await draft.boundingBox()).height, initial.height);
+    assert.equal((await bounds(draft)).height, initial.height);
     await page.locator("#send").click();
     await page.locator(".reply").filter({ hasText: "37" }).waitFor();
     assert.equal(await draft.inputValue(), "");
-    assert.equal((await draft.boundingBox()).width, initial.width);
+    assert.equal((await bounds(draft)).width, initial.width);
 });
 
 test("desktop composer supports newlines, composition and a single Enter submission", async t => {
     const page = await open(t);
     await page.setViewportSize({ width: 980, height: 720 });
     const draft = page.locator("#text");
-    const first = await draft.boundingBox();
+    const first = await bounds(draft);
     await draft.fill("11 +");
     await draft.press("Shift+Enter");
     await page.keyboard.insertText("5");
     assert.equal(await draft.inputValue(), "11 +\n5");
-    assert.ok((await draft.boundingBox()).height > first.height);
+    assert.ok((await bounds(draft)).height > first.height);
     await draft.dispatchEvent("keydown", { key: "Enter", isComposing: true });
     assert.equal(await draft.inputValue(), "11 +\n5");
     await draft.press("Enter");
     await page.locator(".reply").filter({ hasText: "16" }).waitFor();
     assert.equal(await page.locator(".msg.user").count(), 1);
-    assert.equal((await draft.boundingBox()).height, first.height);
+    assert.equal((await bounds(draft)).height, first.height);
 });
 
 test("a real browser runs the core, calculator, approval preview and turn traces", async t => {
     const page = await open(t);
     await send(page, "18 × (7 + 5)");
     await page.locator(".reply").filter({ hasText: "216" }).waitFor();
-    const trace = JSON.parse(await page.locator("details pre").last().textContent());
+    const trace = await lastTrace(page);
     assert.equal(trace.total_tokens, 0);
     assert.equal(trace.result, "216");
     assert.ok(trace.steps.some(s => s.step_type === "tool_call"));
     await send(page, "100000000000.25");
     assert.equal(await page.locator(".reply .content").last().textContent(), "100000000000");
     await send(page, "1e999");
-    assert.match(await page.locator(".error .content").last().textContent(), /too large/);
+    assert.match(await page.locator(".error .content").last().textContent() ?? "", /too large/);
     await page.getByRole("button", { name: "History" }).click();
     await page.getByRole("button", { name: "100000000000.25", exact: true }).click();
     assert.equal(await page.locator(".msg.user:focus .content").textContent(), "100000000000.25");
@@ -125,7 +156,7 @@ test("a real browser runs the core, calculator, approval preview and turn traces
     await page.getByRole("button", { name: "Clear chat" }).click();
     await send(page, "Preview sharing: The meeting starts at 10.");
     await page.locator(".held").filter({ hasText: "The meeting starts at 10." }).waitFor();
-    assert.match(await page.locator(".reply").last().textContent(), /stayed in this tab/);
+    assert.match(await page.locator(".reply").last().textContent() ?? "", /stayed in this tab/);
     assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
         .some(e => e.name.includes("/inference/"))), false);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
@@ -138,10 +169,10 @@ test("the privacy notice sits above the composer and stays dismissed on reload",
     const page = await open(t);
     const note = page.getByRole("complementary", { name: "Privacy note" });
     assert.equal(await note.locator("p").textContent(), "Clearing or reloading this tab erases chat and tool history.");
-    for (const [width, height] of [[390, 844], [1280, 800]]) {
+    for (const [width, height] of [[390, 844], [1280, 800]] as const) {
         await page.setViewportSize({ width, height });
-        const banner = await note.boundingBox();
-        const composer = await page.locator("#composer").boundingBox();
+        const banner = await bounds(note);
+        const composer = await bounds(page.locator("#composer"));
         assert.ok(banner.y + banner.height <= composer.y && composer.y + composer.height <= height);
         assert.ok(banner.y > height / 2 && banner.x >= 0 && banner.x + banner.width <= width);
     }
@@ -161,8 +192,8 @@ test("the privacy notice sits above the composer and stays dismissed on reload",
 
 test("stopping a tool and rejecting a bad model leave the next turn usable", async t => {
     const page = await open(t);
-    let resume;
-    const paused = new Promise(resolve => { resume = resolve; });
+    let resume!: () => void;
+    const paused = new Promise<void>(resolve => { resume = resolve; });
     await page.route("**/tools/worker.js*", async route => {
         await paused;
         await route.continue().catch(() => {});
@@ -186,13 +217,13 @@ test("a user-selected local GGUF answers a chat with real token usage", {
     skip: !process.env.PR3_BROWSER_MODEL, timeout: 240000,
 }, async t => {
     const page = await open(t);
-    const external = [];
+    const external: string[] = [];
     page.on("request", req => {
         if (/^https?:/.test(req.url()) && new URL(req.url()).origin !== new URL(url).origin) external.push(req.url());
     });
     await openModels(page);
-    await page.locator("#model-file").setInputFiles(process.env.PR3_BROWSER_MODEL);
-    await page.waitForFunction(() => /ready|failed/i.test(document.getElementById("model-status").textContent),
+    await page.locator("#model-file").setInputFiles(modelFile());
+    await page.waitForFunction(() => /ready|failed/i.test(document.getElementById("model-status")?.textContent ?? ""),
         null, { timeout: 120000 });
     assert.equal(await page.locator("#model-status").textContent(), "Model ready");
     await page.getByRole("button", { name: "Close settings" }).click();
@@ -200,15 +231,15 @@ test("a user-selected local GGUF answers a chat with real token usage", {
     await page.getByText(/too long for the model’s context window/).waitFor();
     assert.equal(await page.locator("details.trace").count(), 0);
     await send(page, "What is the capital of France? Answer in one word.");
-    const trace = JSON.parse(await page.locator("details pre").last().textContent());
+    const trace = await lastTrace(page);
     assert.equal(trace.outcome, "success", trace.result);
     assert.equal(trace.engine, "wllama");
-    assert.equal(trace.model, basename(process.env.PR3_BROWSER_MODEL));
+    assert.equal(trace.model, basename(modelFile()));
     assert.ok(trace.total_tokens > 0);
     assert.match(trace.result, /Paris/i);
     t.diagnostic(trace.result + " (" + trace.total_tokens + " total tokens)");
     await send(page, "Use the calculate tool with the expression 1234 * 5678. Report its result.");
-    const calculation = JSON.parse(await page.locator("details pre").last().textContent());
+    const calculation = await lastTrace(page);
     assert.equal(calculation.outcome, "success", calculation.result);
     assert.ok(calculation.steps.some(s => s.step_type === "tool_call" && JSON.stringify(s.output).includes("7006652")),
         "the selected model must propose a working calculator call");
@@ -216,12 +247,12 @@ test("a user-selected local GGUF answers a chat with real token usage", {
     // Each request fits alone, but their combined history exceeds the context.
     for (const color of ["blue", "green"]) {
         await send(page, "Answer only OK after reading these colors: " + (color + " red ").repeat(490));
-        const kept = JSON.parse(await page.locator("details pre").last().textContent());
+        const kept = await lastTrace(page);
         assert.equal(kept.outcome, "success", kept.result);
         assert.ok(kept.total_tokens > 900, "the turn exercised a substantial part of the context");
     }
     assert.deepEqual(external, []);
-    let searchQuery;
+    let searchQuery: SearchRequest | undefined;
     await page.route("https://api.tavily.com/search", route => {
         searchQuery = route.request().postDataJSON();
         return route.fulfill({ json: { results: [
@@ -232,13 +263,13 @@ test("a user-selected local GGUF answers a chat with real token usage", {
     await enableWeb(page, "example.org");
     const publicQuestion = "At what time does the first public harbor ferry leave according to the published timetable?";
     await send(page, publicQuestion);
-    assert.equal(searchQuery?.query, publicQuestion, await page.locator("#log .msg").last().textContent());
+    assert.equal(searchQuery?.query, publicQuestion, await page.locator("#log .msg").last().textContent() ?? "Missing search");
     assert.deepEqual(searchQuery.include_domains, ["example.org"]);
     const sources = page.getByRole("region", { name: "Web sources" });
     await sources.waitFor();
     assert.equal(await sources.locator("a").count(), 1);
     assert.equal(await sources.locator("a").getAttribute("href"), hit.url);
-    assert.match(await page.locator(".reply .content").last().textContent(), /0?7:35/);
+    assert.match(await page.locator(".reply .content").last().textContent() ?? "", /0?7:35/);
     await openModels(page);
     await page.getByRole("button", { name: "Unload model" }).click();
     await page.getByText("Model unloaded", { exact: true }).waitFor();
@@ -286,7 +317,7 @@ test("catalog downloads resume, verify before use, survive reload and delete", a
     assert.equal(await page.getByRole("button", { name: "Use", exact: true }).isVisible(), false);
 });
 
-async function enableWeb(page, domains) {
+async function enableWeb(page: Page, domains?: string) {
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     await page.getByRole("button", { name: "Web", exact: true }).click();
     await page.getByLabel("Tavily API key").fill("fixture-key");
@@ -309,14 +340,14 @@ const hit = { title: "Harbor timetable", url: "https://example.org/timetable",
 
 test("only enabled, locally routed public questions send the current text to search", async t => {
     const page = await open(t);
-    const queries = [];
+    const queries: SearchRequest[] = [];
     await page.route("https://api.tavily.com/search", async route => {
         const request = route.request();
         assert.equal(request.headers().authorization, "Bearer fixture-key");
         queries.push(request.postDataJSON());
         await route.fulfill({ json: { results: [hit] } });
     });
-    async function turn(text, publicQuestion) {
+    async function turn(text: string, publicQuestion: boolean) {
         return page.evaluate(async ({ text, publicQuestion }) => {
             const { openSession, runTurn } = await import("./host.js");
             const { searchForTurn } = await import("./search.js");
@@ -325,7 +356,7 @@ test("only enabled, locally routed public questions send the current text to sea
                 routeSearch: async () => ({ search: publicQuestion, info: { ...info } }),
                 infer: async () => ({ content: "Done.", tool_calls: [], info: { ...info } }),
             };
-            const actions = [];
+            const actions: View[] = [];
             const core = await openSession();
             try { await runTurn(core, text, model, new AbortController().signal, a => actions.push(a), searchForTurn(text)); }
             finally { core.free(); }
@@ -333,25 +364,25 @@ test("only enabled, locally routed public questions send the current text to sea
         }, { text, publicQuestion });
     }
     await turn("Is the harbor open?", true);
-    assert.deepEqual(queries, []);
+    assert.equal(queries.length, 0);
     await enableWeb(page);
     await turn("Edit this private note", false);
-    assert.deepEqual(queries, []);
+    assert.equal(queries.length, 0);
     const asked = "When does the first ferry depart?";
     const actions = await turn(asked, true);
     assert.deepEqual(queries.map(q => q.query), [asked]);
-    assert.equal(queries[0].include_domains, undefined);
-    assert.equal(actions.find(a => a.type === "sources").hits[0].excerpt, hit.raw_content);
+    assert.equal(queries[0]?.include_domains, undefined);
+    assert.equal(actions.find(a => a.type === "sources")?.hits[0]?.excerpt, hit.raw_content);
     assert.ok(!JSON.stringify(actions).includes("fixture-key"));
     await turn("Timetable? Sources only: EXAMPLE.org", true);
     await turn("Hours? Sources only: ferry.example.org", true);
-    assert.deepEqual(queries.at(-1).include_domains, ["ferry.example.org"]);
+    assert.deepEqual(queries.at(-1)?.include_domains, ["ferry.example.org"]);
     assert.equal(await page.locator("#research-websites").inputValue(), "ferry.example.org");
     await page.locator("#message-sources > summary").click();
     await page.locator("#chat-sources > summary").click();
     await page.getByLabel("Only these websites (optional)").fill("");
     const filtered = await turn(asked, true);
-    assert.deepEqual(queries.at(-1).include_domains, ["ferry.example.org"]);
+    assert.deepEqual(queries.at(-1)?.include_domains, ["ferry.example.org"]);
     assert.ok(filtered.some(a => a.type === "failed" && a.reason.includes("no readable source")));
     await page.getByLabel("Only these websites (optional)").fill("unrelated.org");
     await submit(page, asked);
@@ -377,7 +408,7 @@ for (const kind of ["prose", "timetable"]) {
     }, async t => {
         const page = await open(t);
         await openModels(page);
-        await page.locator("#model-file").setInputFiles(process.env.PR3_BROWSER_MODEL);
+        await page.locator("#model-file").setInputFiles(modelFile());
         await page.getByText("Model ready", { exact: true }).waitFor({ timeout: 120000 });
         await page.getByRole("button", { name: "Close settings" }).click();
         const query = "Research online: When does the morning ferry depart?";
@@ -388,7 +419,7 @@ for (const kind of ["prose", "timetable"]) {
                 "تغادر العبّارة صباحًا في السّاعة السابعة وخمس وثلاثين دقيقة، ويُنصح جميع المسافرين بالتواجد في الميناء قبل موعد المغادرة بنصف ساعةٍ على الأقل. ",
                 "港から島へ向かう最初のフェリーは毎朝七時三十五分に出発します。切符を事前に購入し、出港予定時刻の三十分前までに乗船手続きを済ませてください。"
             ];
-            const time = (h, n) => String((h + Math.floor(n / 4)) % 24).padStart(2, "0")
+            const time = (h: number, n: number) => String((h + Math.floor(n / 4)) % 24).padStart(2, "0")
                 + ":" + ["05", "20", "35", "50"][n % 4];
             const schedule = Array.from({ length: 65 }, (_, j) => time(7, j) + " – " + time(8, j)).join(" | ");
             const results = passages.map((content, i) => ({
@@ -401,7 +432,7 @@ for (const kind of ["prose", "timetable"]) {
         });
         await enableWeb(page, "example.org");
         await send(page, query);
-        const answer = JSON.parse(await page.locator("details pre").last().textContent());
+        const answer = await lastTrace(page);
         t.diagnostic(JSON.stringify({ query, resultCount, outcome: answer.outcome, result: answer.result }));
         assert.equal(resultCount, 3);
         assert.equal(answer.outcome, "success", answer.result);
@@ -420,7 +451,7 @@ for (const kind of ["prose", "timetable"]) {
 test("Photos to Excel reviews two screenshots and exports without network or a chat model", { timeout: 120000 }, async t => {
     const page = await open(t);
     await page.locator('#composer[data-photos-ready="true"]').waitFor();
-    const requests = [];
+    const requests: string[] = [];
     page.on("request", request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
     await page.context().setOffline(true);
     const photo = await readFile(new URL("../../../crate/pr3-photos/tests/portfolio.png", import.meta.url));
@@ -437,12 +468,12 @@ test("Photos to Excel reviews two screenshots and exports without network or a c
     assert.equal(await amount.inputValue(), "0.01234567");
     assert.equal(await page.locator("#photos tr.duplicate").count(), 6);
     await amount.click();
-    assert.match(await page.locator(".photo-source").textContent(), /Photo 1 .* B2/);
+    assert.match(await page.locator(".photo-source").textContent() ?? "", /Photo 1 .* B2/);
     for (const long of ["1".repeat(1025), "€".repeat(342)]) {
         await amount.fill(long);
         assert.equal(await amount.inputValue(), long);
         assert.equal(await page.locator("#export-photos").isDisabled(), true);
-        assert.match(await page.locator(".photo-actions").textContent(), /Cell B2/);
+        assert.match(await page.locator(".photo-actions").textContent() ?? "", /Cell B2/);
     }
     await amount.fill("001234567890123456789");
     assert.equal(await page.locator("#export-photos").isEnabled(), true);
@@ -455,7 +486,7 @@ test("Photos to Excel reviews two screenshots and exports without network or a c
     const file = await pending;
     assert.equal(file.suggestedFilename(), "PR3 Photos.xlsx");
     const bytes = await readFile(await file.path());
-    assert.match(await page.locator("#photos [role=alert]").textContent(), /Photo 3 skipped/);
+    assert.match(await page.locator("#photos [role=alert]").textContent() ?? "", /Photo 3 skipped/);
     assert.equal(bytes.readUInt32LE(), 0x04034b50);
     assert.ok(bytes.includes("001234567890123456789"));
     assert.ok(bytes.includes("=1+1"));
@@ -477,7 +508,7 @@ test("Photos to Excel reviews two screenshots and exports without network or a c
     assert.equal(await page.locator("#photos").isVisible(), false);
     assert.equal(await page.locator("#research-online").isDisabled(), true);
     await submit(page, "convertt");
-    assert.match(await page.locator("#photo-hint").textContent(), /Nothing sent/);
+    assert.match(await page.locator("#photo-hint").textContent() ?? "", /Nothing sent/);
     assert.equal(await page.locator("#text").inputValue(), "convertt");
     await page.setViewportSize({ width: 360, height: 740 });
     await submit(page, "Convert these pictures to Excel");
@@ -496,7 +527,7 @@ test("a blocked OCR worker leaves the composer usable and never sends a photo to
     await page.addInitScript(() => {
         const WorkerBase = window.Worker;
         window.Worker = class extends WorkerBase {
-            constructor(url, options) {
+            constructor(url: string | URL, options?: WorkerOptions) {
                 if (String(url).endsWith("/photo-worker.js")) throw new Error("Worker blocked");
                 super(url, options);
             }
@@ -518,7 +549,7 @@ test("a blocked OCR worker leaves the composer usable and never sends a photo to
 test("workbooks answer inline through the composer and export the selected file offline", { timeout: 90000 }, async t => {
     const page = await open(t);
     await page.locator('#composer[data-photos-ready="true"]').waitFor();
-    const requests = [];
+    const requests: string[] = [];
     page.on("request", r => { if (/^https?:/.test(r.url())) requests.push(r.url()); });
     await page.context().setOffline(true);
     await page.locator("#message-sources > summary").click();
@@ -531,13 +562,13 @@ test("workbooks answer inline through the composer and export the selected file 
     await submit(page, "Total revenue by region");
     const report = page.locator("#log .workbook-turn:last-child article");
     const sheet = page.locator("#workbook-attachment select");
-    const ask = async question => {
+    const ask = async (question: string) => {
         await submit(page, question);
         await report.locator("h3").waitFor();
-        assert.match(await page.locator("#log .workbook-question").last().textContent(), new RegExp(question.replace("?", "")));
+        assert.match(await page.locator("#log .workbook-question").last().textContent() ?? "", new RegExp(question.replace("?", "")));
     };
     await report.getByText(/502\.7/).waitFor();
-    assert.match(await report.textContent(), /240\.2/);
+    assert.match(await report.textContent() ?? "", /240\.2/);
     const columns = report.locator(".workbook-fields");
     assert.equal(await columns.locator("p").first().isVisible(), false);
     await columns.locator("summary").click();
@@ -547,16 +578,16 @@ test("workbooks answer inline through the composer and export the selected file 
     assert.ok(await page.locator("#log").evaluate(el => el.scrollWidth <= el.clientWidth + 1));
     assert.equal(await page.locator("dialog[open]").count(), 0);
     await ask("What is the average?");
-    assert.match(await report.textContent(), /125\.675/);
+    assert.match(await report.textContent() ?? "", /125\.675/);
     await ask("Is it correct?");
-    assert.match(await report.textContent(), /B4, E4, I4/);
+    assert.match(await report.textContent() ?? "", /B4, E4, I4/);
     await ask("where is the issue?");
-    assert.match(await report.textContent(), /Rows 2, 5/);
-    assert.doesNotMatch(await report.textContent(), /Check the question/);
+    assert.match(await report.textContent() ?? "", /Rows 2, 5/);
+    assert.doesNotMatch(await report.textContent() ?? "", /Check the question/);
     await ask("find duplicate rows");
-    assert.match(await report.textContent(), /1 extra copy/);
+    assert.match(await report.textContent() ?? "", /1 extra copy/);
     await ask("compare revenue across sheets");
-    assert.match(await report.textContent(), /103/);
+    assert.match(await report.textContent() ?? "", /103/);
     const downloading = page.waitForEvent("download");
     await report.getByRole("button", { name: "Export report" }).click();
     const download = await downloading;
@@ -566,16 +597,16 @@ test("workbooks answer inline through the composer and export the selected file 
     assert.ok(!bytes.includes("<f>"));
     await ask("Set A2 to February");
     assert.equal(await sheet.inputValue(), "January");
-    assert.match(await page.locator("#log .workbook-draft").textContent(), /January!A2/);
+    assert.match(await page.locator("#log .workbook-draft").textContent() ?? "", /January!A2/);
     await ask("Set E4 to 10.25");
     await ask("Set B3 to 5");
     const draft = page.locator("#log .workbook-draft");
-    assert.match(await draft.textContent(), /January!E4/);
+    assert.match(await draft.textContent() ?? "", /January!E4/);
     await ask("Set B3 to 2.5");
-    assert.doesNotMatch(await draft.textContent(), /January!B3/);
+    assert.doesNotMatch(await draft.textContent() ?? "", /January!B3/);
     await ask("Set B3 to 6");
     await draft.getByRole("button", { name: "Remove" }).last().click();
-    assert.doesNotMatch(await draft.textContent(), /January!B3/);
+    assert.doesNotMatch(await draft.textContent() ?? "", /January!B3/);
     const copyDownload = page.waitForEvent("download");
     assert.equal(await page.getByRole("button", {name: "Export report"}).count(), 0);
     await submit(page, "Export the revised file");
@@ -585,10 +616,10 @@ test("workbooks answer inline through the composer and export the selected file 
     await sheet.selectOption("February");
     await report.getByText(/1 data row/).waitFor();
     await ask("show rows");
-    assert.match(await report.textContent(), /SOL/);
+    assert.match(await report.textContent() ?? "", /SOL/);
     await page.getByRole("button", {name: "Remove workbook trades.xlsx"}).click();
     assert.equal(await page.locator("#log .workbook-draft").count(), 0);
-    assert.match(await page.locator("#log").textContent(), /502\.7/);
+    assert.match(await page.locator("#log").textContent() ?? "", /502\.7/);
     assert.equal(await page.locator("#workbook-attachment button").count(), 0);
     await page.locator("#attachment-picker").setInputFiles({
         name: "edited.xlsx", mimeType: "application/octet-stream", buffer: await readFile(copyPath),
@@ -596,11 +627,11 @@ test("workbooks answer inline through the composer and export the selected file 
     await submit(page, "Show E4");
     await report.getByText(/E4 · Cost · 10.25/).waitFor();
     await ask("Show A2");
-    assert.match(await report.textContent(), /A2 · Asset · February/);
+    assert.match(await report.textContent() ?? "", /A2 · Asset · February/);
     await sheet.selectOption("February");
     await report.getByText(/1 data row/).waitFor();
     await ask("Show A2");
-    assert.match(await report.textContent(), /A2 · Asset · SOL/);
+    assert.match(await report.textContent() ?? "", /A2 · Asset · SOL/);
     assert.equal(await sheet.locator("option").count(), 2);
     assert.equal(await page.locator("#log .workbook-question").count(), await page.locator("#log .workbook-turn").count());
     assert.deepEqual(requests, []);
@@ -609,7 +640,7 @@ test("workbooks answer inline through the composer and export the selected file 
 test("review then fix and export produces the original worksheet with calculated cells on mobile", async t => {
     const page = await open(t);
     await page.locator('#composer[data-photos-ready="true"]').waitFor();
-    const requests = [];
+    const requests: string[] = [];
     page.on("request", request => { if (/^https?:/.test(request.url())) requests.push(request.url()); });
     await page.context().setOffline(true);
     const picker = page.locator("#attachment-picker");
@@ -631,7 +662,7 @@ test("review then fix and export produces the original worksheet with calculated
     await picker.setInputFiles({ name: "result.xlsx", mimeType: "application/octet-stream", buffer: await readFile(await copy.path()) });
     await submit(page, "Show G9");
     await latest.getByText(/G9 · Available · 50/).waitFor();
-    assert.match(await latest.textContent(), /=F9\+E9/);
+    assert.match(await latest.textContent() ?? "", /=F9\+E9/);
     await submit(page, "Fix it and export the revised file");
     await latest.getByText(/exact replacement/).waitFor();
     assert.equal(await page.locator("#log .workbook-draft button").count(), 0);
@@ -662,8 +693,8 @@ test("a pending manual edit cannot hide the reviewed repairs on export", async t
     await picker.setInputFiles({name:"new.xlsx", mimeType:"application/octet-stream", buffer:await readFile(await result.path())});
     await submit(page, "Show G9");
     await latest.locator("h3").waitFor();
-    assert.match(await latest.textContent(), /G9 · Available · 55/);
-    assert.match(await latest.textContent(), /=F9\+E9/);
+    assert.match(await latest.textContent() ?? "", /G9 · Available · 55/);
+    assert.match(await latest.textContent() ?? "", /=F9\+E9/);
 });
 
 test("a second review cannot silently restore a declined formula on export", async t => {
@@ -687,7 +718,7 @@ test("a second review cannot silently restore a declined formula on export", asy
     await picker.setInputFiles({name: "result.xlsx", mimeType: "application/octet-stream", buffer: await readFile(await copy.path())});
     await submit(page, "Find issues");
     await latest.getByText("=C3+E3", {exact: true}).waitFor();
-    assert.doesNotMatch(await latest.textContent(), /=F9\+E9/);
+    assert.doesNotMatch(await latest.textContent() ?? "", /=F9\+E9/);
 });
 
 test("corrupt Excel data fails locally and leaves the next selection usable", async t => {
@@ -708,7 +739,7 @@ test("corrupt Excel data fails locally and leaves the next selection usable", as
     await page.locator("#attachment-picker").setInputFiles(
         fileURLToPath(new URL("../../../crate/pr3-workbook/tests/trades.xlsx", import.meta.url)));
     await page.getByRole("button", { name: "Remove workbook trades.xlsx" }).click();
-    assert.match(await page.locator("#log").textContent(), /unencrypted/);
+    assert.match(await page.locator("#log").textContent() ?? "", /unencrypted/);
     assert.equal(await page.locator("#research-online").isDisabled(), false);
 });
 
@@ -717,10 +748,10 @@ test("the offline chat model can discuss the attached workbook in its own conver
 }, async t => {
     const page = await open(t);
     await openModels(page);
-    await page.locator("#model-file").setInputFiles(process.env.PR3_BROWSER_MODEL);
+    await page.locator("#model-file").setInputFiles(modelFile());
     await page.getByText("Model ready", { exact: true }).waitFor({ timeout: 90000 });
     await page.getByRole("button", { name: "Close settings" }).click();
-    const requests = [];
+    const requests: string[] = [];
     page.on("request", r => { if (/^https?:/.test(r.url())) requests.push(r.url()); });
     await page.context().setOffline(true);
     await page.locator("#attachment-picker").setInputFiles(
@@ -728,10 +759,10 @@ test("the offline chat model can discuss the attached workbook in its own conver
     await submit(page, "Which asset appears in A2? Only give me the asset name.");
     const reply = page.locator("#log .workbook-turn:last-child .workbook-reply");
     await reply.waitFor({timeout: 90000});
-    assert.match(await reply.textContent(), /BTC/i);
+    assert.match(await reply.textContent() ?? "", /BTC/i);
     await submit(page, "Could you explain what you just found in one sentence?");
     await reply.waitFor({timeout: 90000});
-    assert.ok((await reply.textContent()).length);
+    assert.ok((await reply.textContent())?.length);
     assert.equal(await page.locator("#log .workbook-turn").count(), 2);
     assert.deepEqual(requests, []);
 });

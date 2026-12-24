@@ -1,9 +1,8 @@
 // Shared by Tauri and the static browser build. Nothing in this dialog enters
 // chat, the model, the document index or sync. Only Export hands off a file.
-export type PhotoCell = { text: string; x: number; y: number; width: number; height: number };
-export type Grid = PhotoCell[][];
-export type PhotoRow = { photo: number; cells: string[] };
-type Pixels = { gray: Uint8Array; width: number; height: number };
+import type { Grid, PhotoCell, PhotoRow, Pixels } from "./attachment-types.ts";
+export type { Grid, PhotoCell, PhotoRow } from "./attachment-types.ts";
+
 type SheetRow = { photo: number; cells: PhotoCell[] };
 type Adapter = {
   scan: (image: Pixels, signal: AbortSignal) => Promise<Grid>;

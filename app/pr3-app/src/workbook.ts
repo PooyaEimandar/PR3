@@ -1,24 +1,8 @@
 // Shared by native and browser hosts. Spreadsheet text is untrusted data.
 // Render directly in the log. Never send workbook turns to chat, search or sync.
-export interface WorkbookAnswer {
-  sheet: string;
-  sheets: string[];
-  row_count: number;
-  columns: string[];
-  title: string;
-  summary: string;
-  headers: string[];
-  rows: string[][];
-  notes: string[];
-  metric: string | null;
-  chart: number | null;
-  reply?: string;
-  edits?: Edit[];
-  unchanged?: string[];
-}
-type Edit = { sheet: string; cell: string; before: string; value: string; formula?: boolean };
-type Exchange = { question: string; answer: string };
-type Question = { question: string; sheet: string | null; metric: string | null; history: Exchange[] };
+import type { Edit, Exchange, Question, WorkbookAnswer } from "./attachment-types.ts";
+export type { WorkbookAnswer } from "./attachment-types.ts";
+
 type Adapter = {
   message: (kind: "user" | "assistant", text: string) => HTMLElement;
   analyze: (file: File, query: Question, signal: AbortSignal) => Promise<WorkbookAnswer>;

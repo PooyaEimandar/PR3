@@ -19,7 +19,9 @@ cargo run --locked --release --no-default-features --features wasmtime -- target
 To verify the browser embed, serve the same file and the worker on loopback
 
 ```sh
-cp index.html web-worker.js target/web/
+npm --prefix ../../app/pr3-app ci
+npm --prefix ../../app/pr3-app run build:wasm
+cp index.html target/web/
 python3 -m http.server --bind 127.0.0.1 --directory target/web 8000
 ```
 

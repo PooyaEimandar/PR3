@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": "../..",
+    "lib": ["es2024", "esnext.disposable", "dom", "dom.iterable"],
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "types": [
@@ -18,6 +19,9 @@
   },
   "include": [
     "test/**/*.ts",
+    "../../script/check-typescript.mts",
+    "../../crate/pr3-tool/test/wasm-browser.mts",
+    "../../crate/pr3-tool/package-tools.mts",
     "src/tauri.d.ts"
   ]
 }

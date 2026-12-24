@@ -1,12 +1,12 @@
-const byId = id => document.getElementById(id);
+import { byId } from "./elements.ts";
 const settings = byId("settings");
 const history = byId("tasks");
 const log = byId("log");
-const messageSources = byId("message-sources");
-let settingsTrigger = byId("settings-button");
+const messageSources = byId("message-sources", HTMLDetailsElement);
+const settingsTrigger = byId("settings-button");
 
-function settingsPane(name) {
-    for (const pane of settings.querySelectorAll(".pane")) pane.hidden = pane.id !== name;
+function settingsPane(name?: string) {
+    for (const pane of settings.querySelectorAll<HTMLElement>(".pane")) pane.hidden = pane.id !== name;
     byId("settings-home").hidden = Boolean(name);
     byId("settings-back").hidden = !name;
     byId("settings-heading").hidden = Boolean(name);
@@ -16,31 +16,30 @@ function settingsPane(name) {
 
 function closeSettings(restoreFocus = true) {
     settings.hidden = true;
-    byId("settings-button").setAttribute("aria-expanded", "false");
+    settingsTrigger.setAttribute("aria-expanded", "false");
     if (restoreFocus) settingsTrigger.focus();
 }
 
-function openSettings(trigger, pane) {
+function openSettings() {
     messageSources.open = false;
-    settingsTrigger = trigger;
-    settingsPane(pane);
+    settingsPane();
     settings.hidden = false;
-    byId("settings-button").setAttribute("aria-expanded", "true");
-    (pane ? byId("settings-back") : settings.querySelector("[data-tab]")).focus();
+    settingsTrigger.setAttribute("aria-expanded", "true");
+    settings.querySelector<HTMLElement>("[data-tab]")?.focus();
 }
 
-byId("settings-button").onclick = event => {
-    if (settings.hidden) openSettings(event.currentTarget);
+settingsTrigger.onclick = () => {
+    if (settings.hidden) openSettings();
     else closeSettings();
 };
-byId("attach-file").onclick = () => byId("attachment-picker").click();
+byId("attach-file", HTMLButtonElement).onclick = () => byId("attachment-picker", HTMLInputElement).click();
 byId("settings-close").onclick = () => closeSettings();
 byId("settings-back").onclick = () => {
-    const row = settings.querySelector('[data-tab="' + settings.querySelector(".pane:not([hidden])").id + '"]');
-    settingsPane(null);
-    row.focus();
+    const row = settings.querySelector<HTMLElement>('[data-tab="' + settings.querySelector(".pane:not([hidden])")?.id + '"]');
+    settingsPane();
+    row?.focus();
 };
-for (const row of settings.querySelectorAll("[data-tab]")) {
+for (const row of settings.querySelectorAll<HTMLElement>("[data-tab]")) {
     row.onclick = () => { settingsPane(row.dataset.tab); byId("settings-back").focus(); };
 }
 
@@ -57,7 +56,7 @@ byId("tasks-button").onclick = () => {
     if (!history.hidden) { closeHistory(); return; }
     const list = byId("history-list");
     list.replaceChildren();
-    const messages = log.querySelectorAll(".msg.user");
+    const messages = log.querySelectorAll<HTMLElement>(".msg.user");
     if (!messages.length) {
         const empty = document.createElement("p");
         empty.className = "empty";
@@ -68,7 +67,7 @@ byId("tasks-button").onclick = () => {
         const row = document.createElement("button");
         row.type = "button";
         row.className = "history-row";
-        row.textContent = message.querySelector(".content").textContent;
+        row.textContent = message.querySelector(".content")?.textContent ?? "";
         row.setAttribute("aria-label", row.textContent);
         row.onclick = () => {
             closeHistory();
@@ -84,25 +83,25 @@ byId("tasks-button").onclick = () => {
 };
 
 document.addEventListener("click", ({ target }) => {
-    if (!settings.hidden && !settings.contains(target) && !settingsTrigger.contains(target)
-        && !byId("settings-button").contains(target)) closeSettings(false);
+    if (!(target instanceof Node)) return;
+    if (!settings.hidden && !settings.contains(target) && !settingsTrigger.contains(target)) closeSettings(false);
     if (messageSources.open && !messageSources.contains(target)) messageSources.open = false;
 });
 document.addEventListener("keydown", event => {
     if (event.key !== "Escape") return;
     if (!settings.hidden) closeSettings();
-    else if (messageSources.open) { messageSources.open = false; messageSources.querySelector("summary").focus(); }
+    else if (messageSources.open) { messageSources.open = false; messageSources.querySelector("summary")?.focus(); }
     else if (!history.hidden) { closeHistory(); byId("tasks-button").focus(); }
 });
 
 const appearance = matchMedia("(prefers-color-scheme: dark)");
-const themes = Array.from(document.querySelectorAll("input[name=theme]"));
+const themes = Array.from(document.querySelectorAll<HTMLInputElement>("input[name=theme]"));
 try {
     const saved = themes.find(radio => radio.value === localStorage.getItem("pr3.theme"));
     if (saved) saved.checked = true;
 } catch { /* System appearance is available even with storage disabled. */ }
 function applyTheme() {
-    const choice = themes.find(radio => radio.checked).value;
+    const choice = themes.find(radio => radio.checked)?.value ?? "system";
     document.documentElement.dataset.palette = choice === "dark" || (choice === "system" && appearance.matches)
         ? "dark" : "white";
 }
@@ -119,6 +118,6 @@ catch { notice.hidden = false; }
 byId("privacy-close").onclick = () => {
     notice.hidden = true;
     try { sessionStorage.setItem("pr3.privacyDismissed", "1"); } catch { /* Dismiss for this page. */ }
-    const next = history.hidden ? byId("attach-file") : byId("tasks-button");
+    const next = history.hidden ? byId("attach-file", HTMLButtonElement) : byId("tasks-button");
     next.focus({ preventScroll: true });
 };

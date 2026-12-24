@@ -61,3 +61,6 @@ node_modules/
 bench/documents/result/
 bench/offline/result/
 bench/research/result/
+
+# Standalone browser tool compiled by tsc.
+/crate/pr3-tool/wasm/dist/

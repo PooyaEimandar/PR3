@@ -38,7 +38,7 @@ async function check() {
     const changed = await import("/changed/index.js");
     await rejects(changed.runWasmTool("calculate", args), () => true);
     if (await runWasmTool("calculate", args) !== "4") throw Error("Failed after cancellation");
-    const { verifyRoute } = await import("/maze/oracle.mjs");
+    const { verifyRoute } = await import("/maze/oracle.js");
     const map = (await (await fetch("/maze/map.txt")).text()).trimEnd();
     const maze = new Worker("/maze/worker.js", { type: "module" });
     try {

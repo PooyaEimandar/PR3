@@ -76,7 +76,9 @@ llama.cpp's CMake step does not reconfigure an existing build. After changing a 
 
 The Android library is linked for 16 KB memory pages (`-z max-page-size=16384`, in `app/pr3-app/src-tauri/build.rs`), which Google Play requires and without which Android warns on opening the app that it is not 16 KB-compatible; CI checks every library in the APK.
 
-Author frontend code and Node test runners only in TypeScript. The webview source lives in `app/pr3-app/src`, and the active tests live in `app/pr3-app/test`. `npm run check` strictly type-checks both, including the archived email fixture. Use Node 24 or newer for the test runners; `npm test` and `npm run test:e2e` type-check before running the `.test.ts` files through Node's native type stripping. The test configuration skips dependency declaration checking because WebdriverIO's declarations overlap the DOM library; all project test source remains checked in strict mode.
+Write frontend code, workers and Node scripts in TypeScript. Run `node script/check-typescript.mts` to check tracked and new files. CI rejects handwritten `.js`, `.mjs`, `.cjs` and `.jsx` files. The three generated Wasm integrity modules are verified separately with `python3 script/build-wasm-tool.py --check`.
+
+The webview source lives in `app/pr3-app/src`, and the active tests live in `app/pr3-app/test`. `npm run check` strictly type-checks both, including the archived email fixture. Use Node 24 or newer for the test runners; `npm test` and `npm run test:e2e` type-check before running the `.test.ts` files through Node's native type stripping. The test configuration skips dependency declaration checking because WebdriverIO's declarations overlap the DOM library; all project test source remains checked in strict mode.
 
 The Tauri CLI compiles the frontend into `ui/main.js` before each build, and `cargo tauri dev` recompiles it as you edit. Source imports use `.ts`; the compiler rewrites them to `.js` for the webview. Generated JavaScript is ignored by Git and should never be edited by hand. The source keeps to types a compiler can simply erase, with no enums, namespaces or parameter properties.
 
@@ -326,6 +328,8 @@ npm run build
 npm start
 ```
 
+Both `npm run check` and `npm run build` generate bindings from the locked Rust build and strictly type-check the app, workers and test runner. The browser and worker projects use separate DOM and Web Worker library definitions. Only the build emits the deployable site.
+
 Open [the local workspace](http://127.0.0.1:8080/). In **Settings → Models**, select a model, choose **Download**, then **Use**. Qwen3 0.6B is the smallest download at 639 MB. PR3 fetches the same revision-pinned GGUF files used by desktop and Android, verifies the catalog SHA-256, and saves them in the browser's private storage for this site. Interrupted downloads can resume. The selected download reloads automatically on your next visit. To remove it, choose **Unload model**, then **Delete**. **Choose GGUF file** opens a model you already have. The single-threaded Wasm engine needs room for the weights and working memory. The catalog picker omits files of 4 GiB or larger, and available device memory can limit smaller models too. [Shared model catalog](../config/pr3.toml).
 
 Chat runs on-device. To enable search, enter a Tavily API key in **Settings → Web**, open the globe beside the composer, and switch on **Web**. As on Android, the local model decides whether a message asks for public information. When it does, the browser sends the current message to Tavily. To limit a search, open **Sources** in the globe menu and enter up to four domains. Their subdomains are included. The restriction can be narrowed within this chat and resets when you clear it. PR3 shows the source links and passages and gives the passages to the local model for its answer. Chat history and tool traces stay in the tab. Clearing the chat turns Web off. Reloading also clears the API key.
@@ -338,7 +342,7 @@ Run `npm test` after the build with Chrome installed. Set `CHROME_BIN` to select
 
 ## Portable Wasm tools
 
-Native PR3 routes its built-in `calculate` call through Wasmi. The browser embed exposes the same tool as an ES module, independent of the Tauri UI. Deploy `index.js`, `worker.js`, `integrity.js` and `calculate.wasm` from [the browser package](../crate/pr3-tool/wasm/) together under one same-origin URL. For files served under `/pr3-tools/`, import the browser entry point directly.
+Native PR3 routes its built-in `calculate` call through Wasmi. The browser embed exposes the same tool as an ES module, independent of the Tauri UI. After installing the native UI dependencies, run `npm --prefix app/pr3-app run build:wasm` from the repository root. Deploy the contents of `crate/pr3-tool/wasm/dist/` together under one same-origin URL, preserving the `particles/` subdirectory. For files served under `/pr3-tools/`, import the browser entry point directly.
 
 ```js
 import { runWasmTool } from "/pr3-tools/index.js";
@@ -387,7 +391,7 @@ python3 script/build-wasm-tool.py --check
 cargo test --locked -p pr3-app --lib wasm_calculator_replays_browser_cases_through_the_native_host
 npm --prefix app/pr3-app ci
 npm --prefix app/pr3-app run build
-node --test crate/pr3-tool/test/wasm-browser.mjs
+npm --prefix app/pr3-app run test:wasm
 ```
 
 The browser test uses an installed Chrome with a temporary profile and a loopback fixture server. Set `CHROME_BIN` for a custom Chrome executable. [Runtime decision](adr/004-wasm-tool-runtime.md)
