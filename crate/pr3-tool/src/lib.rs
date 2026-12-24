@@ -73,6 +73,17 @@ pub trait Tool: Send + Sync {
     fn run_with_sources(&self, arguments: &Map<String, Value>, ctx: &ToolContext) -> ToolOutput {
         self.run(arguments, ctx).into()
     }
+
+    /// Only a tool with a safe cancellation point may abandon work. By
+    /// default the host still receives the actual outcome of every action.
+    fn run_cancellable(
+        &self,
+        arguments: &Map<String, Value>,
+        ctx: &ToolContext,
+        _stop: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> ToolOutput {
+        self.run_with_sources(arguments, ctx)
+    }
 }
 
 /// The tools every PR3 host offers.

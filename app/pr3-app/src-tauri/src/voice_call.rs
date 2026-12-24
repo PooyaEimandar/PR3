@@ -17,7 +17,7 @@
 //! (`AndroidSpeaker`). A recorder with echo cancellation supports interruptions.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,7 @@ use pr3_speech::{
     Call, CallEvent, Microphone, Reply, SPOKEN_RATE, Said, Speaker, SpeechError, Talker,
 };
 use pr3_tool::research::SearchHit;
+use pr3_tool::web::Pending;
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
@@ -1027,6 +1028,11 @@ struct ChatWriter {
     writing: Mutex<()>,
 }
 
+/// Apply the same deterministic limits when scoped research skips speech inference.
+pub(crate) fn local_only(text: &str) -> bool {
+    Lookup::plan(text, Need::Answer) == Lookup::Local
+}
+
 pub(crate) struct SpokenTurn {
     pub(crate) call: Option<(std::sync::Weak<()>, Arc<AtomicBool>)>,
     context: Arc<VoiceContext>,
@@ -1061,7 +1067,7 @@ impl SpokenTurn {
         self,
         heard: &str,
         web: bool,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
     ) -> Result<(Option<String>, bool), String> {
         self.context
             .prepare(&self.before, heard, self.need, web, stop)
@@ -1101,7 +1107,7 @@ struct VoiceContext {
     thread: Vec<String>,
     // Reuse the connection pool within this call. The client reads the Web
     // switch, provider selection and key again for every actual lookup.
-    client: std::sync::OnceLock<crate::web::Search>,
+    client: std::sync::OnceLock<Arc<crate::web::Search>>,
     last_search: Mutex<Option<SearchTurn>>,
 }
 
@@ -1113,7 +1119,7 @@ struct SearchTurn {
     topic: (String, String),
     provider: &'static str,
     lookup: Lookup,
-    result: mpsc::Receiver<SearchResult>,
+    result: Pending<SearchResult>,
 }
 
 impl SearchTurn {
@@ -1124,15 +1130,8 @@ impl SearchTurn {
                 .is_some_and(|(heard, answer)| heard == &self.topic.0 && answer.is_empty())
     }
 
-    fn finish(&self, stop: &AtomicBool) -> SearchResult {
-        while !stop.load(Ordering::Acquire) {
-            match self.result.recv_timeout(Duration::from_millis(50)) {
-                Ok(result) => return result,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        Err(SEARCH_FAILED)
+    fn finish(&mut self, stop: &AtomicBool) -> SearchResult {
+        self.result.wait(stop).map_err(|_| SEARCH_FAILED)?.clone()
     }
 }
 
@@ -1153,29 +1152,27 @@ fn public_query(
     before: &[(String, String)],
     heard: &str,
 ) -> String {
-    let topic =
-        previous.filter(|(utterance, _)| before.last().is_some_and(|(last, _)| last == utterance));
-    let query = search_words(topic.map(|(_, query)| query.as_str()), heard);
-    if query != heard {
-        return query;
-    }
-    if let Some((_, query)) = topic
-        && (intent == Intent::FollowUp
-            || matches!(
-                heard
-                    .trim_end_matches(['.', '?', '!'])
-                    .to_lowercase()
-                    .as_str(),
-                "look it up"
-                    | "check online"
-                    | "search online"
-                    | "search the web"
-                    | "check that online"
-            ))
-    {
+    let Some((_, query)) =
+        previous.filter(|(utterance, _)| before.last().is_some_and(|(last, _)| last == utterance))
+    else {
+        return heard.to_owned();
+    };
+    if matches!(
+        heard
+            .trim()
+            .trim_end_matches(['.', '?', '!'])
+            .to_lowercase()
+            .as_str(),
+        "look it up" | "check online" | "search online" | "search the web" | "check that online"
+    ) {
         return query.clone();
     }
-    query
+    // Follow-ups can change the location, time or subject. Preserve the
+    // caller's exact words and re-check the combined query before sending.
+    if intent == Intent::FollowUp {
+        return format!("{query} {heard}");
+    }
+    search_words(Some(query), heard)
 }
 
 impl VoiceContext {
@@ -1190,7 +1187,7 @@ impl VoiceContext {
     }
 
     /// Check the web setting and selected provider before any network request.
-    fn provider(&self) -> Result<(&crate::web::Search, &'static str), &'static str> {
+    fn provider(&self) -> Result<(&Arc<crate::web::Search>, &'static str), &'static str> {
         let web = self.app.try_state::<crate::web::Web>().ok_or(OFF)?;
         if !web.info().on {
             return Err(OFF);
@@ -1213,7 +1210,10 @@ impl VoiceContext {
             }
             provider.name()
         };
-        Ok((self.client.get_or_init(|| web.search(library)), provider))
+        Ok((
+            self.client.get_or_init(|| Arc::new(web.search(library))),
+            provider,
+        ))
     }
 }
 
@@ -1373,13 +1373,13 @@ impl VoiceContext {
         heard: &str,
         need: Need,
         web: bool,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
     ) -> Result<(Option<String>, bool), String> {
         let host = self.app.state::<Host>();
         let backend = host.backend();
         let now = crate::host::now();
         let memory = self.app.try_state::<crate::memory::MemoryHandle>();
-        let previous = lock(&self.last_search).take();
+        let mut previous = lock(&self.last_search).take();
         if let Some(letters) = conversation::spelling(heard) {
             let question =
                 conversation::confirm_spelling(&*backend, &self.language, &letters, before, stop);
@@ -1425,15 +1425,13 @@ impl VoiceContext {
         if stop.load(Ordering::Acquire) {
             return Ok((None, false));
         }
-        let resume = previous
-            .as_ref()
-            .filter(|turn| route == WebRoute::Acknowledgment && turn.interrupted(before, status));
+        let mut resume = previous
+            .take_if(|turn| route == WebRoute::Acknowledgment && turn.interrupted(before, status));
         let intent = if need == Need::Clarify {
             Intent::Unclear
-        } else if matches!(
-            route,
-            WebRoute::Capability | WebRoute::Acknowledgment | WebRoute::Conditions
-        ) {
+        } else if matches!(route, WebRoute::Capability | WebRoute::Acknowledgment)
+            || (route == WebRoute::Conditions && previous.is_none())
+        {
             Intent::Standalone
         } else {
             conversation::classify(&*backend, before, heard, stop)
@@ -1443,15 +1441,17 @@ impl VoiceContext {
         let mut live = false;
         let mut question = heard;
         let mut context = before;
-        let result = if let Some(turn) = resume {
+        let result = if let Some(turn) = &mut resume {
+            let result = turn.finish(stop);
             question = &turn.topic.0;
             context = &before[..before.len() - 1];
-            Some((turn.lookup, turn.finish(stop)))
+            Some((turn.lookup, result))
         } else {
-            let last = previous.as_ref().filter(|turn| {
-                status == Ok(turn.provider) && matches!(turn.result.try_recv(), Ok(Ok(_)))
+            let last = previous.as_mut().and_then(|turn| {
+                (status == Ok(turn.provider) && matches!(turn.result.ready(), Some(Ok(_))))
+                    .then_some(&turn.topic)
             });
-            let query = public_query(intent, last.map(|turn| &turn.topic), before, heard);
+            let query = public_query(intent, last, before, heard);
             let route = if query != heard
                 && !matches!(route, WebRoute::Capability | WebRoute::Acknowledgment)
             {
@@ -1491,15 +1491,19 @@ impl VoiceContext {
                 };
             if allowed && !stop.load(Ordering::Acquire) {
                 let result = provider.and_then(|(web, name)| {
-                    let (send, result) = mpsc::channel();
-                    *lock(&self.last_search) = Some(SearchTurn {
-                        topic: (heard.to_owned(), query.clone()),
+                    let web = Arc::clone(web);
+                    let topic = (heard.to_owned(), query.clone());
+                    let result = Pending::start(stop, move || lookup.search(&*web, &query, now))?;
+                    let mut turn = SearchTurn {
+                        topic,
                         lookup,
                         provider: name,
                         result,
-                    });
-                    let result = lookup.search(web, &query, now);
-                    let _ = send.send(result.clone());
+                    };
+                    // Wait outside the network worker. On interruption release
+                    // the writer promptly and retain this request for an acknowledgment.
+                    let result = turn.finish(stop);
+                    *lock(&self.last_search) = Some(turn);
                     result
                 });
                 Some((lookup, result))
@@ -2245,10 +2249,14 @@ mod tests {
                 .any(|l| l.tag == "ar" && l.name == "Arabic")
         );
         assert!(!status.languages.iter().any(|l| l.tag == "fa"));
-        assert_eq!(
-            status.available,
-            cfg!(any(target_vendor = "apple", target_os = "android"))
-        );
+        assert_eq!(status.available, status.why_not.is_none());
+        if cfg!(target_os = "android") {
+            // The model is offered even on phones with too little RAM for calls.
+            let memory = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+            assert_eq!(status.why_not, memory_short(&memory));
+        } else {
+            assert_eq!(status.available, cfg!(target_vendor = "apple"));
+        }
     }
 
     #[test]
@@ -2644,9 +2652,16 @@ mod tests {
 
     #[test]
     fn an_interrupted_search_can_only_complete_for_the_same_pending_turn() {
-        let (send, result) = mpsc::channel();
+        let (send, reply) = std::sync::mpsc::channel();
+        let (started, running) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let result = Pending::start(&stop, move || {
+            started.send(()).unwrap();
+            reply.recv_timeout(Duration::from_secs(5)).unwrap()
+        })
+        .unwrap();
         let topic = "Is it raining in Oslo?".to_string();
-        let turn = SearchTurn {
+        let mut turn = SearchTurn {
             topic: (topic.clone(), topic.clone()),
             provider: "Tavily",
             lookup: Lookup::Live,
@@ -2659,8 +2674,13 @@ mod tests {
         assert!(!turn.interrupted(&[], Ok("Tavily")));
         assert!(!turn.interrupted(&[(topic, "Done".into())], Ok("Tavily")));
         assert!(!turn.interrupted(&[("new topic".into(), String::new())], Ok("Tavily")));
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        stop.store(true, Ordering::Release);
+        assert_eq!(turn.finish(&stop), Err(SEARCH_FAILED));
+        assert!(turn.result.ready().is_none());
         send.send(Ok("one report".to_string())).unwrap();
         assert_eq!(turn.finish(&AtomicBool::new(false)).unwrap(), "one report");
+        assert!(matches!(turn.result.ready(), Some(Ok(_))));
         assert_eq!(turn.finish(&AtomicBool::new(true)), Err(SEARCH_FAILED));
     }
 
@@ -2671,7 +2691,7 @@ mod tests {
             "museum opening hours".to_owned(),
         );
         let before = [(previous.0.clone(), "At ten.".to_owned())];
-        let heard = "Can you double check it for me?";
+        let heard = "Check that online.";
         assert_eq!(
             public_query(Intent::FollowUp, Some(&previous), &before, heard),
             previous.1
@@ -2694,6 +2714,33 @@ mod tests {
             public_query(Intent::FollowUp, Some(&previous), &before, "And Sunday?"),
             "museum opening hours And Sunday?"
         );
+    }
+
+    #[test]
+    fn follow_up_search_keeps_the_current_place_time_and_privacy_limits() {
+        let topic = "What is the weather in Dubai?".to_string();
+        let previous = (topic.clone(), topic.clone());
+        let before = [(topic.clone(), "Sunny.".to_owned())];
+        for (heard, expected) in [
+            ("In London instead?", Lookup::Live),
+            ("Tomorrow morning?", Lookup::Live),
+            ("Can you double check it for me?", Lookup::Live),
+            ("At my house?", Lookup::Local),
+            ("Tomorrow, but don't search online.", Lookup::Local),
+        ] {
+            let query = public_query(Intent::FollowUp, Some(&previous), &before, heard);
+            assert_eq!(query, format!("{topic} {heard}"));
+            assert_eq!(
+                conversation::plan(
+                    Intent::FollowUp,
+                    WebRoute::Conditions,
+                    heard,
+                    &query,
+                    Need::Answer
+                ),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -270,6 +270,7 @@ pub async fn remove_speech_pack(app: AppHandle) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use std::time::Duration;
 
     #[test]

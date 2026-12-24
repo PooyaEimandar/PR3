@@ -1447,13 +1447,14 @@ impl Host {
         let research_turn = if documents.is_some() {
             false
         } else if let Some(controls) = controls {
-            (controls.web && chat::lookup_name(text).is_some_and(|name| !self.knows(&name)))
-                || (!controls.web && self.earlier_research(session, text)?)
+            let web = controls.allows_web(text);
+            (web && chat::lookup_name(text).is_some_and(|name| !self.knows(&name)))
+                || (!web && self.earlier_research(session, text)?)
                 || chat::direct_research(
                     text,
                     self.research_state(session)?.is_some(),
                     self.tasks()?.chat_entries(session),
-                    controls.web && self.backend().supports_search_routing(),
+                    web && self.backend().supports_search_routing(),
                 )
         } else {
             self.research_state(session)?.is_some() || pr3_tool::research::command(text).is_some()
@@ -1737,6 +1738,7 @@ impl Host {
             research: mut research_turn,
             documents,
         } = routing;
+        let web = controls.as_ref().is_some_and(|c| c.allows_web(utterance));
         let direct_tool_turn = matches!(queue.as_slice(), [Action::CallTool(_)]);
         let mut for_ui = Vec::new();
         let inspection = documents.as_ref().and_then(|d| d.inspection);
@@ -1781,9 +1783,7 @@ impl Host {
             } else {
                 None
             }
-        } else if research_turn
-            && let Some(answer) =
-                chat::comparison_clarification(utterance, controls.as_ref().is_some_and(|c| c.web))
+        } else if research_turn && let Some(answer) = chat::comparison_clarification(utterance, web)
         {
             Some(answer)
         } else if research_turn
@@ -1875,7 +1875,7 @@ impl Host {
                             .chat_discovery(
                                 &mut request,
                                 utterance,
-                                controls.as_ref().is_some_and(|c| c.web),
+                                web,
                                 remembered,
                                 &mut search_route,
                             )
@@ -2663,9 +2663,15 @@ impl Host {
         } else {
             tool
         };
+        let stop = self
+            .tasks()
+            .ok()
+            .and_then(|tasks| tasks.cancellation(ctx.session));
         let ran = tauri::async_runtime::spawn_blocking(move || {
             // A tool that panics fails its call instead of the whole turn.
-            catch_unwind(AssertUnwindSafe(|| tool.run_with_sources(&arguments, &ctx)))
+            catch_unwind(AssertUnwindSafe(|| {
+                tool.run_cancellable(&arguments, &ctx, stop.as_ref())
+            }))
         })
         .await;
         match ran {

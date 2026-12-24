@@ -426,9 +426,7 @@ test('Excel questions stay in a local workbook session and out of tasks and docu
   assert.equal((await invoke('list_documents')).length, 0);
 });
 
-test('composer attachments and search-result removal use the selected file', { timeout: 60000 }, async () => {
-  await addDocument('other.txt', 'Other application fee: 90 euros.');
-  await click('#settings-close');
+async function attachPermit() {
   await browser().execute(() => {
     const field = document.querySelector<HTMLInputElement>('#attachment-picker')!;
     const data = new DataTransfer();
@@ -437,6 +435,12 @@ test('composer attachments and search-result removal use the selected file', { t
     field.dispatchEvent(new Event('change', {bubbles: true}));
   });
   await textIncludes('#attachments', 'permit.txt');
+}
+
+test('composer attachments and search-result removal use the selected file', { timeout: 60000 }, async () => {
+  await addDocument('other.txt', 'Other application fee: 90 euros.');
+  await click('#settings-close');
+  await attachPermit();
   assert.equal(await browser().$('#research-online').isEnabled(), false);
   await send('What is the permit filing fee?');
   await textIncludes('#log', '23 euros');
@@ -1496,14 +1500,22 @@ test('phone calls have three audio choices and reset both controls for each call
   await textIncludes('#calls', 'On this device · 1.6 GB');
   await click('#settings-close');
   const unavailable = resolve(dir, 'call-mic-unavailable');
+  await attachPermit();
   await writeFile(unavailable, 'disconnected');
   await click('#call');
   await textIncludes('.msg.error', 'call microphone disconnected');
   await browser().$('#call').waitForEnabled();
+  assert.ok(await browser().$('#attachments .file-chip').isEnabled());
   await rm(unavailable);
   for (let i = 0; i < 2; i++) {
     await click('#call');
     await browser().$('#call-mute').waitForEnabled();
+    if (i === 0) {
+      await click('#call-minimize');
+      assert.equal(await browser().$('#attachments .file-chip').isEnabled(), false);
+      await textIncludes('#attachments', 'permit.txt');
+      await click('#call-return');
+    }
     assert.equal((await browser().$$('#call-output option')).length, 3);
     await textIncludes('#call-output-label', 'In phone');
     await textIncludes('#call-mute-label', 'Mute mic');
@@ -1535,5 +1547,10 @@ test('phone calls have three audio choices and reset both controls for each call
     await textIncludes('#call-mute-label', 'Unmute mic');
     await click('#call-end');
     await browser().$('#call').waitForEnabled();
+    if (i === 0) {
+      await browser().$('#attachments .file-chip').waitForEnabled();
+      await click('#attachments .file-chip');
+      assert.equal(await browser().$('#attachments .file-chip').isExisting(), false);
+    }
   }
 });

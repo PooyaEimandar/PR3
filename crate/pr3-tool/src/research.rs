@@ -10,6 +10,7 @@ use pr3_memory_sqlite::research::{
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 mod identity;
 pub use identity::lookup_name;
@@ -504,6 +505,7 @@ impl ResearchTool {
         args: &Map<String, Value>,
         ctx: &ToolContext,
         run: &Research,
+        stop: Option<&Arc<AtomicBool>>,
     ) -> Result<(String, Vec<String>), String> {
         let query = field(args, "query")?;
         let scope = source_scope(run, ctx);
@@ -568,7 +570,13 @@ impl ResearchTool {
             && !failed_this_turn
             && scope.problem().is_none()
         {
-            let searched=match &self.search {Some(search)=>search.search(&run.topic),None=>Err("Web search is unavailable. Research can still use local documents and your provided links.".into())};
+            let searched = if let Some(search) = &self.search {
+                let search = Arc::clone(search);
+                let topic = run.topic.clone();
+                web::Pending::run(stop, move || search.search(&topic))?
+            } else {
+                Err("Web search is unavailable. Research can still use local documents and your provided links.".into())
+            };
             let mut db = self
                 .library
                 .lock()
@@ -690,6 +698,7 @@ impl ResearchTool {
         args: &Map<String, Value>,
         ctx: &ToolContext,
         run: &Research,
+        stop: Option<&Arc<AtomicBool>>,
     ) -> Result<(String, Vec<String>), String> {
         let id = field(args, "source")?;
         let scope = source_scope(run, ctx);
@@ -745,7 +754,11 @@ impl ResearchTool {
             }
             let fetch = self.fetch.as_ref().ok_or("Web reading is unavailable")?;
             fetch.check_enabled()?;
-            let page = web::page_of(&fetch.fetch_scoped(&candidate.url, scope.hosts())?)?;
+            let reader = Arc::clone(fetch);
+            let url = candidate.url.clone();
+            let hosts = scope.hosts().to_vec();
+            let fetched = web::Pending::run(stop, move || reader.fetch_scoped(&url, &hosts))??;
+            let page = web::page_of(&fetched)?;
             if !scope.allows_url(&page.url) {
                 return Err("Page redirected outside this task's website restriction".into());
             }
@@ -1323,11 +1336,19 @@ impl Tool for ResearchTool {
         self.run_with_sources(args, ctx).result
     }
     fn run_with_sources(&self, args: &Map<String, Value>, ctx: &ToolContext) -> ToolOutput {
+        self.run_cancellable(args, ctx, None)
+    }
+    fn run_cancellable(
+        &self,
+        args: &Map<String, Value>,
+        ctx: &ToolContext,
+        stop: Option<&Arc<AtomicBool>>,
+    ) -> ToolOutput {
         let result = self
             .run_info(ctx.session.0)
             .and_then(|run| match self.name {
-                SEARCH => self.search(args, ctx, &run),
-                READ => self.read(args, ctx, &run),
+                SEARCH => self.search(args, ctx, &run, stop),
+                READ => self.read(args, ctx, &run, stop),
                 _ => self.answer(args, &run, ctx),
             });
         match result {

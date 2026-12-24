@@ -272,7 +272,7 @@ impl Microphone for Buffer {
 fn cancel_discards_recorded_words() {
     let mic = Arc::new(Buffer(Mutex::new(samples(HELLO)), AtomicBool::new(false)));
     let pack = PackRecognizer::new("en", mic.clone(), Arc::new(|_| Ok("a partial".into())));
-    let (sent, recv) = mpsc::channel();
+    let (sent, recv) = std::sync::mpsc::channel();
     pack.start(Box::new(move |_| {
         let _ = sent.send(());
     }))

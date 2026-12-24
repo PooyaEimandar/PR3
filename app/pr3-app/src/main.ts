@@ -568,6 +568,9 @@ function setBusy(busy: boolean): void {
   newThread.disabled = busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall || note !== null;
   input.placeholder = storageLocked ? "Unlock storage in Settings" : voiceCall ? "In a call with PR3…" : busy || workbooks.busy ? "PR3 is answering…" : workbooks.pending ? "Ask about this workbook…" : "Ask PR3…";
   // A hands-free session keeps its initial sources until hang-up.
+  for (const chip of document.querySelectorAll<HTMLButtonElement>("#attachments .file-chip")) {
+    chip.disabled = voiceCall !== null || endingVoiceCall;
+  }
   const sourcesLocked = busy || storageLocked || note !== null || voiceCall !== null || endingVoiceCall;
   find("#research-online", HTMLInputElement).disabled = sourcesLocked || attaching || attachments.size > 0 || photoFiles.pending || workbooks.pending;
   find("#research-websites", HTMLInputElement).disabled = sourcesLocked;
@@ -3089,7 +3092,7 @@ attachButton.addEventListener("click", () => attachPicker.click());
 attachPicker.addEventListener("change", async () => {
   const files = Array.from(attachPicker.files ?? []);
   attachPicker.value = "";
-  if (!files.length || attaching || answering) return;
+  if (!files.length || attaching || answering || voiceCall || endingVoiceCall) return;
   if (workbooks.pending || files.some(isWorkbook)) {
     researchOnline.checked = false;
     attachStatus.textContent = "";

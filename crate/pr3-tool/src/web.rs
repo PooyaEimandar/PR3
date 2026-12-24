@@ -22,6 +22,9 @@ use url::Url;
 
 use crate::{Tool, ToolContext, ToolOutput};
 
+mod pending;
+pub use pending::Pending;
+
 pub const READ_WEB_PAGE: &str = "read_web_page";
 /// The media types read; the host refuses anything else before downloading it.
 pub const MEDIA_TYPES: [&str; 3] = ["text/html", "application/xhtml+xml", "text/plain"];

@@ -192,7 +192,11 @@ impl pr3_tool::research::SearchWeb for SearchLog {
         Ok(vec![])
     }
 }
-fn make_host(db: pr3_tool::documents::Library, search: Arc<SearchLog>, mixed: bool) -> Host {
+fn make_host(
+    db: pr3_tool::documents::Library,
+    search: Arc<dyn pr3_tool::research::SearchWeb>,
+    mixed: bool,
+) -> Host {
     let mut tools = pr3_tool::research::tools(db.clone(), None, Some(search));
     tools.push(Box::new(pr3_tool::Clock));
     if mixed {
@@ -434,6 +438,118 @@ fn web_requires_composer_permission_and_uses_only_the_actual_message() {
     );
     assert_eq!(search.0.lock().unwrap().len(), 1);
     assert!(!db.lock().unwrap().research(id).unwrap().unwrap().web);
+}
+
+#[test]
+fn interrupting_a_slow_search_frees_the_thread_before_the_response() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    struct Slow {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl pr3_tool::research::SearchWeb for Slow {
+        fn search(&self, _: &str) -> Result<Vec<pr3_tool::research::SearchHit>, String> {
+            self.started.send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+            Ok(vec![pr3_tool::research::SearchHit {
+                url: "https://example.org/late".into(),
+                title: "Late result".into(),
+                snippet: "From the interrupted request".into(),
+                published: None,
+            }])
+        }
+    }
+    let (started, running) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (finished, done) = mpsc::channel();
+    let db = library();
+    let host = make_host(
+        db.clone(),
+        Arc::new(Slow {
+            started,
+            release: Mutex::new(wait),
+        }),
+        false,
+    );
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let result = tauri::async_runtime::block_on(host.send_chat(
+                "What is the latest Rust version?".into(),
+                ChatControls {
+                    web: true,
+                    spoken: true,
+                    ..Default::default()
+                },
+                0,
+                |_| {},
+            ))
+            .unwrap();
+            finished.send(result).unwrap();
+        });
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        let id = host.current_task().unwrap().unwrap().card.id;
+        host.stop_task(SessionId(id)).unwrap();
+        let result = done
+            .recv_timeout(Duration::from_secs(2))
+            .expect("still waiting for the provider");
+        assert!(
+            matches!(result.as_slice(), [Action::Failed { reason, .. }] if reason == task::STOPPED)
+        );
+        assert!(
+            db.lock()
+                .unwrap()
+                .research_candidates(id)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(chat(&host, "Hello", ChatControls::default()).0, "Hello!");
+        release.send(()).unwrap();
+    });
+}
+
+#[test]
+fn website_restrictions_never_override_a_local_only_turn() {
+    let db = library();
+    let search = Arc::new(SearchLog::default());
+    let host = make_host(db.clone(), search.clone(), false);
+    let mut controls = ChatControls {
+        web: true,
+        spoken: true,
+        websites: "rust-lang.org".into(),
+        ..Default::default()
+    };
+    // The restricted speech path passes the original controls to chat.
+    for question in [
+        "What is the latest Rust version? Do not search the web.",
+        "What is the newest Rust release? Don’t, please, go online.",
+        "What is the latest version of my private model?",
+    ] {
+        chat(&host, question, controls.clone());
+        let id = host.current_task().unwrap().unwrap().card.id;
+        let run = db.lock().unwrap().research(id).unwrap().unwrap();
+        assert!(!run.web, "{question}");
+        assert!(run.topic.contains("rust-lang.org"));
+        assert!(search.0.lock().unwrap().is_empty());
+        // The following turns inherit the restriction from the thread.
+        controls.websites.clear();
+    }
+    controls.spoken = false;
+    chat(
+        &host,
+        "What is the latest Rust release without searching?",
+        controls.clone(),
+    );
+    assert!(search.0.lock().unwrap().is_empty());
+    controls.spoken = true;
+    chat(&host, "What is the latest Rust release?", controls);
+    let calls = search.0.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("rust-lang.org"));
 }
 
 #[test]

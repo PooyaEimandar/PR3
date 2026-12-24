@@ -387,24 +387,8 @@ impl Lookup {
                 )
             })
         });
-        let negated_lookup = tokens.iter().enumerate().any(|(at, word)| {
-            matches!(*word, "not" | "never" | "don't" | "dont" | "without" | "no")
-                && tokens[at + 1..].iter().take(6).any(|w| {
-                    matches!(
-                        *w,
-                        "search"
-                            | "searching"
-                            | "browse"
-                            | "browsing"
-                            | "web"
-                            | "internet"
-                            | "online"
-                            | "google"
-                    )
-                })
-        });
         if material
-            || negated_lookup
+            || chat::declines_web(heard)
             || (tokens.contains(&"keep") && normalized.contains("on device"))
             || heard.contains('@')
             || effort(heard) != Effort::Full

@@ -97,6 +97,18 @@ pub(super) struct TurnRouting<'a> {
     pub documents: Option<document_lookup::Lookup>,
 }
 impl ChatControls {
+    // A website filter narrows sources. It must never override a local-only
+    // request, including a retry that has no live speech context.
+    pub(super) fn allows_web(&self, text: &str) -> bool {
+        self.web
+            && !saved_only(text)
+            && if self.spoken {
+                !crate::voice_call::local_only(text)
+            } else {
+                !declines_web(text)
+            }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         pr3_memory_sqlite::documents::validate_document_ids(&self.document_ids)
             .map_err(|e| e.to_string())?;
@@ -534,7 +546,7 @@ impl Host {
                 scope.hosts().join(", ")
             );
         }
-        let web = controls.web && allow_web && !saved_only(text);
+        let web = allow_web && controls.allows_web(text);
         db.configure_chat_research(session.0, &topic, web)
             .map_err(|e| HostError::Host(e.to_string()))
     }
@@ -700,6 +712,33 @@ fn resumes_saved_sources(t: &str) -> bool {
         request.split_whitespace().next(),
         Some("continue" | "resume")
     ) && references_saved_sources(request)
+}
+
+/// Recognition can add punctuation and drop the apostrophe in "don't".
+pub(crate) fn declines_web(text: &str) -> bool {
+    let text = text.to_lowercase().replace('’', "'");
+    let tokens: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|s| !s.is_empty())
+        .collect();
+    tokens.iter().enumerate().any(|(at, word)| {
+        matches!(*word, "not" | "never" | "don't" | "dont" | "without" | "no")
+            && tokens[at + 1..].iter().take(6).any(|w| {
+                matches!(
+                    *w,
+                    "search"
+                        | "searching"
+                        | "browse"
+                        | "browsing"
+                        | "web"
+                        | "internet"
+                        | "online"
+                        | "google"
+                        | "fetch"
+                        | "fetching"
+                )
+            })
+    })
 }
 
 pub(super) fn saved_only(text: &str) -> bool {
