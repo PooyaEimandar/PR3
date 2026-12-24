@@ -5,7 +5,6 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.media.AudioAttributes
-import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -35,6 +34,7 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import androidx.annotation.RequiresApi
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -64,6 +64,11 @@ class CaptureArgs {
 class PlayArgs {
   /** Base64 of 16-bit little-endian samples, 24 kHz mono: PR3's voice in a call. */
   lateinit var pcm: String
+}
+
+@InvokeArg
+class CallAudioArgs {
+  lateinit var onRoute: Channel
 }
 
 @InvokeArg
@@ -102,6 +107,7 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
   private var player: Player? = null
   /** The audio mode before a call put the phone in its communication mode. */
   private var modeBeforeCall: Int? = null
+  private var communication: CommunicationAudio? = null
   private var tts: TextToSpeech? = null
   private var nextReply = 0L
   /** Bumped when speech stops, so speech asked for before then is dropped. */
@@ -275,16 +281,58 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
-  /** A call begins: the phone goes into its communication mode, sound to the earpiece. */
+  /** Open the hands-free link before starting capture or playing the greeting. */
   @Command
   fun callAudioBegin(invoke: Invoke) {
+    val args = invoke.parseArgs(CallAudioArgs::class.java)
     main.post {
       val audio = activity.getSystemService(AudioManager::class.java)
-      if (modeBeforeCall == null) modeBeforeCall = audio.mode
-      audio.mode = AudioManager.MODE_IN_COMMUNICATION
-      route(audio, false)
-      invoke.resolve()
+      if (modeBeforeCall != null) {
+        invoke.reject("call audio is already active", "failed")
+        return@post
+      }
+      try {
+        modeBeforeCall = audio.mode
+        audio.mode = AudioManager.MODE_IN_COMMUNICATION
+        if (Build.VERSION.SDK_INT >= 31) {
+          val route = CommunicationAudio(audio, main, activity.mainExecutor) { privateRoute, speaker ->
+            val status = JSObject()
+            status.put("privateRoute", privateRoute)
+            status.put("speaker", speaker)
+            // The webview may have closed while the headset connected.
+            runCatching { args.onRoute.send(status) }
+          }
+          communication = route
+          route.start { invoke.resolve() }
+        } else {
+          @Suppress("DEPRECATION")
+          audio.isSpeakerphoneOn = false
+          invoke.resolve()
+        }
+      } catch (_: RuntimeException) {
+        closeCommunication()
+        invoke.reject("could not start call audio", "failed")
+      }
     }
+  }
+
+  private fun closeCommunication() {
+    val previous = modeBeforeCall ?: return
+    modeBeforeCall = null
+    val audio = activity.getSystemService(AudioManager::class.java)
+    if (Build.VERSION.SDK_INT >= 31) {
+      communication?.close()
+      communication = null
+    } else {
+      @Suppress("DEPRECATION")
+      audio.isSpeakerphoneOn = false
+    }
+    runCatching { audio.mode = previous }
+  }
+
+  override fun onDestroy(activity: AppCompatActivity) {
+    closeCommunication()
+    super.onDestroy(activity)
   }
 
   /** The call ended: its voice stops and the phone's audio mode is put back. */
@@ -295,16 +343,11 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
       player = null
     }
     main.post {
-      val audio = activity.getSystemService(AudioManager::class.java)
-      if (Build.VERSION.SDK_INT >= 31) {
-        audio.clearCommunicationDevice()
-      } else {
-        @Suppress("DEPRECATION")
-        audio.isSpeakerphoneOn = false
+      try {
+        closeCommunication()
+      } finally {
+        invoke.resolve()
       }
-      audio.mode = modeBeforeCall ?: AudioManager.MODE_NORMAL
-      modeBeforeCall = null
-      invoke.resolve()
     }
   }
 
@@ -335,27 +378,26 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     invoke.resolve()
   }
 
-  /** Sends the call to the loudspeaker or back to the earpiece: {"on": whether it could}. */
+  /** A muted call may resume only after the selected output is active. */
   @Command
   fun callLoudspeaker(invoke: Invoke) {
     val args = invoke.parseArgs(LoudspeakerArgs::class.java)
-    main.post {
+    fun complete(ok: Boolean) {
       val answer = JSObject()
-      answer.put("on", route(activity.getSystemService(AudioManager::class.java), args.on))
+      answer.put("on", ok)
       invoke.resolve(answer)
     }
-  }
-
-  /** Routes communication audio to the loudspeaker or the earpiece; false if it cannot. */
-  private fun route(audio: AudioManager, loudspeaker: Boolean): Boolean {
-    if (Build.VERSION.SDK_INT >= 31) {
-      val type = if (loudspeaker) AudioDeviceInfo.TYPE_BUILTIN_SPEAKER else AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-      val device = audio.availableCommunicationDevices.firstOrNull { it.type == type } ?: return false
-      return audio.setCommunicationDevice(device)
+    main.post {
+      if (modeBeforeCall == null) {
+        complete(false)
+      } else if (Build.VERSION.SDK_INT >= 31) {
+        communication?.select(args.on, ::complete) ?: complete(false)
+      } else {
+        @Suppress("DEPRECATION")
+        activity.getSystemService(AudioManager::class.java).isSpeakerphoneOn = args.on
+        complete(true)
+      }
     }
-    @Suppress("DEPRECATION")
-    audio.isSpeakerphoneOn = loudspeaker
-    return true
   }
 
   /** Stops listening and answers with the transcript: {"text": …}. */
@@ -559,6 +601,10 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     override fun onPartialResults(partial: Bundle) {
       if (done) return
       segment = partial.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: return
+      preview()
+    }
+
+    private fun preview() {
       val event = JSObject()
       event.put("partial", transcript())
       events.send(event)
@@ -569,7 +615,14 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
       results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.let { segment = it }
       heard = transcript()
       segment = ""
-      if (stopping != null) end(null) else listen()
+      if (stopping != null) {
+        end(null)
+      } else {
+        // The final recognition may correct the partial or be the first text.
+        // Keep it visible during a pause without submitting a chat turn.
+        preview()
+        listen()
+      }
     }
 
     override fun onError(code: Int) {
@@ -736,6 +789,11 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
           .setTransferMode(AudioTrack.MODE_STREAM)
           .setBufferSizeInBytes(maxOf(least, RATE * 2 / 5))
           .build()
+        // Keep capacity for jitter, but start as soon as the synthesizer's
+        // first buffered speech arrives. Some routes have a fixed threshold.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+          runCatching { made.setStartThresholdInFrames(minOf(RATE / 10, made.bufferSizeInFrames)) }
+        }
         made.play()
         track = made
         Thread({ pump(made) }, "pr3-call-voice").start()

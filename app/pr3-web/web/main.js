@@ -1,4 +1,5 @@
 import { isWorkbook, workbookQueue } from "./workbook.js";
+import { composerDraft } from "./composer.js";
 import { photosToExcel, photoQueue } from "./photos.js";
 import { photoAdapter } from "./photo-adapter.js";
 import { openSession, runTurn } from "./host.js";
@@ -36,6 +37,7 @@ const workbooks = workbookQueue({
     save: rows => photos.save(rows, false, true),
 }, controls);
 const message = byId("text");
+const setDraft = composerDraft(message);
 const picker = byId("model-file");
 let core, model, turn;
 let busy = true;
@@ -154,7 +156,7 @@ async function send(text) {
     const command = workbooks.consume(text) ?? photoFiles.consume(text);
     if (command) {
         byId("message-sources").open = false;
-        if (command === "opened") message.value = "";
+        if (command === "opened") setDraft("");
         controls();
         return;
     }
@@ -171,7 +173,7 @@ async function send(text) {
     turn = new AbortController();
     controls();
     byId("message-sources").open = false;
-    message.value = "";
+    setDraft("");
     entry("user", "You", text);
     byId("status").textContent = "Running…";
     byId("status").classList.remove("ready");
@@ -208,7 +210,7 @@ byId("clear").addEventListener("click", async () => {
         workbooks.clear();
         resetWeb();
         closeHistory();
-        message.value = "";
+        setDraft("");
     } finally {
         busy = false;
         controls();
@@ -250,12 +252,12 @@ async function loadModel(file, sha = null) {
         model = await openModel(file, sha);
         rememberModel(sha);
         byId("mode").textContent = model.name;
-        byId("model-help").textContent = "This model generates replies on your device.";
+        byId("model-help").textContent = "Runs on this device.";
         byId("model-status").textContent = "Model ready";
     } catch (error) {
         rememberModel(null);
         byId("mode").textContent = model?.name ?? "No model loaded";
-        if (!model) byId("model-help").textContent = "Download a model or choose a GGUF file to chat on this device.";
+        if (!model) byId("model-help").textContent = "Download a model or open a GGUF file.";
         byId("model-status").textContent = "Model load failed. " + String(error.message ?? error);
     } finally {
         picker.value = "";
@@ -275,7 +277,7 @@ byId("unload").addEventListener("click", async () => {
         model = null;
         rememberModel(null);
         byId("mode").textContent = "No model loaded";
-        byId("model-help").textContent = "Download a model or choose a GGUF file to chat on this device.";
+        byId("model-help").textContent = "Download a model or open a GGUF file.";
         busy = false;
         controls();
     }

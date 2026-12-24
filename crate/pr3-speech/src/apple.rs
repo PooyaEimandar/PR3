@@ -237,8 +237,10 @@ impl Microphone for AppleMicrophone {
     }
 
     fn read(&self, timeout: std::time::Duration) -> Result<Vec<f32>, SpeechError> {
-        // A second at most per read.
-        let mut samples = vec![0.0_f32; SAMPLE_RATE];
+        // A zero-time read drains the capture buffer at release. A preview
+        // may have taken longer than one second while the user kept talking.
+        let seconds = if timeout.is_zero() { 60 } else { 1 };
+        let mut samples = vec![0.0_f32; SAMPLE_RATE * seconds];
         let wait = isize::try_from(timeout.as_millis()).unwrap_or(isize::MAX);
         let capacity = isize::try_from(samples.len()).unwrap_or(0);
         // SAFETY: `samples` has room for `capacity` floats, and Swift writes at most that

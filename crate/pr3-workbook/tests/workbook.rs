@@ -385,12 +385,10 @@ fn corrected_copy_preserves_other_tabs_formulas_styles_and_literal_strings() {
     assert_eq!(revised[0].rows[0].get(6), "2026-01-01");
     assert_eq!(revised[1].rows[0].get(0), "SOL");
     assert_eq!(book[0].rows[2].get(4), "");
-    assert!(
-        revised[0]
-            .notes
-            .iter()
-            .any(|n| n.contains("3 without saved"))
-    );
+    // A reader that cannot calculate formulas can still display the
+    // independently recomputed results on both tabs.
+    assert_eq!(revised[0].rows[0].get(8), "0.8125");
+    assert_eq!(revised[1].rows[0].get(8), "190");
     assert!(
         analyze(&book, "Set I2 to 7", None, None)
             .unwrap()
@@ -517,6 +515,59 @@ fn products_use_named_columns_and_conditions_do_not_drop_operators() {
         ask("sum revenue where Amount is below 1")
             .summary
             .starts_with("240.2 ")
+    );
+}
+
+#[test]
+fn manual_edits_rebuild_only_verified_results_from_current_inputs() {
+    let input = package(
+        r#"<worksheet><sheetData>
+        <row r="1"><c r="A1" t="str"><v>Units</v></c><c r="B1" t="str"><v>Cost</v></c></row>
+        <row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>3</v></c>
+          <c r="C2"><f>A2*B2</f><v>6</v></c>
+          <c r="D2"><f>ABS(A2)</f><v>2</v></c></row>
+        <row r="3"><c r="C3"><v>1</v></c></row>
+        <row r="4"><c r="C4"><f>SUM(C2:C3)</f><v>7</v></c>
+          <c r="D4"><f>SUM(D2:D3)</f><v>2</v></c></row>
+        </sheetData></worksheet>"#,
+    );
+    let book = read(&input).unwrap();
+    let changes = analyze(&book, "Set A2 to 4", None, None).unwrap();
+    let copy = pr3_workbook::revise(&input, &changes.edits).unwrap();
+    let after = read(&copy).unwrap();
+    assert_eq!(after[0].rows[0].get(2), "12");
+    assert_eq!(after[0].rows[2].get(2), "13");
+    assert_eq!(after[0].rows[0].get(3), "");
+    assert_eq!(after[0].rows[2].get(3), "");
+    assert_eq!(
+        analyze(&after, "Show D2", None, None).unwrap().rows[0][3],
+        "=ABS(A2)"
+    );
+}
+
+#[test]
+fn revised_previews_follow_dependencies_without_reusing_stale_or_circular_values() {
+    let input = package(
+        r#"<worksheet><sheetData>
+        <row r="1"><c r="A1" t="str"><v>Units</v></c><c r="B1" t="str"><v>Cost</v></c></row>
+        <row r="2"><c r="A2"><v>2</v></c><c r="B2"><v>3</v></c>
+          <c r="C2"><f>SUM(D2:D3)</f><v>99</v></c><c r="D2"><f>$A$2*B2</f><v>6</v></c>
+          <c r="E2"><f>AVERAGE(D2:D3)</f></c><c r="F2"><f>C2/A2</f></c>
+          <c r="G2"><f>MIN(D2:D3)</f></c><c r="H2"><f>MAX(D2:D3)</f></c>
+          <c r="I2"><f>J2+A2</f><v>88</v></c><c r="J2"><f>I2+B2</f><v>89</v></c>
+          <c r="K2"><f>A2/B3</f><v>90</v></c><c r="L2"><f>SUM(I2:K2)</f></c></row>
+        <row r="3"><c r="A3"><v>4</v></c><c r="B3"><v>0</v></c>
+          <c r="D3"><f>A3+B3</f><v>77</v></c></row>
+        </sheetData></worksheet>"#,
+    );
+    let book = read(&input).unwrap();
+    let changes = analyze(&book, "Set A2 to 4", None, None).unwrap();
+    let copy = pr3_workbook::revise(&input, &changes.edits).unwrap();
+    let after = read(&copy).unwrap();
+    let row = &after[0].rows[0];
+    assert_eq!(
+        (0..12).map(|c| row.get(c)).collect::<Vec<_>>(),
+        ["4", "3", "16", "12", "8", "4", "4", "12", "", "", "", ""]
     );
 }
 

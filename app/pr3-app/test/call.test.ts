@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SpokenReply, goesOnFrom, sentencesFrom, talkedOver, withoutEcho, words } from '../src/call.ts';
+import { changeCallOutput, sentencesFrom, voiceNote } from '../src/call.ts';
 
 test('a sentence is said once it is whole, and a mark at the end waits', () => {
   assert.deepEqual(sentencesFrom('It is 5 pm. The shop', 0), { sentences: ['It is 5 pm.'], next: 11 });
@@ -12,81 +12,112 @@ test('a sentence is said once it is whole, and a mark at the end waits', () => {
   assert.deepEqual(sentencesFrom('الساعة الخامسة. ', 0).sentences, ['الساعة الخامسة.']);
 });
 
-test('the answer is said sentence by sentence as it streams, and the final reply adds the rest', () => {
-  const reply = new SpokenReply();
-  assert.deepEqual(reply.stream('Calls work'), []);
-  assert.deepEqual(reply.stream('Calls work both ways. You can'), ['Calls work both ways.']);
-  assert.deepEqual(reply.stream('Calls work both ways. You can talk. Say'), ['You can talk.']);
-  assert.deepEqual(reply.finish('Calls work both ways. You can talk. Say goodbye.'), ['Say goodbye.']);
-  // Once finished, nothing more of it is said.
-  assert.deepEqual(reply.stream('Calls work both ways. You can talk. Say goodbye. More. '), []);
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(complete => { resolve = complete; });
+  return { resolve, promise };
+}
+
+function recorder() {
+  const events: string[] = [];
+  const mic = {
+    start: async () => { events.push('start'); },
+    stop: async () => { events.push('stop'); return '  final answer  '; },
+    cancel: async () => { events.push('cancel'); },
+  };
+  return { mic, events };
+}
+
+test('release returns only the final recognition result and never reopens the mic', async () => {
+  const { mic, events } = recorder();
+  const note = voiceNote(mic);
+  assert.equal(await note.end(true), 'final answer');
+  assert.deepEqual(events, ['start', 'stop']);
 });
 
-test('a sentence with an emoji, said as it streamed, is not said again', () => {
-  const reply = new SpokenReply();
-  assert.deepEqual(reply.stream('Great news 🎉. The meeting'), ['Great news 🎉.']);
-  assert.deepEqual(reply.finish('Great news 🎉. The meeting moved to 3pm.'), ['The meeting moved to 3pm.']);
+test('pointer release and lost capture cannot send the same recording twice', async () => {
+  const { mic, events } = recorder();
+  const note = voiceNote(mic);
+  assert.deepEqual(await Promise.all([note.end(true), note.end(true)]), ['final answer', '']);
+  assert.deepEqual(events, ['start', 'stop']);
 });
 
-test('a final reply that says something else is said whole', () => {
-  const reply = new SpokenReply();
-  reply.stream('I have sent it. ');
-  assert.deepEqual(reply.finish('I could not send the email.'), ['I could not send the email.']);
-  const unspoken = new SpokenReply();
-  assert.deepEqual(unspoken.finish('Done. It is in Notes'), ['Done.', 'It is in Notes']);
+test('a release while requesting permission waits for startup before stopping', async () => {
+  const { mic, events } = recorder();
+  const gate = deferred<void>();
+  const note = voiceNote({ ...mic, start: async () => { await gate.promise; await mic.start(); } });
+  const result = note.end(true);
+  assert.deepEqual(events, []);
+  gate.resolve();
+  assert.equal(await result, 'final answer');
+  assert.deepEqual(events, ['start', 'stop']);
 });
 
-test('a tool run starts the stream again without saying the earlier sentences twice', () => {
-  const reply = new SpokenReply();
-  assert.deepEqual(reply.stream('Let me check. '), ['Let me check.']);
-  assert.deepEqual(reply.stream(''), []);
-  assert.deepEqual(reply.stream('It is sunny. Tomorrow'), ['It is sunny.']);
-  assert.deepEqual(reply.finish('It is sunny. Tomorrow too.'), ['Tomorrow too.']);
+test('cancel while opening discards without requesting transcription', async () => {
+  const { mic, events } = recorder();
+  const note = voiceNote(mic);
+  assert.equal(await note.end(false), '');
+  assert.deepEqual(events, ['start', 'cancel']);
 });
 
-test('one progress line is said, and only before the answer', () => {
-  const reply = new SpokenReply();
-  assert.equal(reply.progress('Checking your documents…'), 'Checking your documents…');
-  assert.equal(reply.progress('Reading a source…'), null);
-  const answered = new SpokenReply();
-  answered.stream('Yes. ');
-  assert.equal(answered.progress('Checking…'), null);
+test('blur or Escape while the recognizer finishes discards its result', async () => {
+  const { mic } = recorder();
+  const gate = deferred<string>();
+  const note = voiceNote({ ...mic, stop: () => gate.promise });
+  const result = note.end(true);
+  await note.ready;
+  note.discard();
+  gate.resolve('do not send');
+  assert.equal(await result, '');
 });
 
-test('a muted reply says nothing more', () => {
-  const reply = new SpokenReply();
-  reply.stream('One. ');
-  reply.muted = true;
-  assert.deepEqual(reply.stream('One. Two. '), []);
-  assert.equal(reply.progress('Checking…'), null);
-  assert.deepEqual(reply.finish('One. Two.'), []);
+test('silence sends nothing', async () => {
+  const { mic } = recorder();
+  assert.equal(await voiceNote({ ...mic, stop: async () => '   ' }).end(true), '');
 });
 
-test('spacing does not hide that the reply goes on from what was said', () => {
-  assert.equal(goesOnFrom('A  b.\nC.', 'A b. '), 5);
-  assert.equal(goesOnFrom('A c.', 'A b.'), null);
-  // An emoji is one character, two UTF-16 units.
-  assert.equal(goesOnFrom('Great news 🎉. Moved to 3pm.', 'Great news 🎉. '), 14);
-  assert.equal(goesOnFrom('Great news 🎊.', 'Great news 🎉.'), null);
+test('failed recognition cleans up and a new hold works', async () => {
+  const { mic, events } = recorder();
+  await assert.rejects(voiceNote({ ...mic, stop: async () => { throw new Error('offline'); } }).end(true), /offline/);
+  assert.equal(await voiceNote(mic).end(true), 'final answer');
+  assert.deepEqual(events, ['start', 'cancel', 'start', 'stop']);
 });
 
-test('PR3 hearing its own voice is not the user talking over it', () => {
-  const spoken = 'Calls work both ways. You can talk while I answer.';
-  assert.equal(talkedOver('calls work both', spoken), false);
-  assert.equal(talkedOver('You can talk wait', spoken), false);
-  assert.equal(talkedOver('You can talk wait what', spoken), true);
-  assert.equal(talkedOver('stop please', spoken), true);
-  // One stray word, an echo misheard or a noise before PR3 says anything, is not the
-  // user cutting in; the microphone button still is.
-  assert.equal(talkedOver('stop', spoken), false);
-  assert.equal(talkedOver('flights', ''), false);
-  assert.equal(talkedOver('', spoken), false);
-  assert.equal(withoutEcho('you can talk wait what about tomorrow', spoken), 'wait what about tomorrow');
-  assert.equal(withoutEcho('calls work', spoken), '');
+test('permission rejection does not stop some other session', async () => {
+  const { mic, events } = recorder();
+  const note = voiceNote({ ...mic, start: async () => { throw new Error('permission'); } });
+  await assert.rejects(note.end(true), /permission/);
+  assert.deepEqual(events, []);
 });
 
-test('Persian and Arabic words compare without vowel marks or letter variants', () => {
-  assert.deepEqual(words('كتابي، كِتابی!'), ['کتابی', 'کتابی']);
-  assert.equal(talkedOver('مرحبًا', 'مرحبا بك.'), false);
-  assert.equal(talkedOver('صبر کن', 'ساعت پنج است.'), true);
+test('phone audio routes before it unmutes and never needs to cycle through speaker', async () => {
+  const steps: string[] = [];
+  const phone = {
+    route: async (speaker: boolean) => { steps.push(speaker ? 'speaker' : 'phone'); return true; },
+    mute: async (muted: boolean) => { steps.push(muted ? 'mute' : 'resume'); },
+  };
+  await changeCallOutput('phone', 'mute', phone);
+  await changeCallOutput('mute', 'phone', phone);
+  await changeCallOutput('phone', 'speaker', phone);
+  await changeCallOutput('speaker', 'phone', phone);
+  await changeCallOutput('phone', 'phone', phone);
+  assert.deepEqual(steps, ['mute', 'phone', 'resume', 'speaker', 'phone']);
+});
+
+test('a refused or failed route keeps playback muted', async () => {
+  let resumed = false;
+  const mute = async () => { resumed = true; };
+  await assert.rejects(changeCallOutput('mute', 'phone', { route: async () => false, mute }), /switch call audio/);
+  await assert.rejects(changeCallOutput('mute', 'speaker', {
+    route: async () => { throw new Error('Disconnected'); }, mute,
+  }), /Disconnected/);
+  assert.equal(resumed, false);
+});
+
+test('desktop playback mute works without a route switch', async () => {
+  const steps: boolean[] = [];
+  const desktop = { route: null, mute: async (muted: boolean) => { steps.push(muted); } };
+  await changeCallOutput('speaker', 'mute', desktop);
+  await changeCallOutput('mute', 'speaker', desktop);
+  assert.deepEqual(steps, [true, false]);
 });

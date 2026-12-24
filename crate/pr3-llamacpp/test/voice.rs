@@ -331,7 +331,7 @@ impl Writer for Slow {
         before: &[(String, String)],
         heard: &str,
         need: Need,
-        _stop: &AtomicBool,
+        _stop: &Arc<AtomicBool>,
         piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String> {
         self.told
@@ -420,7 +420,7 @@ struct Waiting {
 }
 
 impl Writer for Waiting {
-    fn prefers(&self, _: &str) -> bool {
+    fn owns_conversation(&self) -> bool {
         true
     }
 
@@ -429,7 +429,7 @@ impl Writer for Waiting {
         _: &[(String, String)],
         _: &str,
         _: Need,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String> {
         if self.started.swap(true, Ordering::SeqCst) {
@@ -489,15 +489,21 @@ fn interrupting_a_direct_writer_cancels_it_and_discards_late_speech() {
 }
 
 /// A writer that fails after a delay.
-struct Failing;
+struct Failing {
+    hosted: bool,
+}
 
 impl Writer for Failing {
+    fn owns_conversation(&self) -> bool {
+        self.hosted
+    }
+
     fn write(
         &self,
         _: &[(String, String)],
         _: &str,
         _: Need,
-        _: &AtomicBool,
+        _: &Arc<AtomicBool>,
         _: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String> {
         std::thread::sleep(WRITER_DELAY);
@@ -512,7 +518,7 @@ fn when_the_writer_says_nothing_the_model_s_own_answer_is_said() {
     let dir = folder();
     let mut config = VoiceConfig::new("en", Gender::Female);
     config.seed = Some(7);
-    config.writer = Some(Arc::new(Failing));
+    config.writer = Some(Arc::new(Failing { hosted: false }));
     let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
 
     // The model resumes its own draft when the writer fails.
@@ -529,4 +535,118 @@ fn when_the_writer_says_nothing_the_model_s_own_answer_is_said() {
         None,
     );
     assert!(second.text.contains("Paris"), "{}", second.text);
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs the call model in model/lfm3-omni"]
+fn a_hosted_call_never_speaks_a_second_unverified_answer() {
+    let dir = folder();
+    let mut config = VoiceConfig::new("en", Gender::Female);
+    config.writer = Some(Arc::new(Failing { hosted: true }));
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+    let failed = turn(
+        &chat,
+        &said("Samantha", "What is the capital of France?"),
+        None,
+    );
+    assert!(!failed.heard.is_empty());
+    assert!(failed.stopped);
+    assert!(failed.text.is_empty() && failed.speech.is_empty());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "needs the call model, speech pack and macOS voices"]
+fn calls_with_the_speech_pack_preserve_technical_terms() {
+    let dir = folder();
+    let folder = std::env::var_os("PR3_ASR_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/qwen3-asr"),
+        PathBuf::from,
+    );
+    let mut config = VoiceConfig::new("en", Gender::Male);
+    config.gpu = std::env::var("PR3_TEST_GPU_LAYERS").map_or(true, |v| v != "0");
+    let asr = pr3_llamacpp::Transcriber::open(
+        &folder.join("Qwen3-ASR-0.6B.Q4_K_M.gguf"),
+        &folder.join("Qwen3-ASR-0.6B.mmproj-Q8_0.gguf"),
+        config.gpu,
+    )
+    .unwrap();
+    config.recognizer = Some(Arc::new(asr));
+    let writer = Arc::new(Slow {
+        told: Mutex::default(),
+    });
+    config.writer = Some(writer.clone());
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+    chat.mute_output(true);
+    for voice in ["Samantha", "Daniel", "Rishi"] {
+        for (sentence, terms) in [
+            (
+                "What stack shall I used for creating neural network game engine?",
+                ["stack", "neural network", "game engine"],
+            ),
+            (
+                "Which framework would you use to build a distributed database?",
+                ["framework", "distributed", "database"],
+            ),
+        ] {
+            let mut samples = vec![0.0; HEARD_RATE as usize / 4];
+            samples.extend(said(voice, sentence));
+            samples.extend(vec![0.0; HEARD_RATE as usize]);
+            for p in samples.chunks(640) {
+                chat.hear(p.to_vec()).unwrap();
+            }
+            let answer = chat.answer().unwrap();
+            let event = answer
+                .spoken
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap()
+                .unwrap();
+            answer.stop();
+            let Spoken::Heard(raw) = event else {
+                panic!("expected transcript")
+            };
+            eprintln!("{voice}: {raw}");
+            for term in terms {
+                assert!(raw.to_lowercase().contains(term), "{voice}: {raw}");
+            }
+        }
+    }
+
+    // A caller resumes before the first recognition has finished. The writer
+    // must still have the missing subject when their continuation arrives.
+    chat.start_over().unwrap();
+    chat.hear(said("Samantha", "I am going to Paris.")).unwrap();
+    let partial = chat.answer().unwrap();
+    partial.stop();
+    let next = turn(&chat, &said("Samantha", "What is the weather today?"), None);
+    assert!(!next.stopped);
+    let told = writer.told.lock().unwrap();
+    let (previous, latest, _) = told.last().unwrap();
+    assert!(latest.to_lowercase().contains("weather"), "{latest}");
+    assert_eq!(previous.len(), 1);
+    assert!(previous[0].0.contains("Paris") && previous[0].1.is_empty());
+    drop(told);
+
+    // The pack would silently truncate this last phrase. Force the long-turn
+    // path and verify that the call model hears the tail.
+    chat.start_over().unwrap();
+    chat.hear(vec![
+        0.0;
+        pr3_llamacpp::LONGEST_SECONDS * HEARD_RATE as usize
+    ])
+    .unwrap();
+    chat.hear(said("Samantha", "What is the capital of France?"))
+        .unwrap();
+    let reply = chat.answer().unwrap();
+    let event = reply
+        .spoken
+        .recv_timeout(Duration::from_secs(60))
+        .unwrap()
+        .unwrap();
+    reply.stop();
+    assert!(
+        matches!(&event, Spoken::Heard(s) if s.contains("France")),
+        "{event:?}"
+    );
 }

@@ -81,7 +81,7 @@ pub fn apply(
     command: Command<'_>,
     now: Timestamp,
 ) -> Result<Applied, String> {
-    apply_reviewed(memory, command, now, None)
+    apply_reviewed(memory, command, now, None, None)
 }
 
 pub fn apply_reviewed(
@@ -89,6 +89,7 @@ pub fn apply_reviewed(
     command: Command<'_>,
     now: Timestamp,
     review: Option<semantic::Review>,
+    spoken: Option<(pr3_core::SessionId, &str)>,
 ) -> Result<Applied, String> {
     match command {
         Command::Save { text, separate } => {
@@ -114,7 +115,15 @@ pub fn apply_reviewed(
                     });
                 }
             }
-            let id = add(memory, &text, now)?;
+            let mut provenance = Provenance::from_user(now);
+            if let Some((session, excerpt)) = spoken {
+                provenance.source = Source::Conversation {
+                    session,
+                    excerpt: excerpt.to_owned(),
+                    spoken: true,
+                };
+            }
+            let id = add_confirmed(memory, text.clone(), provenance)?;
             Ok(Applied {
                 tool: "save_memory",
                 arguments: serde_json::json!({"fact":text}).to_string(),
@@ -241,11 +250,18 @@ pub fn list(
 
 /// Something the user wants remembered, confirmed from the start.
 pub fn add(memory: &SharedMemory, text: &str, now: Timestamp) -> Result<i64, String> {
-    let text = cleaned(text)?;
+    add_confirmed(memory, cleaned(text)?, Provenance::from_user(now))
+}
+
+fn add_confirmed(
+    memory: &SharedMemory,
+    text: String,
+    provenance: Provenance,
+) -> Result<i64, String> {
     let new = NewMemory {
         text,
         status: Status::Confirmed,
-        provenance: Provenance::from_user(now),
+        provenance,
     };
     Ok(lock(memory).remember(new).map_err(|e| e.to_string())?.0)
 }

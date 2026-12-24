@@ -22,7 +22,7 @@ A request that carries what the phone's memory holds - the memory notes PR3 give
 
 Sharing a memory or moving a task is a separate user choice. The current protocol supports one peer and foreground sync. A task has one editable owner. Document and research snapshots stay on the device that imported or collected them. [Continuity acceptance](continuity-checklist.md)
 
-Any future provider action must bind approval to the exact validated request and keep the provider credential under the same authority. A node holding its own unrestricted provider credential could bypass the phone’s decision. Scheduled background work and sealed push notifications are roadmap items. [Trust model](security.md#71-threat-model) · [Milestone M2](roadmap.md#milestone-m2---android--desktop-hybrid-weeks-914)
+Any future provider action must bind approval to the exact validated request and keep the provider credential under the same authority. A node holding its own unrestricted provider credential could bypass the phone’s decision. Scheduled background work and sealed push notifications are roadmap items. [Trust model](security.md#71-threat-model) · [Milestone register](roadmap.md#milestone-register)
 
 ### 6.4 OEM / Embedded
 
@@ -30,14 +30,15 @@ The core’s embedded-target checks cover compilation. An OEM deployment would a
 
 ### 6.5 What ships where
 
-| Target | Available on Rust main | Remaining work |
+| Target | Implemented in the Rust workspace | Limits and remaining work |
 |---|---|---|
-| Android | Tauri app, local GGUF inference and a paired computer | Physical-device acceptance for document research, latency and continuity |
+| Android | Tauri app, local GGUF, calls, push-to-talk, offline spreadsheet workflows and a paired computer | [Device acceptance](android-acceptance.md) for voice, background replies, files, research and continuity |
 | iOS / iPadOS | Tauri app and simulator build | Physical-device release validation |
 | macOS | Tauri app, local GGUF inference and serving paired devices | Controlled-power benchmarks and recovery testing |
 | Windows / Linux | Desktop packages | Requires Windows Credential Manager or a Linux desktop Secret Service with a persistent default keyring. See [storage recovery](storage-recovery.md). |
-| Browser | Standalone Wasm core, verified GGUF downloads, on-device chat, opt-in Tavily search, calculator and approval previews | Downloaded weights are cached per site. Reload clears messages, tool traces and the search credential. Native approvals and device pairing require additional host integrations. See [browser workspace](development.md#browser-workspace). |
-| Embedded hosts | Core portability checks | Host bindings, C client and platform integration are roadmap work. See the [milestones](roadmap.md). |
+| Browser | Standalone Wasm core, verified GGUF downloads, on-device chat, opt-in Tavily search, calculator, photo conversion, workbook analysis and approval previews | Downloaded weights are cached per site. Reload clears messages, tool traces and the search credential. Native approvals and device pairing require additional host integrations. See [browser workspace](development.md#browser-workspace). |
+| Server | [SGLang inference server](development.md#running-pr3-node-with-sglang) and local [file commands](../crate/pr3-node/src/main.rs) | The model server does not own task history or run scheduled jobs. App integration and device qualification remain open. |
+| Embedded hosts | Core portability checks, [digit recognition](photos-to-excel.md) and [calculations on host-supplied rows](excel-analysis.md#server-and-embedded-hosts) | Host bindings, C client and hardware qualification remain open. See the [milestones](roadmap.md#milestone-register). |
 
 ### 6.6 Core portability checks
 

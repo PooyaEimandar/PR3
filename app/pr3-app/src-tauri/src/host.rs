@@ -24,6 +24,7 @@ use crate::actions::{self, Actions};
 use crate::task::{
     self, Answer, Continued, Export, Fold, FollowingUp, Opened, TaskCard, TaskView, Tasks,
 };
+use crate::voice_call::SpokenTurn;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -582,26 +583,10 @@ impl Host {
         self.tasks().map_err(|e| e.to_string())?.hold_call_thread()
     }
 
-    /// Keeps one exchange of a call in the conversation's task, as if it had been typed
-    /// and answered (docs Sec. 4.8): the chat shows it, and a typed follow-up goes on
-    /// from it. The call ran on its own model, with no tools or memory, so nothing else
-    /// is recorded. Refused while a typed message is being answered.
-    pub fn record_call_turn(&self, heard: &str, reply: &str) -> Result<Option<Opened>, String> {
-        let (id, opened) = {
-            let mut tasks = self.tasks().map_err(|e| e.to_string())?;
-            tasks.turn_idle()?;
-            let (id, opened) = tasks.begin(heard, now());
-            tasks.end(id, Ok(reply.to_string()), now());
-            tasks.persistence_result(id)?;
-            (id, opened)
-        };
-        // The task's next turn reads its exchanges back from the task list, this one
-        // with them.
-        self.core()
-            .map_err(|e| e.to_string())?
-            .forget(id)
-            .map_err(|e| e.to_string())?;
-        Ok(opened)
+    pub(crate) fn call_context(&self) -> Vec<String> {
+        self.tasks()
+            .map(|tasks| tasks.call_context())
+            .unwrap_or_default()
     }
 
     /// Moves the last exchange, which seemed to start something new, into a task of its
@@ -918,7 +903,25 @@ impl Host {
     where
         F: FnMut(TurnEvent) + Send + 'static,
     {
-        self.send_with_controls(text, None, utc_offset_minutes, on_event)
+        self.send_with_controls(text, None, None, utc_offset_minutes, on_event)
+            .await
+    }
+
+    /// The same chat boundary for a released voice note and a hands-free turn.
+    pub(crate) async fn send_spoken<F>(
+        &self,
+        text: String,
+        mut controls: chat::ChatControls,
+        speech: SpokenTurn,
+        offset: i32,
+        on_event: F,
+    ) -> Result<Vec<Action>, HostError>
+    where
+        F: FnMut(TurnEvent) + Send + 'static,
+    {
+        controls.spoken = true;
+        controls.validate().map_err(HostError::Host)?;
+        self.send_with_controls(text, Some(controls), Some(speech), offset, on_event)
             .await
     }
 
@@ -926,6 +929,7 @@ impl Host {
         &self,
         text: String,
         controls: Option<chat::ChatControls>,
+        speech: Option<SpokenTurn>,
         utc_offset_minutes: i32,
         mut on_event: F,
     ) -> Result<Vec<Action>, HostError>
@@ -938,14 +942,35 @@ impl Host {
         self.erase_expired_tasks();
         let (session, opened) = {
             let mut tasks = self.tasks()?;
-            tasks.idle().map_err(HostError::Host)?;
-            tasks.begin(&text, now())
+            if let Some((lease, stop)) = speech.as_ref().and_then(|s| s.call.as_ref()) {
+                tasks
+                    .begin_call_turn(lease, Arc::clone(stop), &text, now())
+                    .map_err(HostError::Host)?
+            } else {
+                tasks.idle().map_err(HostError::Host)?;
+                tasks.begin(&text, now())
+            }
         };
         if let Some(opened) = opened {
             on_event(TurnEvent::TaskOpened(opened));
         }
-        self.send_started(session, text, controls, utc_offset_minutes, on_event)
-            .await
+        self.send_started(
+            session,
+            text,
+            controls,
+            speech,
+            utc_offset_minutes,
+            on_event,
+        )
+        .await
+    }
+
+    pub(crate) fn task_running(&self, id: SessionId) -> Result<bool, String> {
+        Ok(self
+            .tasks()
+            .map_err(|e| e.to_string())?
+            .cancellation(id)
+            .is_some())
     }
 
     pub fn stop_task(&self, id: SessionId) -> Result<(), String> {
@@ -1020,7 +1045,7 @@ impl Host {
             }
             controls = Some(original);
         }
-        self.send_started(id, text, controls, utc_offset_minutes, on_event)
+        self.send_started(id, text, controls, None, utc_offset_minutes, on_event)
             .await
     }
 
@@ -1043,6 +1068,7 @@ impl Host {
         session: SessionId,
         text: String,
         controls: Option<chat::ChatControls>,
+        speech: Option<SpokenTurn>,
         utc_offset_minutes: i32,
         mut on_event: F,
     ) -> Result<Vec<Action>, HostError>
@@ -1062,6 +1088,9 @@ impl Host {
                 emit(event);
             }
         };
+        // An interrupted speech classifier must not leave an unrestricted Web
+        // retry. Grant that permission only after the turn passes voice routing.
+        let classify_web = speech.is_some() && controls.as_ref().is_some_and(|c| c.web);
         let mut documents = None;
         let persisted = if let Some(controls) = &controls {
             (|| {
@@ -1079,20 +1108,15 @@ impl Host {
                     .filter(|d| !d.ids.is_empty())
                     .map(|d| chat::ChatControls {
                         document_ids: d.ids.clone(),
+                        spoken: controls.spoken,
                         ..Default::default()
                     });
-                self.research_store
-                    .as_ref()
-                    .ok_or_else(|| HostError::Host("Chat needs persistent task storage".into()))?
-                    .lock()
-                    .map_err(|_| HostError::Host("Research storage is unavailable".into()))?
-                    .save_chat_request(
-                        session.0,
-                        &text,
-                        &serde_json::to_string(local.as_ref().unwrap_or(controls))
-                            .map_err(|e| HostError::Host(e.to_string()))?,
-                    )
-                    .map_err(|e| HostError::Host(e.to_string()))?;
+                let restricted = chat::ChatControls {
+                    spoken: true,
+                    ..Default::default()
+                };
+                let initial = if classify_web { &restricted } else { controls };
+                self.save_chat_request(session, &text, local.as_ref().unwrap_or(initial))?;
                 documents = lookup?;
                 Ok(())
             })()
@@ -1104,17 +1128,47 @@ impl Host {
         } else {
             Ok(())
         };
-        let result = if let Err(error) = persisted {
+        // Only speech recognition repairs and time-sensitive voice lookups
+        // need special handling. Ordinary utterances take the full chat path.
+        let spoken_language = speech.as_ref().map(SpokenTurn::language);
+        let mut controls = controls;
+        let prepared = match (persisted, speech, controls.as_mut()) {
+            (Err(e), _, _) => Err(e),
+            (Ok(()), Some(speech), Some(settings)) => {
+                let repair = speech.repair_needed(&text);
+                let route = documents.is_none() && crate::memory::command(&text).is_none();
+                let answer = if repair || route {
+                    self.prepare_speech(session, &text, settings, speech).await
+                } else {
+                    Ok(None)
+                };
+                answer.and_then(|reply| {
+                    if classify_web && route && settings.web && reply.is_none() {
+                        self.save_chat_request(session, &text, settings)?;
+                    }
+                    Ok(reply)
+                })
+            }
+            _ => Ok(None),
+        };
+        let result = if let Err(error) = prepared {
             Err(error)
+        } else if let Ok(Some(content)) = prepared {
+            Ok(vec![Action::Reply { session, content }])
         } else if let Some(command) = crate::memory::command(&text) {
-            self.capture_memory(session, &text, command, &mut recorded)
+            let spoken = controls.as_ref().is_some_and(|c| c.spoken);
+            self.capture_memory(session, &text, command, spoken, &mut recorded)
                 .await
         } else {
             self.turn(
                 session,
-                text,
-                controls,
-                documents,
+                chat::TurnRouting {
+                    utterance: &text,
+                    spoken_language,
+                    controls,
+                    documents,
+                    research: false,
+                },
                 utc_offset_minutes,
                 recorded,
             )
@@ -1152,11 +1206,80 @@ impl Host {
         result
     }
 
+    fn save_chat_request(
+        &self,
+        session: SessionId,
+        text: &str,
+        controls: &chat::ChatControls,
+    ) -> Result<(), HostError> {
+        self.research_store
+            .as_ref()
+            .ok_or_else(|| HostError::Host("Chat needs persistent task storage".into()))?
+            .lock()
+            .map_err(|_| HostError::Host("Research storage is unavailable".into()))?
+            .save_chat_request(
+                session.0,
+                text,
+                &serde_json::to_string(controls).map_err(|e| HostError::Host(e.to_string()))?,
+            )
+            .map_err(|e| HostError::Host(e.to_string()))
+    }
+
+    async fn prepare_speech(
+        &self,
+        session: SessionId,
+        text: &str,
+        controls: &mut chat::ChatControls,
+        speech: SpokenTurn,
+    ) -> Result<Option<String>, HostError> {
+        // Use the full research path for restricted sources, including a
+        // restriction retained from an earlier message in this thread.
+        if !speech.repair_needed(text) {
+            if !controls.document_ids.is_empty()
+                || !controls.websites.trim().is_empty()
+                || chat::arithmetic_expression(text).is_some()
+                || chat::saved_only(text)
+            {
+                return Ok(None);
+            }
+            if controls.web {
+                let prior = self.research_state(session)?;
+                let earlier = self.tasks()?.said(session);
+                let scope = pr3_tool::research_scope::SourceScope::from_user(
+                    prior.as_ref().map_or(text, |r| &r.topic),
+                    earlier.iter().map(String::as_str),
+                );
+                if scope.problem().is_some() || !scope.hosts().is_empty() {
+                    return Ok(None);
+                }
+            }
+        }
+        self.preempt_background();
+        let _settled = self.settling.lock().await;
+        self.cancelled(session)?;
+        let stop = self.tasks()?.cancellation(session).unwrap_or_default();
+        let text = text.to_owned();
+        let web = controls.web;
+        let (answer, allow_web) =
+            tauri::async_runtime::spawn_blocking(move || speech.prepare(&text, web, &stop))
+                .await
+                .map_err(|e| HostError::Host(e.to_string()))?
+                .map_err(HostError::Host)?;
+        self.cancelled(session)?;
+        controls.web &= allow_web;
+        if answer.is_some() {
+            // Restore this completed exchange from the task on the next turn.
+            self.core()?.forget(session)?;
+        }
+        Ok(answer)
+    }
+
     async fn capture_memory(
         &self,
         session: SessionId,
         utterance: &str,
         command: crate::memory::Command<'_>,
+        spoken: bool,
         emit: &mut (impl FnMut(TurnEvent) + Send),
     ) -> Result<Vec<Action>, HostError> {
         // The host answers this explicit command instead of a model. Keep the core's
@@ -1203,7 +1326,13 @@ impl Host {
                 };
                 review.and_then(|review| {
                     self.cancelled(session).map_err(|e| e.to_string())?;
-                    crate::memory::apply_reviewed(memory, command, now(), review)
+                    crate::memory::apply_reviewed(
+                        memory,
+                        command,
+                        now(),
+                        review,
+                        spoken.then_some((session, utterance)),
+                    )
                 })
             }
         };
@@ -1264,15 +1393,16 @@ impl Host {
     async fn turn<F>(
         &self,
         session: SessionId,
-        text: String,
-        controls: Option<chat::ChatControls>,
-        documents: Option<chat::document_lookup::Lookup>,
+        mut routing: chat::TurnRouting<'_>,
         utc_offset_minutes: i32,
         on_event: F,
     ) -> Result<Vec<Action>, HostError>
     where
         F: FnMut(TurnEvent) + Send + 'static,
     {
+        let text = routing.utterance;
+        let controls = &routing.controls;
+        let documents = &routing.documents;
         self.preempt_background();
         let settled = self.settling.lock().await;
         self.cancelled(session)?;
@@ -1285,14 +1415,14 @@ impl Host {
                 .as_ref()
                 .is_none_or(|c| c.document_ids.is_empty() && c.websites.trim().is_empty())
             && self.tools.contains_key("calculate")
-            && let Some(expression) = chat::arithmetic_expression(&text)
+            && let Some(expression) = chat::arithmetic_expression(text)
         {
             let arguments = serde_json::json!({"expression": expression}).to_string();
             let queue = self
                 .core()?
                 .start_tool_turn(
                     session,
-                    &text,
+                    text,
                     view::ProposedToolCall {
                         name: "calculate",
                         arguments: &arguments,
@@ -1307,10 +1437,8 @@ impl Host {
                     queue,
                     utc_offset_minutes,
                     chat::TurnRouting {
-                        utterance: &text,
                         controls: None,
-                        research: false,
-                        documents: None,
+                        ..routing
                     },
                     on_event,
                 )
@@ -1318,26 +1446,26 @@ impl Host {
         }
         let research_turn = if documents.is_some() {
             false
-        } else if let Some(controls) = &controls {
-            (controls.web && chat::lookup_name(&text).is_some_and(|name| !self.knows(&name)))
-                || (!controls.web && self.earlier_research(session, &text)?)
+        } else if let Some(controls) = controls {
+            (controls.web && chat::lookup_name(text).is_some_and(|name| !self.knows(&name)))
+                || (!controls.web && self.earlier_research(session, text)?)
                 || chat::direct_research(
-                    &text,
+                    text,
                     self.research_state(session)?.is_some(),
                     self.tasks()?.chat_entries(session),
                     controls.web && self.backend().supports_search_routing(),
                 )
         } else {
-            self.research_state(session)?.is_some() || pr3_tool::research::command(&text).is_some()
+            self.research_state(session)?.is_some() || pr3_tool::research::command(text).is_some()
         };
         if documents.is_none() && !research_turn && self.research_state(session)?.is_none() {
             self.catch_up(session, &on_event, &stop).await?;
         }
         self.cancelled(session)?;
         if research_turn && let Some(controls) = &controls {
-            self.prepare_chat_research(session, &text, controls, true)?;
+            self.prepare_chat_research(session, text, controls, true)?;
         } else if controls.is_none()
-            && let Some((topic, web)) = pr3_tool::research::command(&text)
+            && let Some((topic, web)) = pr3_tool::research::command(text)
         {
             if !self.tools.contains_key(pr3_tool::research::SEARCH) {
                 return Err(HostError::Host(
@@ -1358,7 +1486,7 @@ impl Host {
                 // keeps this turn on the device anyway, or on a device that answers
                 // itself. Otherwise one fact about PR3 would keep every turn off a
                 // paired computer.
-                let found = pr3_tool::memory::found_notes(memory, &text, now());
+                let found = pr3_tool::memory::found_notes(memory, text, now());
                 if found.is_empty() && !self.backend().answers_on_device() {
                     found
                 } else {
@@ -1367,6 +1495,20 @@ impl Host {
             }
             _ => Vec::new(),
         };
+        if controls.as_ref().is_some_and(|c| c.spoken)
+            && !research_turn
+            && documents.is_none()
+            && self.backend().answers_on_device()
+            && let Some(name) = self
+                .tasks()?
+                .said(session)
+                .iter()
+                .rev()
+                .take(9)
+                .find_map(|s| crate::voice_call::name_in(s))
+        {
+            notes.push(format!("The caller introduced themselves in this chat as {name}. If asked whether you know them, say their name first. Respect later corrections."));
+        }
         // Only these may not leave the device; a task's own wording and the research
         // topic below may.
         let private = !notes.is_empty();
@@ -1383,13 +1525,13 @@ impl Host {
         } else {
             let tasks = self.tasks()?;
             let earlier = tasks.said(session);
-            if restoring || research_turn || chat::lookup_name(&text).is_some() {
-                pr3_tool::memory::task_context(&earlier, &text)
+            if restoring || research_turn || chat::lookup_name(text).is_some() {
+                pr3_tool::memory::task_context(&earlier, text)
             } else if earlier.len().saturating_sub(1) > remembered {
                 // The current user message is persisted before entering the core.
                 // Compare with retained history, not summary existence: a failed
                 // summary can still leave older exchanges outside the model window.
-                pr3_tool::memory::relevant_task_context(&earlier, &text)
+                pr3_tool::memory::relevant_task_context(&earlier, text)
             } else {
                 None
             }
@@ -1405,7 +1547,7 @@ impl Host {
         let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
         let queue = self.step(view::Input::Utterance {
             session,
-            content: &text,
+            content: text,
             notes: &notes,
             at: now(),
         })?;
@@ -1414,19 +1556,9 @@ impl Host {
         }
         // Not held while the turn runs: a confirmation card can wait for minutes.
         drop(settled);
-        self.finish_turn(
-            session,
-            queue,
-            utc_offset_minutes,
-            chat::TurnRouting {
-                utterance: &text,
-                controls,
-                research: research_turn,
-                documents,
-            },
-            on_event,
-        )
-        .await
+        routing.research = research_turn;
+        self.finish_turn(session, queue, utc_offset_minutes, routing, on_event)
+            .await
     }
 
     async fn finish_turn<F>(
@@ -1600,6 +1732,7 @@ impl Host {
     {
         let chat::TurnRouting {
             utterance,
+            spoken_language,
             controls,
             research: mut research_turn,
             documents,
@@ -1713,10 +1846,14 @@ impl Host {
                             }
                         });
                         if ready {
-                            request.messages.push(Message::new(Role::System, "Use answer_documents now if the retrieved passages answer the latest question. Choose an exact quotation and its source ID. Cite each distinct requirement once. If evidence is insufficient, say so.".into(), now()));
+                            request.messages.push(Message::new(Role::System, "Use answer_documents now. Include only exact quotations that directly answer the latest question. Cite each distinct requirement once. If evidence is insufficient, return empty citations.".into(), now()));
                             if let Some(spec) = request.tools.first_mut() {
+                                spec.description = "Report the exact answer from retrieved passages, or report missing evidence with an empty citations array.".into();
                                 let mut schema: Value = serde_json::from_str(&spec.parameters)
                                     .map_err(|e| HostError::Host(e.to_string()))?;
+                                schema["properties"]["citations"]["description"] = serde_json::json!(
+                                    "Use [] when the requested fact is absent. Otherwise supply 1 to 3 exact quotations with their source IDs."
+                                );
                                 schema["properties"]["citations"]["items"] = serde_json::json!({
                                     "type":"object", "properties":{"source":{"type":"string","enum":document_hits},"quote":{"type":"string"}},
                                     "required":["source","quote"],"additionalProperties":false
@@ -1743,6 +1880,16 @@ impl Host {
                                 &mut search_route,
                             )
                             .await?;
+                    }
+                    if controls.as_ref().is_some_and(|c| c.spoken)
+                        && !research_turn
+                        && documents.is_none()
+                    {
+                        crate::voice_call::guide_reply(
+                            &mut request,
+                            utterance,
+                            spoken_language.as_deref().unwrap_or("en"),
+                        );
                     }
                     let retrieval = if research_turn && research_answer.is_none() {
                         let retrieval = self.research_context(&mut request, utterance)?;
@@ -3248,6 +3395,37 @@ mod tests {
     }
 
     #[test]
+    fn calls_read_only_the_held_threads_user_words_and_keep_real_turn_times() {
+        let host = host(MockBackend::default());
+        let at = now();
+        let hold = host.hold_call_thread().unwrap();
+        assert!(host.call_context().is_empty());
+        {
+            let mut tasks = host.tasks().unwrap();
+            let (id, _) = tasks
+                .begin_call_turn(
+                    &Arc::downgrade(&hold),
+                    Arc::default(),
+                    "My name is Jana.",
+                    Timestamp(at.0 - 2345),
+                )
+                .unwrap();
+            tasks.end(id, Ok("An assistant guess.".into()), at);
+        }
+        assert_eq!(host.call_context(), ["My name is Jana."]);
+        let task = host.current_task().unwrap().unwrap();
+        assert_eq!(task.chat[1].response_ms, Some(2345));
+        drop(hold);
+        assert!(host.call_context().is_empty());
+        let again = host.hold_call_thread().unwrap();
+        assert_eq!(host.call_context(), ["My name is Jana."]);
+        drop(again);
+        host.new_topic().unwrap();
+        let _fresh = host.hold_call_thread().unwrap();
+        assert!(host.call_context().is_empty());
+    }
+
+    #[test]
     fn memories_can_be_kept_and_corrected_during_a_call() {
         use pr3_memory::{MemoryStore, NewMemory, Provenance, Status};
         let store = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
@@ -3705,6 +3883,12 @@ mod tests {
             ("(2 + 3) × 4 ÷ 2", "10"),
             ("1e-3 + .25", "0.251"),
             ("2 ^ 3 ^ 2", "512"),
+            ("What is 7 times 8?", "56"),
+            ("What is 1234*5678?", "7006652"),
+            ("Calculate 1234*5678", "7006652"),
+            ("Calculate 12.5 multiplied by 4 minus 1.", "49"),
+            ("What's (5 plus 4) divided by 3?", "3"),
+            ("How much is 8 × 7?", "56"),
         ] {
             let (sink, events) = std::sync::mpsc::channel();
             let actions = tauri::async_runtime::block_on(host.send_chat(
@@ -3744,6 +3928,11 @@ mod tests {
         for input in [
             "Explain 2 * 3",
             "2 * 3 and why?",
+            "What is 7 times 8 and how do you calculate it?",
+            "What is 3 times the price of 4 tickets?",
+            "What is 9/11?",
+            "What is 2026-12-08?",
+            "I called 3 times.",
             "چرا ۲ × ۳؟",
             "42",
             "1e-3",
@@ -3787,7 +3976,8 @@ mod tests {
                 .unwrap();
             let (sink, events) = std::sync::mpsc::channel();
             let actions = tauri::async_runtime::block_on(host.send_chat(
-                format!("Calculate {}", case.expression),
+                // Request prose to exercise the model's tool call and continuation.
+                format!("In a sentence, calculate {}", case.expression),
                 chat::ChatControls::default(),
                 0,
                 move |e| sink.send(e).unwrap(),
@@ -3817,7 +4007,7 @@ mod tests {
             store.lock().unwrap().push(t.clone())
         }));
 
-        let (result, events) = run(&host, "what is 1234*5678?");
+        let (result, events) = run(&host, "In a sentence, what is 1234*5678?");
         let actions = result.unwrap();
         assert!(matches!(
             actions.as_slice(),

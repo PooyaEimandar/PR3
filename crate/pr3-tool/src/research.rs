@@ -41,6 +41,11 @@ pub trait SearchWeb: Send + Sync {
     fn search_recent(&self, user_topic: &str) -> Result<Vec<SearchHit>, String> {
         self.search(user_topic)
     }
+    /// Current conditions use time-limited general results, including service
+    /// and forecast pages that don't appear in a news search.
+    fn search_live(&self, user_topic: &str) -> Result<Vec<SearchHit>, String> {
+        self.search(user_topic)
+    }
 }
 pub fn command(text: &str) -> Option<(&str, bool)> {
     for (prefix, web) in [

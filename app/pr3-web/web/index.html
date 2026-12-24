@@ -43,7 +43,7 @@
     <div id="models" class="pane" hidden>
       <h2>Models</h2>
       <div class="item active"><strong class="name" id="mode">No model loaded</strong>
-        <p class="meta" id="model-help">Download a model or choose a GGUF file to chat on this device.</p></div>
+        <p class="meta" id="model-help">Download a model or open a GGUF file.</p></div>
       <div class="item">
         <label class="field">Available models<select id="model-catalog" disabled></select></label>
         <p class="meta" id="cache-state" role="status"></p>
@@ -62,7 +62,7 @@
     </div>
     <div id="web" class="pane" hidden>
       <h2>Web search</h2>
-      <p class="meta">When Web is on, Tavily receives your search question and any websites you select. Your API key stays in this tab until reload.</p>
+      <p class="meta">Web sends your question and selected sites to Tavily. Reloading clears the key from this tab.</p>
       <form id="search-key-form" class="document-search"><input id="search-key" type="password" aria-label="Tavily API key" placeholder="Tavily API key" autocomplete="off" maxlength="512" required><button type="submit">Set key</button></form>
       <p id="search-key-status" class="meta" role="status">No Tavily key set.</p>
       <button type="button" id="forget-key" class="secondary small" hidden>Remove key</button>
@@ -77,7 +77,7 @@
   <main id="log" role="log" aria-label="Conversation" aria-live="polite"></main>
   <aside id="privacy-note" aria-labelledby="privacy-title" hidden>
     <div><strong id="privacy-title">Privacy note</strong>
-      <p>Your messages and tool traces live in this tab until you clear it or reload.</p></div>
+      <p>Clearing or reloading this tab erases chat and tool history.</p></div>
     <button id="privacy-close" type="button" class="quiet" aria-label="Close privacy note" title="Close">×</button>
   </aside>
   <form id="composer" autocomplete="off">
@@ -102,7 +102,7 @@
           <span id="research-scope" class="meta" role="status">On-device chat</span>
         </div>
       </details>
-      <input id="text" type="text" placeholder="Ask PR3…" aria-label="Message" maxlength="16384" required disabled>
+      <textarea id="text" rows="1" placeholder="Ask PR3…" aria-label="Message" maxlength="16384" required disabled></textarea>
       <button id="send" type="submit" aria-label="Send" title="Send" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg></button>
       <button id="stop" type="button" class="secondary" hidden>Stop</button>
     </div>

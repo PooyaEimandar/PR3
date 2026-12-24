@@ -64,13 +64,42 @@
           </svg> Spoken replies
         </button>
         <p id="voice-unavailable" class="meta" hidden></p>
+      <section id="calls" aria-labelledby="calls-title" hidden>
+        <h3 id="calls-title">Calls</h3>
+        <p id="calls-unavailable" class="meta" hidden></p>
+        <p class="meta">Audio stays on this device. Transcripts appear in chat.</p>
+        <div class="call-preferences">
+          <label class="field">
+            <span class="meta">Call language</span>
+            <select id="call-language" aria-label="The language of calls"></select>
+          </label>
+          <label class="field">
+            <span class="meta">Voice</span>
+            <select id="call-voice" aria-label="PR3's voice in calls">
+              <option value="female">Female</option>
+              <option value="male">Male</option>
+            </select>
+          </label>
+        </div>
+        <div class="pack-controls">
+          <p id="calls-state" class="meta"></p>
+          <div id="calls-choices" class="choices"></div>
+        </div>
+        <progress id="calls-progress" hidden></progress>
+        <p id="calls-error" class="error-text" hidden></p>
+        <p class="meta">LFM3-Omni · <button type="button" id="calls-licence" class="link">LFM Open License v1.0</button></p>
+        <details class="settings-help">
+          <summary>How voice works</summary>
+          <p>Hold the mic and release to send. Use Call for hands-free chat. Both share your model, memory, tools and Web setting.</p>
+          <p>Liquid AI restricts commercial use by companies with annual revenue of US$10 million or more, including affiliates.</p>
+        </details>
+      </section>
         <label id="voice-language" class="field" hidden>
           <span class="meta">PR3 listens in</span>
           <select aria-label="Listening language"></select>
         </label>
         <section id="voice-languages" aria-labelledby="voice-languages-title" hidden>
-          <h3 id="voice-languages-title">Your languages</h3>
-          <p class="meta">PR3 listens in one language at a time; with two or more on, the button beside the microphone switches between them. Each reply is spoken by a voice for the language it is written in.</p>
+        <h3 id="voice-languages-title">Languages</h3>
           <div id="voice-language-list"></div>
           <label class="field">
             <span class="meta">Add a language</span>
@@ -79,32 +108,13 @@
         </section>
         <section id="speech-pack" aria-labelledby="speech-pack-title" hidden>
           <h3 id="speech-pack-title">Speech pack</h3>
-          <p class="meta">PR3's own speech recognition hears 30 languages on this device, among them Persian and Arabic, wherever the device's own does not. What you say is turned into text on this device and never kept.</p>
+        <p class="meta">Offline dictation in 30 languages, including Persian and Arabic. Audio isn’t saved.</p>
+        <div class="pack-controls">
           <p id="speech-pack-state" class="meta"></p>
+          <div id="speech-pack-choices" class="choices"></div>
+        </div>
           <progress id="speech-pack-progress" hidden></progress>
           <p id="speech-pack-error" class="error-text" hidden></p>
-          <div id="speech-pack-choices" class="choices"></div>
-        </section>
-        <section id="calls" aria-labelledby="calls-title" hidden>
-          <h3 id="calls-title">Calls</h3>
-          <p class="meta">Calls use LFM3-Omni on this device for speech and your chat model for questions. With Web enabled and a search key, public questions can go to your search provider. Audio stays on this device and is never saved. The transcript appears in chat.</p>
-          <p id="calls-unavailable" class="meta" hidden></p>
-          <p id="calls-state" class="meta"></p>
-          <progress id="calls-progress" hidden></progress>
-          <p id="calls-error" class="error-text" hidden></p>
-          <div id="calls-choices" class="choices"></div>
-          <p class="meta">LFM3-Omni is Liquid AI's, under the LFM Open License v1.0: free to use, except for commercial use by a company that, with its affiliates, makes US$10 million or more a year. <button type="button" id="calls-licence" class="link">Read the licence</button></p>
-          <label class="field">
-            <span class="meta">Calls speak</span>
-            <select id="call-language" aria-label="The language of calls"></select>
-          </label>
-          <label class="field">
-            <span class="meta">PR3's voice</span>
-            <select id="call-voice" aria-label="PR3's voice in calls">
-              <option value="female">Female</option>
-              <option value="male">Male</option>
-            </select>
-          </label>
         </section>
       </div>
       <div id="memory" class="pane" hidden></div>
@@ -116,9 +126,9 @@
     <dialog id="recovery-code-dialog" class="confirm-dialog" aria-labelledby="recovery-code-title">
       <form method="dialog">
         <h2 id="recovery-code-title">Your recovery code</h2>
-        <p>Keep this code in a password manager or another safe place. Anyone with this code and your database can read your saved memories and threads.</p>
+      <p>Store this code securely. Anyone with the code and database can read your memories and chats.</p>
         <textarea id="recovery-code" aria-label="Recovery code" readonly spellcheck="false" rows="4"></textarea>
-        <p class="meta">The code restores access to an existing database. It cannot bring back deleted data or a lost device's files.</p>
+      <p class="meta">This code unlocks an existing database. It can’t restore lost files.</p>
         <div class="choices"><button type="submit" autofocus>Done</button></div>
       </form>
     </dialog>
@@ -133,7 +143,7 @@
     <dialog id="delete-dialog" class="confirm-dialog" aria-labelledby="delete-title">
       <form method="dialog">
         <h2 id="delete-title">Delete thread?</h2>
-        <p>This will permanently delete this thread. This can't be undone.</p>
+      <p>This permanently deletes the thread.</p>
         <div class="choices">
           <button type="submit" value="cancel" class="secondary">Cancel</button>
           <button type="submit" value="delete" class="danger">Delete</button>
@@ -175,28 +185,64 @@
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/></svg>
       </button>
       <div class="call-who">
-        <div class="call-avatar" aria-hidden="true">PR3</div>
+        <div class="call-avatar" aria-hidden="true">
+          <svg viewBox="0 0 160 160" focusable="false">
+            <defs>
+              <linearGradient id="call-silk" x2="0" y2="1">
+                <stop stop-color="#efffee"/>
+                <stop offset=".07" stop-color="#a4ff84"/>
+                <stop offset=".26" stop-color="#22ff5c" stop-opacity=".66"/>
+                <stop offset=".62" stop-color="#00d16a" stop-opacity=".12"/>
+                <stop offset="1" stop-color="#00c489" stop-opacity="0"/>
+              </linearGradient>
+              <radialGradient id="call-glow">
+                <stop stop-color="white"/>
+                <stop offset=".22" stop-color="#d1ffcf" stop-opacity=".96"/>
+                <stop offset=".6" stop-color="#56ff92" stop-opacity=".5"/>
+                <stop offset="1" stop-color="#08ff7b" stop-opacity="0"/>
+              </radialGradient>
+            </defs>
+            <g class="call-wave" fill="url(#call-silk)">
+              <path d="M-5 99C39 94 46 28 88 56S126 135 170 66V165H-5Z"/>
+              <path d="M-5 99C39 94 46 28 88 56S126 135 170 66C126 137 128 89 87 57S39 96-5 99" fill="#ceffb4"/>
+            </g>
+            <g class="call-wave" fill="url(#call-silk)">
+              <path d="M-5 63C16 30 43 121 87 79S135 17 168 76V168H-5Z"/>
+              <path d="M-5 63C16 30 43 121 87 79S135 17 168 76C135 23 129 42 89 82S12 33-5 63" fill="#cefff4"/>
+            </g>
+            <g class="call-wave" fill="url(#call-silk)">
+              <path d="M-8 80Q10 128 66 76T168 92V170H-8Z"/>
+              <ellipse cx="77" cy="80" rx="64" ry="19" fill="url(#call-glow)" transform="rotate(-17 77 80)"/>
+            </g>
+          </svg>
+        </div>
         <h2 id="call-name">PR3</h2>
         <p id="call-time">Connecting…</p>
         <p id="call-state" role="status"></p>
       </div>
       <p id="call-caption" dir="auto"></p>
       <div class="call-buttons">
-        <button type="button" id="call-speaker" class="call-round" aria-pressed="false">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9h4l5-4v14l-5-4H3z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
-          <span>Speaker</span>
-        </button>
-        <button type="button" id="call-mute-output" class="call-round" aria-pressed="false" title="Mute PR3’s voice and keep captions">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4"/><path class="muted-line" d="M3 3l18 18"/></svg>
-          <span>Mute PR3</span>
-        </button>
+        <div class="call-round call-output" data-output="speaker">
+          <select id="call-output" aria-label="Call audio" disabled>
+            <option value="speaker">Speaker</option>
+            <option value="mute">Mute</option>
+          </select>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path class="bluetooth" d="M5 6l13 12-6 4V2l6 4L5 18"/>
+            <path class="headset" d="M3 15v-3a9 9 0 0 1 18 0v3M3 13h4v7H5a2 2 0 0 1-2-2zM21 13h-4v7h2a2 2 0 0 0 2-2z"/>
+            <path class="phone" d="M7 2h10a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM10 5h4M11 19h2"/>
+            <path class="speaker" d="M3 9h4l5-4v14l-5-4H3zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/>
+            <path class="mute" d="M3 9h4l5-4v14l-5-4H3zM16 9l6 6m0-6-6 6"/>
+          </svg>
+          <span id="call-output-label" aria-hidden="true">Speaker</span>
+        </div>
         <button type="button" id="call-end" class="call-round end">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path class="fill" d="M12 9.5c-2.6 0-5.1.6-7.3 1.8a1.6 1.6 0 0 0-.8 1.6l.3 2a1.2 1.2 0 0 0 1.5 1l2.8-.8a1.2 1.2 0 0 0 .9-1.1v-1.4a12 12 0 0 1 5.2 0V14a1.2 1.2 0 0 0 .9 1.1l2.8.8a1.2 1.2 0 0 0 1.5-1l.3-2a1.6 1.6 0 0 0-.8-1.6A15.3 15.3 0 0 0 12 9.5z"/></svg>
           <span>End</span>
         </button>
-        <button type="button" id="call-mute" class="call-round" aria-pressed="false">
+        <button type="button" id="call-mute" class="call-round" aria-label="Mute microphone" aria-pressed="false" title="Mute your microphone" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zM18 11a6 6 0 0 1-12 0M12 17v4"/><path class="muted-line" d="M4 4l16 16"/></svg>
-          <span>Mute mic</span>
+          <span id="call-mute-label">Mute mic</span>
         </button>
       </div>
     </section>
@@ -224,15 +270,15 @@
               <div class="source-options">
                 <label for="research-websites">Only these websites (optional)</label>
                 <input id="research-websites" type="text" maxlength="200" autocomplete="off" placeholder="sqlite.org, docs.example.org" aria-describedby="research-websites-help" />
-                <p id="research-websites-help" class="meta">Up to four domains, including subdomains. A website restriction excludes local documents and stays with this thread. Choose New thread to broaden it.</p>
+                <p id="research-websites-help" class="meta">Up to four domains, including subdomains. This excludes local files. Start a new thread to widen the search.</p>
               </div>
             </details>
             <span id="research-scope" class="meta" role="status">Local documents</span>
           </div>
         </details>
-        <input id="text" type="text" placeholder="Ask PR3…" aria-label="Message" />
+        <textarea id="text" rows="1" placeholder="Ask PR3…" aria-label="Message"></textarea>
         <button id="voice-language-switch" type="button" aria-label="Switch the language PR3 listens in" hidden></button>
-        <button id="talk" type="button" aria-label="Talk with PR3" title="Talk with PR3: it answers aloud and listens again, until you tap here" hidden>
+        <button id="talk" type="button" aria-label="Hold to talk, release to send" aria-pressed="false" title="Hold to talk, release to send" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/></svg>
         </button>
         <button id="call" type="button" aria-label="Call PR3" title="Call PR3: talk out loud, and PR3 answers in its own voice" hidden>

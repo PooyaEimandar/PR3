@@ -59,4 +59,5 @@ fuzz/coverage/
 node_modules/
 
 bench/documents/result/
+bench/offline/result/
 bench/research/result/

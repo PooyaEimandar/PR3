@@ -31,12 +31,18 @@ pub(crate) struct Request {
     pub job: Job,
 }
 
+/// Kept on the queued request, never on the model or its shared context.
+pub(crate) enum AnswerMode {
+    Standard(crate::AnswerSettings),
+    Reason(u32),
+}
+
 pub(crate) enum Job {
     /// Answer, streaming the visible text.
     Answer {
         events: Sender<Event>,
         grammar: Option<String>,
-        settings: crate::AnswerSettings,
+        mode: AnswerMode,
     },
     /// Only read the conversation, as the prompt of the next answer, whose question
     /// begins with `opening`, will show it.
@@ -94,7 +100,7 @@ pub(crate) fn run(
             Job::Answer {
                 events,
                 grammar,
-                settings,
+                mode,
             } => {
                 // A caller that stopped listening ends its answer early.
                 let mut on_text = |text: &str| events.send(Event::Text(text.to_string())).is_ok();
@@ -102,7 +108,7 @@ pub(crate) fn run(
                     &messages,
                     &tools,
                     grammar.as_deref(),
-                    settings,
+                    mode,
                     &mut on_text,
                     stop,
                 );
@@ -344,14 +350,40 @@ impl<'m> Session<'m> {
         messages: &[ChatMessage],
         tools: &[ToolDef],
         grammar: Option<&str>,
-        settings: crate::AnswerSettings,
+        mode: AnswerMode,
         on_text: &mut dyn FnMut(&str) -> bool,
         stop: &AtomicBool,
     ) -> Result<ChatOutput, EngineError> {
         let model = self.model;
         let vocab = model.vocab();
-        let prompt = self.prompt_tokens(messages, tools)?;
         let n_ctx = self.config.n_ctx as usize;
+        let (settings, limit) = match mode {
+            AnswerMode::Standard(settings) => (settings, 0),
+            AnswerMode::Reason(limit) => (crate::AnswerSettings::default(), limit as usize),
+        };
+        let mut thinking = self.config.thinking || limit > 0;
+        let mut prompt = self.prompt_for(messages, tools, thinking)?;
+        let visible_budget = settings
+            .max_new_tokens
+            .unwrap_or(self.config.max_new_tokens) as usize;
+        let mut closing = Vec::new();
+        let mut allowance = 0;
+        if limit > 0 {
+            // Use the same trusted delimiters as the template. Never displace
+            // the user's input or the reserved answer just to fit more thought.
+            closing = if self.format == PromptFormat::Qwen4 {
+                vocab.tokenize(b"</think>", false, true)
+            } else {
+                vocab.tokenize(b"\n\n</think>\n\n", false, true)
+            };
+            allowance = limit
+                .min(n_ctx.saturating_sub(prompt.tokens.len() + visible_budget + closing.len()));
+            if allowance == 0 || closing.is_empty() {
+                thinking = false;
+                allowance = 0;
+                prompt = self.prompt_for(messages, tools, thinking)?;
+            }
+        }
         let mut batch = LlamaBatch::new(n_ctx, 1);
 
         // Process only what the context has not seen.
@@ -398,7 +430,7 @@ impl<'m> Session<'m> {
         let mut sampler = LlamaSampler::chain_simple(samplers);
 
         // Model bytes → UTF-8 → hide a leading <think> block → pull out <tool_call>s.
-        let mut output = pr3_prompt::Output::new(self.format, self.config.thinking);
+        let mut output = pr3_prompt::Output::new(self.format, thinking);
         let mut answer = String::new();
         // Hidden text (reasoning, a tool call's body) still asks `on_text` whether to go
         // on, with "", so a Stop meanwhile ends the answer at the next token.
@@ -407,18 +439,25 @@ impl<'m> Session<'m> {
             on_text(&visible)
         };
 
-        let budget = n_ctx.saturating_sub(prompt.len()).min(
-            settings
-                .max_new_tokens
-                .unwrap_or(self.config.max_new_tokens) as usize,
-        );
+        let mut remaining = visible_budget.min(n_ctx.saturating_sub(prompt.len()));
         let mut completion_tokens = 0u32;
-        for _ in 0..budget {
+        while remaining > 0 {
             if stop.load(Ordering::Relaxed) {
                 return Err(EngineError::Stopped);
             }
-            // `sample` also records the token for the repetition penalty.
-            let token = sampler.sample(&self.ctx, batch.n_tokens() - 1);
+            let reasoning = allowance > 0 && output.is_thinking();
+            // Do not let an unfinished reasoning block consume the answer.
+            // Feed the delimiter to both the model and the streaming filter.
+            let exhausted = reasoning && completion_tokens as usize >= allowance;
+            let token = (!exhausted).then(|| sampler.sample(&self.ctx, batch.n_tokens() - 1));
+            if reasoning && token.is_none_or(|t| vocab.is_eog(t)) {
+                if !emit(output.push(b"</think>"), &mut answer) {
+                    return Err(EngineError::Stopped);
+                }
+                self.decode(&mut batch, &closing, self.cache.tokens.len(), true)?;
+                continue;
+            }
+            let Some(token) = token else { break };
             if vocab.is_eog(token) {
                 break;
             }
@@ -430,6 +469,9 @@ impl<'m> Session<'m> {
                 break;
             }
             completion_tokens += 1;
+            if !reasoning {
+                remaining -= 1;
+            }
             let more = emit(output.push(&piece), &mut answer);
             let position = self.cache.tokens.len();
             self.decode(&mut batch, &[token], position, true)?;
@@ -595,9 +637,9 @@ impl<'m> Session<'m> {
         mut prompt: Prompt,
         messages: &[&ChatMessage],
         tools: &[ToolDef],
+        thinking: bool,
     ) -> Prompt {
-        prompt.report_grammar =
-            pr3_prompt::report_grammar(messages, tools, self.format, self.config.thinking);
+        prompt.report_grammar = pr3_prompt::report_grammar(messages, tools, self.format, thinking);
         if self.config.capture_prompt_evidence {
             let report = tools.iter().any(|tool| tool.report && tool.read_only);
             prompt.evidence = Some(crate::PromptEvidence {
@@ -627,10 +669,19 @@ impl<'m> Session<'m> {
         messages: &[ChatMessage],
         tools: &[ToolDef],
     ) -> Result<Prompt, EngineError> {
+        self.prompt_for(messages, tools, self.config.thinking)
+    }
+
+    fn prompt_for(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+        thinking: bool,
+    ) -> Result<Prompt, EngineError> {
         let budget = pr3_prompt::Budget {
             n_ctx: self.config.n_ctx,
             max_new_tokens: self.config.max_new_tokens,
-            thinking: self.config.thinking,
+            thinking,
         };
         let fitted = pr3_prompt::fit(self.format, messages, tools, budget, &mut |rendered| {
             let prompt = self.tokenize(rendered);
@@ -641,6 +692,7 @@ impl<'m> Session<'m> {
             fitted.prompt,
             &fitted.window.iter().collect::<Vec<_>>(),
             tools,
+            thinking,
         ))
     }
 }

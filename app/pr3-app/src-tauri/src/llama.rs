@@ -7,7 +7,9 @@ use pr3_core::{GenerationInfo, InferenceRequest, ProposedToolCall};
 use pr3_llamacpp::{ChatOutput, Engine, EngineConfig, EngineError};
 
 use crate::host::{Backend, Generation};
-use crate::shaping::{chat, shape};
+use crate::shaping::{Mode, chat, shape};
+
+mod effort;
 
 pub struct LlamaBackend {
     engine: Engine,
@@ -143,18 +145,40 @@ impl Backend for LlamaBackend {
         request: &InferenceRequest,
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Generation, String> {
-        let shaped = shape(request);
-        let out = self
-            .engine
-            .answer(
+        let mut shaped = shape(request);
+        let choice = if shaped.mode == Mode::Chat && self.engine.format().opens_think(true) {
+            effort::choose(&self.engine, request, on_token).map_err(|e| e.to_string())?
+        } else {
+            effort::Choice::default()
+        };
+        let out = if choice.reason {
+            effort::focus(&mut shaped.messages);
+            self.engine.answer_with_reasoning(
+                &shaped.messages,
+                &shaped.tools,
+                effort::MAX_THINKING,
+                on_token,
+            )
+        } else {
+            self.engine.answer(
                 &shaped.messages,
                 &shaped.tools,
                 shaped.grammar(),
                 shaped.settings(),
                 on_token,
             )
-            .map_err(|e| e.to_string())?;
-        Ok(self.generation(out))
+        }
+        .map_err(|e| e.to_string())?;
+        let mut generation = self.generation(out);
+        generation.info.prompt_tokens = generation
+            .info
+            .prompt_tokens
+            .saturating_add(choice.prompt_tokens);
+        generation.info.completion_tokens = generation
+            .info
+            .completion_tokens
+            .saturating_add(choice.completion_tokens);
+        Ok(generation)
     }
 
     fn read_ahead(&self, request: &InferenceRequest, opening: &str) -> Box<dyn FnOnce() + Send> {

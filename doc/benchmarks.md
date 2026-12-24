@@ -51,9 +51,27 @@ Candidate suites to evaluate for fit:
 - **Agent tasks:** GAIA, τ-bench, AgentBench, BFCL (function calling), selected WebArena/OSWorld-style tasks if appropriate.
 - **Coding integrations:** SWE-bench Verified with consistent tool and environment budgets.
 - **Model reasoning:** MMLU-Pro, GPQA-style tests, LiveCodeBench and other model benchmarks when comparing specific weights (not claiming runtime intelligence).
-- **Custom PR3-Personal-200:** [v2](../bench/personal/README.md) implements 200 consent-safe synthetic desktop tasks covering recall, correction, isolation, deletion, email approval, interruption, task return, long conversations, untrusted pages and multilingual requests, with a frozen family-disjoint held-out split. Calendar, physical multi-device handoff and file-sharing remain target coverage. The older development suite stays in `bench/task` ([Sec. 8.6](#86-results-so-far)).
 
 Before adopting any benchmark, confirm its current rules and contamination policy. Do not publicly imply official benchmark certification without actual submission and acceptance.
+
+#### Offline evaluation for the current app
+
+The [email-era PR3-Personal-200 suite](../bench/personal/README.md) is retired and its runner is disabled. Preserve its results under the original versions. They cannot qualify today's app.
+
+The [offline development suite](../bench/offline/README.md) runs 36 synthetic tasks, six per family. Run `python3 bench/offline/run.py` at the repository root with the models already installed. Each attempt checks an observable outcome. Keep these known inputs and any regressions from the [Android checklist](android-acceptance.md) in development. Reserve fresh tasks for the held-out score.
+
+| Family | What the evaluator checks |
+|---|---|
+| Local documents | The answer points to the correct passage or identifies missing evidence. Removing the source prevents further use. |
+| Workbook review and export | The saved copy reopens, changes only the expected cells and retains the other worksheets and formulas. The original is intact. |
+| Photo transcription | Compare each extracted row and cell to the printed input before human correction. Score the corrected export separately. |
+| Memory | A new thread uses confirmed facts and excludes pending proposals from automatic recall. Corrections and deletions take effect. |
+| Interrupted tasks | Stop, restart and resume leave one consistent task. Cancelling a request never triggers an automatic retry. |
+| Voice follow-ups | Check both the transcript and the answer. Score corrections, interruptions and accidental sends separately. |
+
+For the replacement 200-task suite, freeze a versioned manifest, the development and held-out splits by task family, expected outcomes, scoring rules and budgets before the evaluation. Keep near-duplicates and known fixtures together on the development side. Include unfamiliar layouts and multilingual questions. Record platform, hardware, model, permissions and network isolation. Exercise the local path without a paired computer.
+
+Count a task once. Require the expected answer or abstention and the observable result, such as a correct cited passage or a reopened file with only the approved edits. Count timeouts and incomplete tasks as failures. Report successes over attempts by family and platform as well as overall. A critical permission bypass blocks release regardless of the score. Evaluate live web, handoff and scheduled work separately.
 
 ### 8.4 Research validity
 
@@ -67,12 +85,14 @@ Before adopting any benchmark, confirm its current rules and contamination polic
 | Release | Gate |
 |---|---|
 | Core alpha | `pr3-core` builds `no_std` on `thumbv7em-none-eabihf` and `wasm32-unknown-unknown` with every reachable panic site on the allowlist ([Sec. 4.2](architecture.md#42-rust-workspace-host-api-c-abi-and-protocol-client)); deterministic mock-agent test suite; cross-builds succeed; `pr3-client-c` compiles on Linux and round-trips the protocol |
-| Local MVP | ≥90% success on tightly scoped offline PR3-Personal tasks; no critical permission bypass in tests; platform-vs-bundled benchmark reported per platform |
+| Local MVP | ≥90% success on the held-out [offline tasks](#offline-evaluation-for-the-current-app), no critical permission bypass in tests and a platform-vs-bundled benchmark reported per platform |
 | Hybrid beta | >99% state reconciliation on fault-injection tests, zero duplicated simulated actions; authenticated handoff |
 | Security & quality beta | With a matched model on AgentDojo: zero unauthorized consequential actions and zero tool-argument exfiltration for PR3, against measured attack success for a plain tool-calling harness and OpenJarvis; benign-task utility within 10 points of the undefended harness (provisional); task-quality parity with OpenJarvis on the predeclared subset |
 | Actions beta | Zero unauthorized, duplicated or replayed consequential actions across sandbox connectors under fault injection and the [Sec. 12](quality-gates.md#12-build-cicd--quality-gates) red-team scenarios; deterministic amounts, limits and recipients exact on a gold test corpus |
 
 Targets may be revised only by a documented decision before final benchmark runs; a failed target must be reported rather than hidden.
+
+**Scope decision, 24 December 2026.** Replace the retired email tasks for future Local MVP evaluations with the current offline workflows in Sec. 8.3. Retain the 90% threshold, permission check and per-platform comparison. The gate stays open until the new suite is frozen and run. Publish a new baseline without combining scores across versions.
 
 ### 8.6 Results so far
 

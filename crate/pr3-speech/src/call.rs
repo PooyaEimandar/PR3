@@ -104,14 +104,19 @@ const START: usize = 8;
 /// Voiced frames in the window that cut into an answer: 240 ms, more than a cough or
 /// what is left of PR3's own voice after echo cancellation.
 const CUT_IN: usize = 12;
-/// A turn ends after this much quiet.
-const PAUSE: usize = SAMPLE_RATE * 7 / 10;
-/// Give someone interrupting time to pause between "wait" and their correction.
-const AFTER_CUT_IN: usize = SAMPLE_RATE * 11 / 10;
+/// While waiting silently the gate is more sensitive. Require 400 ms of speech
+/// in half a second before cancelling work for another turn.
+const WAIT_WINDOW: usize = 25;
+const WAIT_CUT_IN: usize = 20;
+/// Allow a breath between clauses before committing the question.
+const PAUSE: usize = SAMPLE_RATE;
+/// A caller interrupting playback may pause to check that it stopped before
+/// finishing a correction. Give that turn extra time without delaying normal turns.
+const AFTER_CUT_IN: usize = SAMPLE_RATE * 8 / 5;
 /// And at this length regardless: the model takes 30 seconds at once.
 const LONGEST_TURN: usize = SAMPLE_RATE * 30;
 /// Audio kept from before a turn starts, whose first sounds are quiet.
-const LEAD: usize = SAMPLE_RATE * 3 / 10;
+const LEAD: usize = (WAIT_WINDOW + 5) * FRAME;
 /// After PR3 speaks without echo cancellation, the microphone is ignored this long, so
 /// the room's echo of its last words is not heard as the user.
 const SETTLE: Duration = Duration::from_millis(300);
@@ -293,13 +298,7 @@ impl<'a> Turns<'a> {
             talker,
             on_event,
             control,
-            // Where PR3 listens only between its answers, no echo of its voice can be
-            // taken for the user, so quieter speech counts: a phone held away hears it so.
-            gate: if duplex {
-                Gate::default()
-            } else {
-                Gate::quiet_speech()
-            },
+            gate: Gate::default(),
             window: VecDeque::with_capacity(WINDOW),
             lead: VecDeque::with_capacity(LEAD),
             heard: Vec::new(),
@@ -343,7 +342,10 @@ impl<'a> Turns<'a> {
                 // What is not listened to does not teach the gate the room: learned
                 // as its floor, the silence put in while PR3 spoke made the room's own
                 // hiss sound like speech for half a minute after.
-                let voiced = !deaf && self.gate.voiced(frame);
+                // Echo is a risk only during playback. Between replies a phone
+                // with an echo canceler should hear quiet speech as well.
+                let playing = matches!(self.phase, Phase::Answering { speaking: true, .. });
+                let voiced = !deaf && self.gate.call_voiced(frame, playing);
                 self.listen(frame, voiced)?;
             }
             let whole = frames.len() * FRAME;
@@ -357,7 +359,15 @@ impl<'a> Turns<'a> {
     }
 
     fn listen(&mut self, frame: &[f32], voiced: bool) -> Result<(), SpeechError> {
-        if self.window.len() == WINDOW {
+        let waiting = matches!(
+            self.phase,
+            Phase::Answering {
+                speaking: false,
+                ..
+            }
+        );
+        let limit = if waiting { WAIT_WINDOW } else { WINDOW };
+        while self.window.len() >= limit {
             self.window.pop_front();
         }
         self.window.push_back(voiced);
@@ -392,7 +402,8 @@ impl<'a> Turns<'a> {
                 // can be interrupted. Discard playback frames on those devices.
                 let listening = self.duplex || !*speaking;
                 self.keep_lead(frame);
-                if listening && voiced && self.voiced_frames() >= CUT_IN {
+                let threshold = if waiting { WAIT_CUT_IN } else { CUT_IN };
+                if listening && voiced && self.voiced_frames() >= threshold {
                     self.cut_in();
                 }
             }
@@ -482,6 +493,8 @@ impl<'a> Turns<'a> {
                     }
                     self.speaker.play(&audio)?;
                     if !*speaking {
+                        // Quiet-room detections must not become an instant barge-in.
+                        self.window.clear();
                         *speaking = true;
                         (self.on_event)(CallEvent::Speaking);
                     }
@@ -779,6 +792,54 @@ mod tests {
     }
 
     #[test]
+    fn quiet_words_after_a_breath_stay_in_the_same_question_on_a_duplex_phone() {
+        let quiet_word = speech(600).into_iter().map(|s| s * 0.01).collect();
+        let mic = Played::new(
+            vec![quiet(500), speech(800), quiet(840), quiet_word, quiet(1200)],
+            true,
+        );
+        let model = Model::new(false);
+        let (seen, on_event) = events();
+        let call = Call::start(mic, Arc::new(Heard::default()), model.clone(), on_event).unwrap();
+        wait_for(&seen, |e| answered(e) == 1);
+        drop(call);
+        let heard = model.heard.lock().unwrap();
+        assert_eq!(heard.len(), 1);
+        assert!(heard[0] >= SAMPLE_RATE * 224 / 100 + PAUSE, "{heard:?}");
+    }
+
+    #[test]
+    fn a_brief_sound_does_not_cancel_silent_work_but_sustained_speech_does() {
+        let control = Control {
+            muted: AtomicBool::new(false),
+            output_muted: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        };
+        let mic = Played::new(vec![], true);
+        let speaker = Heard::default();
+        let model = Model::new(true);
+        let (_, handler) = events();
+        let mut turns = Turns::new(true, &*mic, &speaker, &*model, &handler, &control);
+        turns.phase = Phase::Answering {
+            reply: model.answer().unwrap(),
+            speaking: false,
+            done: None,
+        };
+        for _ in 0..WINDOW {
+            turns.listen(&[0.5; FRAME], true).unwrap();
+        }
+        for _ in 0..WAIT_WINDOW {
+            turns.listen(&[0.0; FRAME], false).unwrap();
+        }
+        assert!(!model.stopped.load(Ordering::SeqCst));
+        for _ in 0..WAIT_CUT_IN {
+            turns.listen(&[0.8; FRAME], true).unwrap();
+        }
+        assert!(model.stopped.load(Ordering::SeqCst));
+        assert!(turns.heard.ends_with(&[0.8; FRAME * WAIT_CUT_IN]));
+    }
+
+    #[test]
     fn talking_over_an_answer_stops_it_and_opens_the_next_turn() {
         let mic = Played::new(
             vec![
@@ -812,11 +873,11 @@ mod tests {
         let mic = Played::new(
             vec![
                 speech(600),
-                quiet(850),
+                quiet(1200),
                 speech(400),
-                quiet(800),
+                quiet(1400),
                 speech(800),
-                quiet(1300),
+                quiet(1800),
             ],
             true,
         );
@@ -833,15 +894,18 @@ mod tests {
         );
         assert_eq!(*speaker.stops.lock().unwrap(), 1);
         let heard = model.heard.lock().unwrap().clone();
-        assert_eq!(heard.len(), 2);
-        assert!(heard[1] >= 2 * SAMPLE_RATE + AFTER_CUT_IN, "{heard:?}");
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert!(
+            heard[1] >= SAMPLE_RATE * 26 / 10 + AFTER_CUT_IN,
+            "{heard:?}"
+        );
         drop(call);
     }
 
     #[test]
     fn without_echo_cancellation_talking_during_an_answer_is_not_heard() {
         let mic = Played::new(
-            vec![speech(800), quiet(900), speech(800), quiet(200)],
+            vec![speech(800), quiet(1200), speech(800), quiet(200)],
             false,
         );
         let speaker = Arc::new(Heard::default());
@@ -908,7 +972,7 @@ mod tests {
         let call = Call::start(mic.clone(), speaker.clone(), Model::new(false), on_event).unwrap();
         let ask = || {
             let mut script = mic.script.lock().unwrap();
-            script.extend([speech(800), quiet(900)]);
+            script.extend([speech(800), quiet(1100)]);
         };
         call.mute_output(true);
         ask();

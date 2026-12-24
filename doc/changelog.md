@@ -2,16 +2,42 @@
 
 Part of the [PR3 documentation](README.md). Newest first; each version records what changed in the design and why.
 
+## Unreleased - Adaptive reasoning
+
+- In chat, calls and push-to-talk, the active model decides whether the question benefits from extra reasoning. Simple requests keep a direct reply. The decision and private reasoning stay out of the conversation.
+- Interrupting a reply also stops the reasoning step. The next question gets a fresh decision even after a tool runs.
+
+## Unreleased - Android replies
+
+- PR3 keeps answering when you switch apps on Android. Its temporary notification contains no chat text.
+- A reloaded screen follows the original answer and keeps **Stop** available. If the whole process closes, **Edit last request** puts the question back in an empty composer for review. It never sends automatically.
+
 ## Unreleased - Excel in chat
 
 - Workbook questions, reviews and proposed changes stay in the current conversation. Remove the attachment to resume ordinary chat.
 - Reviews recognize repeated subtotals and identify missing calculations. PR3 can propose formulas for blank cells and verify them against the original before saving a copy.
 - Worksheet totals avoid counting line items and their verified subtotals twice. Column-specific repairs use the 32-change limit after selecting the column.
+- Revised copies refresh formula previews across all worksheets, including references to later cells, anchored references, division and range statistics. Excel recalculates unresolved formulas when the copy opens.
 - Export keeps manual edits and respects removed formulas. PR3 checks for missing inputs and text substitutions before saving.
 - **Export report** saves the analysis. **Save revised copy** keeps the original worksheets and applies the pending changes. Android opens a local file picker for the revised workbook.
 
 ## Unreleased - Voice conversations
 
+- Releasing push-to-talk closes the speech pack microphone before waiting for a slow transcription. PR3 reuses a completed preview when no new audio arrived and discards isolated taps.
+- The speech model skips its own conversation processing when the chat host supplies every answer. If the host fails, the voice model cannot invent a substitute reply.
+- At the start of a call, a recent message from the same thread can help distinguish two readings of an uncertain word. Recognition now considers a word at the start of the utterance too.
+
+- Calls and push-to-talk answer simple greetings in one short model pass. Questions that follow a greeting keep access to memory, tools and search.
+- A slow first launch waits for the native chat and speech services to initialize before checking storage.
+- Hold the microphone through pauses and release to send one message. Cancelling discards the recording. Your typed draft stays in place.
+- Hands-free calls and push-to-talk share the chat model, memory, tools and search permissions. Tool results and the full reply appear once in the thread.
+- The green light on the call screen moves while PR3 speaks. It stays still when playback is muted or reduced motion is enabled.
+
+- Android 12 and newer use a connected hands-free car or headset for calls. The audio picker shows the active route. If a car disconnects or rejects the call, PR3 tries another available headset before the handset.
+- Changing the attachments while recording cancels the voice message. Reloading the screen releases the old microphone session so you can call again.
+- Slow voice warm-up no longer hides the call button. After a failed connection, you can call again without restarting PR3.
+- Calls can use recent messages you wrote in the same chat on this device. PR3 asks you to confirm spelled words and keeps interrupted introductions together with the next reply.
+- Call response times use the chat timer. They exclude audio playback.
 - The selected chat model answers substantive questions directly. Spoken corrections take precedence over earlier guesses.
 - With Web enabled and a search key, calls can look up public questions and use technical documentation. Ordinary questions still work offline.
 - On Android with echo cancellation, interrupting PR3 stops playback and gives the caller extra time to finish speaking.
@@ -20,7 +46,7 @@ Part of the [PR3 documentation](README.md). Newest first; each version records w
 
 ## Unreleased (17 December 2026) - Quiet pauses in voice calls
 
-- **Mute PR3** stops playback during a call and keeps captions and responses flowing. **Mute mic** controls the microphone independently.
+- Choose **In phone**, **Speaker** or **Mute** for call audio on phones. Captions continue when audio is muted. **Mute mic** mutes your own microphone independently.
 - PR3 shows the **Thinking** animation while preparing a reply. The first sound after a question is part of the answer, even when the writer takes time or fails.
 - Call replies use short conversational sentences. The voice keeps titles and initials with names and can start speaking a complete quoted sentence while the next one is being written.
 - The startup speed check synthesizes a greeting in the call’s language and discards the audio. The caller still hears the usual greeting once.

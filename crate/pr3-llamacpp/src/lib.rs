@@ -39,7 +39,7 @@ pub use pr3_prompt::{
     REQUIRED_READ_SCHEMA_KEY, ToolCallText, ToolDef, saved_evidence_view,
 };
 
-use crate::session::{Event, Job, Request};
+use crate::session::{AnswerMode, Event, Job, Request};
 
 /// llama.cpp's backend may be initialised once per process.
 static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
@@ -98,8 +98,8 @@ pub struct EngineConfig {
     /// writing the answer a token at a time, which waits on memory; `None` for
     /// llama.cpp's own number, four, as for writing.
     pub prompt_threads: Option<u32>,
-    /// Allow the model's reasoning block. Off by default: answers stay short and fast,
-    /// and long reasoning belongs on the node (docs Sec. 4.3).
+    /// Allow a reasoning block by default. The app leaves this off and uses
+    /// [`Engine::answer_with_reasoning`] for individual complex questions.
     pub thinking: bool,
     pub temperature: f32,
     pub top_p: f32,
@@ -270,7 +270,54 @@ impl Engine {
             settings,
             on_text,
             &mut |messages, tools, grammar, settings, emit| {
-                self.answer_once(messages, tools, grammar, settings, emit)
+                self.answer_once(
+                    messages,
+                    tools,
+                    grammar,
+                    AnswerMode::Standard(settings),
+                    emit,
+                )
+            },
+        )
+    }
+
+    /// Allow a bounded reasoning block for this conversational generation only.
+    /// Tool results always take the normal guarded path. A model without a
+    /// template-controlled reasoning block uses its ordinary chat settings.
+    pub fn answer_with_reasoning(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+        max_reasoning_tokens: u32,
+        on_text: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<ChatOutput, EngineError> {
+        if max_reasoning_tokens == 0
+            || !self.format.opens_think(true)
+            || !messages
+                .iter()
+                .rev()
+                .find(|m| m.role != ChatRole::System)
+                .is_some_and(|m| m.role == ChatRole::User && m.tool_calls.is_empty())
+            || tools.iter().any(|t| t.report)
+        {
+            return self.chat_with_tools_until(messages, tools, on_text);
+        }
+        // A new question may follow an earlier tool exchange. Preserve the
+        // guard and its private planning pass. Only the answer gets extra time.
+        let guarded = messages.iter().any(|m| m.role == ChatRole::Tool);
+        pr3_prompt::answer(
+            messages,
+            tools,
+            None,
+            AnswerSettings::default(),
+            on_text,
+            &mut |history, offered, grammar, settings, emit| {
+                let mode = if guarded && !offered.is_empty() {
+                    AnswerMode::Standard(settings)
+                } else {
+                    AnswerMode::Reason(max_reasoning_tokens)
+                };
+                self.answer_once(history, offered, grammar, mode, emit)
             },
         )
     }
@@ -280,7 +327,7 @@ impl Engine {
         messages: &[ChatMessage],
         tools: &[ToolDef],
         grammar: Option<&str>,
-        settings: AnswerSettings,
+        mode: AnswerMode,
         on_text: &mut dyn FnMut(&str) -> bool,
     ) -> Result<ChatOutput, EngineError> {
         let stopped = || EngineError::Decode("the model thread stopped".to_string());
@@ -291,7 +338,7 @@ impl Engine {
             job: Job::Answer {
                 events,
                 grammar: grammar.map(str::to_string),
-                settings,
+                mode,
             },
         };
         self.requests

@@ -373,6 +373,7 @@ mod tests {
                 },
                 now(),
                 Some(review),
+                None,
             )
             .unwrap();
             assert_eq!(applied.tool, "review_memory");

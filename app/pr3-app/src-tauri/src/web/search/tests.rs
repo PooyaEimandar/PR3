@@ -342,6 +342,22 @@ fn a_recent_search_asks_each_provider_for_dated_news_of_the_past_week() {
 }
 
 #[test]
+fn live_conditions_use_daily_general_results_on_both_providers() {
+    let (search, recorded, _) = fixture(Tavily, 200, r#"{"results":[]}"#, false);
+    search.search_live("local forecast").unwrap();
+    let wire = String::from_utf8(recorded.lock().unwrap().wire.clone()).unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["time_range"], "day");
+    assert_eq!(body["topic"], "general");
+    assert_eq!(body["query"], "local forecast");
+    assert_eq!(body["include_published_date"], true);
+    let (search, recorded, _) = fixture(Brave, 200, r#"{"web":{"results":[]}}"#, false);
+    search.search_live("local forecast").unwrap();
+    assert!(recorded.lock().unwrap().uris[0].ends_with("freshness=pd"));
+}
+
+#[test]
 fn provider_dates_are_read_as_days_or_not_at_all() {
     assert_eq!(
         published("Thu, 03 Dec 2026 14:05:00 GMT").as_deref(),

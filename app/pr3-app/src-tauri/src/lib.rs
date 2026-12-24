@@ -4,6 +4,8 @@
 
 mod actions;
 #[cfg(target_os = "android")]
+mod android_answer;
+#[cfg(target_os = "android")]
 mod android_speech;
 #[cfg(target_os = "android")]
 mod android_vault;
@@ -26,6 +28,9 @@ mod memory;
 mod model_files;
 mod models;
 mod network;
+#[cfg(test)]
+#[path = "../../../../bench/offline/mod.rs"]
+mod offline;
 mod photos;
 mod shaping;
 mod share;
@@ -86,14 +91,20 @@ struct PlatformInfo {
 }
 
 #[tauri::command]
-fn platform_info(host: tauri::State<'_, Host>, file: tauri::State<'_, ThemeFile>) -> PlatformInfo {
-    PlatformInfo {
+fn platform_info(app: tauri::AppHandle) -> Option<PlatformInfo> {
+    // A cold Android webview can run before setup finishes opening the vault.
+    // Let the UI distinguish an initializing host from locked storage.
+    let host = app.try_state::<Host>()?;
+    let file = app.try_state::<ThemeFile>()?;
+    app.try_state::<speech::Speech>()?;
+    app.try_state::<voice_call::VoiceCall>()?;
+    Some(PlatformInfo {
         theme: file.load(),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         version: option_env!("PR3_VERSION"),
         model: host.backend_label(),
-    }
+    })
 }
 
 /// Runs one user turn through the core. Async, so Tauri runs it off the main thread;
@@ -104,12 +115,15 @@ fn platform_info(host: tauri::State<'_, Host>, file: tauri::State<'_, ThemeFile>
 async fn send_message(
     text: String,
     research_controls: Option<host::chat::ChatControls>,
+    speech_language: Option<String>,
     utc_offset_minutes: i32,
     on_event: Channel<TurnEvent>,
     app: tauri::AppHandle,
     host: tauri::State<'_, Host>,
 ) -> Result<Vec<pr3_core::Action>, String> {
     storage::require_ready(&app)?;
+    #[cfg(target_os = "android")]
+    let _answer = android_answer::begin(&app).await;
     let emit = move |event| {
         #[cfg(feature = "e2e")]
         e2e::hold_turn_event(&event);
@@ -117,6 +131,15 @@ async fn send_message(
         let _ = on_event.send(event);
     };
     let result = match research_controls {
+        Some(controls) if controls.spoken => {
+            let speech = voice_call::SpokenTurn::note(
+                &app,
+                speech_language.as_deref().unwrap_or("en"),
+                &text,
+            );
+            host.send_spoken(text, controls, speech, utc_offset_minutes, emit)
+                .await
+        }
         Some(controls) => {
             host.send_chat(text, controls, utc_offset_minutes, emit)
                 .await
@@ -500,6 +523,7 @@ pub fn run() {
         .plugin(documents::folders::android::plugin())
         .plugin(android_vault::plugin())
         .plugin(android_speech::plugin())
+        .plugin(android_answer::plugin())
         .plugin(network::plugin())
         .plugin(share::plugin());
     let context = tauri::generate_context!();
@@ -598,10 +622,7 @@ pub fn run() {
             speech::stop_listening,
             speech::cancel_listening,
             speech::speak,
-            speech::speaking,
             speech::stop_speaking,
-            speech::begin_call,
-            speech::end_call,
             speech_pack::speech_pack_status,
             speech_pack::download_speech_pack,
             speech_pack::cancel_speech_pack,

@@ -2,7 +2,7 @@
 
 Record the phone model, Android version, PR3 build, chosen model, and whether inference uses a paired computer. Desktop automated tests do not establish physical-device acceptance.
 
-1. Open Settings → Documents. Check that Contacts is absent and Android no longer lists Contacts as a requested app permission.
+1. Open Settings → Files. Check that Contacts is absent and Android no longer lists Contacts as a requested app permission.
 2. Choose a local UTF-8 text or Markdown file with `The permit code is JN-371.`. Cancel once, then import. No broad storage permission should be requested; folder scanning stays off until a folder is chosen.
 3. Search `permit code` with no model loaded. Inspect the exact passage. Unsupported/binary/oversized files must show an error without corrupting the library.
 4. Load the local model. Enable airplane mode. Ask PR3 for the permit code; it must quote the source and display its name/lines. Tap View source.

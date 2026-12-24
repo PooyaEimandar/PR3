@@ -17,7 +17,7 @@ use tauri::plugin::mobile::PluginInvokeError;
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{Manager, Wry};
 
-use crate::voice_call::PlaybackClock;
+use crate::voice_call::{CallUpdate, PlaybackClock};
 
 /// The Kotlin plugin, registered at startup.
 pub struct SpeechHandle(pub PluginHandle<Wry>);
@@ -289,11 +289,13 @@ impl Microphone for AndroidMicrophone {
                 c.samples.is_empty() && c.failed.is_none() && !c.over
             })
             .unwrap_or_else(PoisonError::into_inner);
-        if !captured.samples.is_empty() {
-            return Ok(std::mem::take(&mut captured.samples));
-        }
+        // In particular, a release must not submit a truncated transcript
+        // if recording failed while the speech model was busy.
         if let Some(why) = &captured.failed {
             return Err(SpeechError::Platform(why.clone()));
+        }
+        if !captured.samples.is_empty() {
+            return Ok(std::mem::take(&mut captured.samples));
         }
         if captured.over {
             return Err(stopped());
@@ -330,7 +332,7 @@ impl Microphone for AndroidMicrophone {
 }
 
 /// PR3's voice in a call, through the plugin's `AudioTrack` on the call's audio path:
-/// the earpiece, or the loudspeaker when asked. The track cannot be asked how much it
+/// the hands-free device, handset or speaker. The track cannot be asked how much it
 /// has left to play, so a clock reckons it from what was queued.
 pub struct AndroidSpeaker {
     handle: PluginHandle<Wry>,
@@ -338,10 +340,31 @@ pub struct AndroidSpeaker {
 }
 
 impl AndroidSpeaker {
-    /// Puts the phone's audio in a call's mode, on the earpiece, until it is dropped.
-    pub fn begin(handle: &PluginHandle<Wry>) -> Result<Self, SpeechError> {
+    /// Only the route type crosses the bridge. Use the current call's channel
+    /// so a late callback cannot change the next call's controls.
+    pub fn begin(
+        handle: &PluginHandle<Wry>,
+        updates: Channel<CallUpdate>,
+    ) -> Result<Self, SpeechError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Route {
+            private_route: String,
+            speaker: bool,
+        }
+        let on_route: Channel<Value> = Channel::new(move |body| {
+            if let InvokeResponseBody::Json(json) = body
+                && let Ok(route) = serde_json::from_str::<Route>(&json)
+            {
+                let _ = updates.send(CallUpdate::AudioRoute {
+                    private_route: route.private_route,
+                    speaker: route.speaker,
+                });
+            }
+            Ok(())
+        });
         handle
-            .run_mobile_plugin::<Value>("callAudioBegin", ())
+            .run_mobile_plugin::<Value>("callAudioBegin", json!({ "onRoute": on_route }))
             .map_err(|e| speech_error(&e))?;
         Ok(Self {
             handle: handle.clone(),
@@ -385,10 +408,13 @@ impl Speaker for AndroidSpeaker {
             .handle
             .run_mobile_plugin::<Value>("callStopPlaying", ());
     }
+}
 
-    fn loudspeaker(&self, on: bool) -> bool {
-        self.handle
-            .run_mobile_plugin::<Value>("callLoudspeaker", json!({ "on": on }))
+impl SpeechHandle {
+    pub async fn loudspeaker(&self, on: bool) -> bool {
+        self.0
+            .run_mobile_plugin_async::<Value>("callLoudspeaker", json!({ "on": on }))
+            .await
             .ok()
             .and_then(|v| v.get("on").and_then(Value::as_bool))
             .unwrap_or(false)

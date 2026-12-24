@@ -60,6 +60,52 @@ async function openModels(page) {
     await page.getByRole("button", { name: "Models", exact: true }).click();
 }
 
+test("chat drafts grow, scroll at the limit, shrink and respect mobile Return", async t => {
+    const page = await browser.newPage({ viewport: { width: 360, height: 450 }, hasTouch: true });
+    t.after(() => page.close());
+    await page.goto(url);
+    await page.getByText("Ready", { exact: true }).waitFor();
+    const draft = page.locator("#text");
+    const initial = await draft.boundingBox();
+    await draft.fill("Compare the margins in January and February and tell me why they changed.");
+    const wrapped = await draft.boundingBox();
+    assert.ok(wrapped.height > initial.height);
+    assert.ok(wrapped.width > initial.width);
+    await draft.press("End");
+    await draft.press("Enter");
+    assert.ok((await draft.inputValue()).includes("\n"));
+    assert.equal(await page.locator(".msg.user").count(), 0);
+    await draft.fill("A".repeat(2000));
+    assert.ok(await draft.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight <= 160));
+    const button = await page.locator("#send").boundingBox();
+    assert.ok(button.y + button.height <= 450);
+    assert.ok(button.x + button.width <= 360);
+    await draft.fill("24 + 13");
+    assert.equal((await draft.boundingBox()).height, initial.height);
+    await page.locator("#send").click();
+    await page.locator(".reply").filter({ hasText: "37" }).waitFor();
+    assert.equal(await draft.inputValue(), "");
+    assert.equal((await draft.boundingBox()).width, initial.width);
+});
+
+test("desktop composer supports newlines, composition and a single Enter submission", async t => {
+    const page = await open(t);
+    await page.setViewportSize({ width: 980, height: 720 });
+    const draft = page.locator("#text");
+    const first = await draft.boundingBox();
+    await draft.fill("11 +");
+    await draft.press("Shift+Enter");
+    await page.keyboard.insertText("5");
+    assert.equal(await draft.inputValue(), "11 +\n5");
+    assert.ok((await draft.boundingBox()).height > first.height);
+    await draft.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    assert.equal(await draft.inputValue(), "11 +\n5");
+    await draft.press("Enter");
+    await page.locator(".reply").filter({ hasText: "16" }).waitFor();
+    assert.equal(await page.locator(".msg.user").count(), 1);
+    assert.equal((await draft.boundingBox()).height, first.height);
+});
+
 test("a real browser runs the core, calculator, approval preview and turn traces", async t => {
     const page = await open(t);
     await send(page, "18 × (7 + 5)");
@@ -91,7 +137,7 @@ test("a real browser runs the core, calculator, approval preview and turn traces
 test("the privacy notice sits above the composer and stays dismissed on reload", async t => {
     const page = await open(t);
     const note = page.getByRole("complementary", { name: "Privacy note" });
-    assert.equal(await note.locator("p").textContent(), "Your messages and tool traces live in this tab until you clear it or reload.");
+    assert.equal(await note.locator("p").textContent(), "Clearing or reloading this tab erases chat and tool history.");
     for (const [width, height] of [[390, 844], [1280, 800]]) {
         await page.setViewportSize({ width, height });
         const banner = await note.boundingBox();
@@ -492,6 +538,10 @@ test("workbooks answer inline through the composer and export the selected file 
     };
     await report.getByText(/502\.7/).waitFor();
     assert.match(await report.textContent(), /240\.2/);
+    const columns = report.locator(".workbook-fields");
+    assert.equal(await columns.locator("p").first().isVisible(), false);
+    await columns.locator("summary").click();
+    assert.match(await columns.innerText(), /Asset.*Revenue/);
     assert.equal(await report.locator("progress").count(), 3);
     assert.equal(await sheet.locator("option").count(), 2);
     assert.ok(await page.locator("#log").evaluate(el => el.scrollWidth <= el.clientWidth + 1));

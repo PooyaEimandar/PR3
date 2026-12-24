@@ -5,7 +5,7 @@
 //!
 //! cargo run -p pr3-llamacpp --features voice --release --example call_timing -- \
 //!   [--model folder] [--gpu] [--threads 4] [--lang en] [--seed 7] [--out folder] [--logs] \
-//!   TURN.wav…
+//!   [--asr folder] [--reply text] TURN.wav…
 //!
 //! For Android, build with `--target aarch64-linux-android` and, for the phone's GPU,
 //! `--features vulkan` or `--features opencl` (doc/development.md, Calls, "Timing on a
@@ -82,6 +82,27 @@ fn ms(d: Option<Duration>) -> f64 {
     d.map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0)
 }
 
+/// A repeatable response isolates text-to-PCM latency from chat inference.
+struct Reply(String);
+
+impl pr3_llamacpp::voice::Writer for Reply {
+    fn owns_conversation(&self) -> bool {
+        true
+    }
+
+    fn write(
+        &self,
+        _: &[(String, String)],
+        _: &str,
+        _: pr3_llamacpp::voice::Need,
+        _: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<(), String> {
+        piece(&self.0);
+        Ok(())
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut dir, mut gpu, mut lang, mut seed, mut out, mut logs, mut threads) = (
@@ -94,8 +115,11 @@ fn main() {
         None,
     );
     let mut turns = Vec::new();
+    let (mut asr, mut reply) = (None, None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--asr" => asr = Some(PathBuf::from(args.next().unwrap())),
+            "--reply" => reply = Some(Reply(args.next().unwrap())),
             "--model" => dir = PathBuf::from(args.next().unwrap()),
             "--gpu" => gpu = true,
             "--threads" => threads = Some(args.next().unwrap().parse().unwrap()),
@@ -125,6 +149,20 @@ fn main() {
     }
     let mut config = VoiceConfig::new(&lang, Gender::Female);
     config.gpu = gpu;
+    if let Some(folder) = asr {
+        config.recognizer = Some(std::sync::Arc::new(
+            pr3_llamacpp::Transcriber::open(
+                &folder.join("Qwen3-ASR-0.6B.Q4_K_M.gguf"),
+                &folder.join("Qwen3-ASR-0.6B.mmproj-Q8_0.gguf"),
+                gpu,
+            )
+            .unwrap(),
+        ));
+    }
+    if let Some(writer) = reply {
+        config.writer = Some(std::sync::Arc::new(writer));
+        config.writer_waits = !gpu;
+    }
     config.seed = seed;
     if let Some(threads) = threads {
         config.threads = threads;

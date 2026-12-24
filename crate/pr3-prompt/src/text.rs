@@ -85,6 +85,10 @@ impl ThinkFilter {
         }
     }
 
+    pub(crate) fn is_thinking(&self) -> bool {
+        self.state == ThinkState::InsideThink
+    }
+
     /// Adds streamed text and returns the part that is safe to show now.
     pub fn push(&mut self, text: &str) -> String {
         self.buffer.push_str(text);

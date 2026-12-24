@@ -31,6 +31,12 @@ impl Output {
         }
     }
 
+    /// True until the end of the model's hidden reasoning block, even when
+    /// the closing delimiter spans several tokens.
+    pub fn is_thinking(&self) -> bool {
+        self.think.is_thinking()
+    }
+
     /// The visible text `bytes` add; empty while they are reasoning, a call or part of a
     /// character or tag.
     pub fn push(&mut self, bytes: &[u8]) -> String {
@@ -56,5 +62,34 @@ impl Output {
             .iter()
             .map(|b| self.format.parse_call(b, tools))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_stays_private_across_partial_tags_and_hidden_calls() {
+        for format in [
+            PromptFormat::Qwen35 {
+                preserve_thinking: false,
+            },
+            PromptFormat::Qwen4,
+        ] {
+            let mut out = Output::new(format, true);
+            for bytes in ["private", "<tool_call>untrusted</tool_call>", "</thi"] {
+                assert!(out.is_thinking());
+                assert!(out.push(bytes.as_bytes()).is_empty());
+            }
+            assert_eq!(out.push(b"nk>\nAnswer"), "Answer");
+            assert!(!out.is_thinking());
+            assert!(out.finish().iter().all(String::is_empty));
+            assert!(out.calls(&[]).is_empty());
+
+            let mut cut = Output::new(format, true);
+            assert!(cut.push(b"incomplete").is_empty());
+            assert!(cut.finish().iter().all(String::is_empty));
+        }
     }
 }

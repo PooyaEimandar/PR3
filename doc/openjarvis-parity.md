@@ -4,7 +4,9 @@ Compared on 30 November 2026 using PR3 Rust main at `1d41a2b` and OpenJarvis mai
 
 OpenJarvis offers the broader platform for running, connecting and evaluating agents on a workstation or server. PR3 concentrates on a different daily workflow: import a private document on a phone, inspect the passage behind an answer, and resume a task locally or with a computer the user owns. Both projects can run inference locally. PR3’s strongest measured result is its handling of evidence in bounded document and research tasks.
 
-## Current capabilities
+## Capabilities at the comparison date
+
+For the current PR3 implementation and device checks, see the [roadmap](roadmap.md#what-works-today). The later voice, reasoning, model-server and spreadsheet work has no matched OpenJarvis score here. Report the result of each workflow separately. There is no agreed weighting or tested denominator for a single parity percentage.
 
 | Area | PR3 on Rust main | OpenJarvis on upstream main |
 |---|---|---|

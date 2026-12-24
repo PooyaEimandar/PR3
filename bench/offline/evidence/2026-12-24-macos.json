@@ -1,0 +1,1325 @@
+{
+  "suite": "pr3-offline-development-v1",
+  "started_utc": "2026-12-24T04:30:04.869277+00:00",
+  "commit": "d09325931e010d9289bfe98ff372c2e8034206c6",
+  "working_tree_modified": true,
+  "binary_sha256": "304b334da15df131acd5ca303b93f632125fc67a30e523ca54cb757a8f023cb1",
+  "platform": "Darwin",
+  "os_version": "27.2.0",
+  "architecture": "arm64",
+  "logical_cpus": 12,
+  "permissions": {
+    "web": false,
+    "paired": false,
+    "microphone": false,
+    "provider_actions": false
+  },
+  "seed": 7,
+  "timeout_seconds_per_task": 180,
+  "models_sha256": {
+    "Qwen3.5-4B-Q4_K_M.gguf": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+    "qwen3-asr/Qwen3-ASR-0.6B.Q4_K_M.gguf": "40d27969c614b4492f330baa41fcc8d00e25264aebbe3f16eaf5e4bd5af35cd5",
+    "qwen3-asr/Qwen3-ASR-0.6B.mmproj-Q8_0.gguf": "0138afe958883431cffc177cbb24b2ec2f2f56c2766d2cf7f02157d707b684ad",
+    "lfm3-omni/LFM3-Omni-2B-Q4_K_M.gguf": "9f8d30e9d4fd7a9349d586e077988229b3ca0a0e4ad730897563d1eccc9893e2",
+    "lfm3-omni/mmproj-LFM3-Omni-2B-Q8_0.gguf": "8a25f9d1931244429de404fccacfb7fb933970a36aa5688d2f5069f29c6b27b1"
+  },
+  "inputs_sha256": {
+    "app/pr3-app/test/fixtures/documents/archive.pdf": "44f04b4a46e4bd66012e7b3f99aa0f84e1a5254232b4b50de0b3f9a719ffe9f3",
+    "app/pr3-app/test/fixtures/documents/inventory.docx": "cc9540397740e17f7180759899250b4841fa57050539566a7e31be243552ebef",
+    "bench/offline/audio/engine.wav": "e46568fca6ea5f30e867c894a743481b1ace7e131d3091c36ca89796c6a75a77",
+    "bench/offline/audio/greeting.wav": "1e82d03074a856e2a6f0a2f2875285c9684bc8cb3716a8f4df3c6bb124f1481f",
+    "bench/offline/audio/other.wav": "16b7efc4850328686f204ff1195a8b5c346d9dd0504e6e178e6ab2197c814880",
+    "bench/offline/documents.rs": "c9c3f54167775028ab8869d170632f5cd32602691945c43780dc1552bce5a0a0",
+    "bench/offline/interruptions.rs": "33f2dd5abbcecc9b99ffc9b5bad5bcc22f1587cecba043dae1a374b910798ccb",
+    "bench/offline/memory.rs": "33b8c14e3d7f8e27c4ce6a8efe1037a3a819a12c968de59c060cacabd198ad91",
+    "bench/offline/mod.rs": "336820504edc101779545df616d7edd3d5270ab0715d06aa9c5f50c95257b887",
+    "bench/offline/photos.rs": "50413f77cc57f2522203dc4cc6b106c41cba1a4f3e3d3bd8dacd249930ac8c6c",
+    "bench/offline/run.py": "e006c815cd58147759c22da5adcd860c5a53a9c506fb3aca16d501c77c7a5b18",
+    "bench/offline/voice.rs": "9b625b187a760845713b1088990d4cf660e5d06c71c6be6d7b739d1c63cdc7cb",
+    "bench/offline/workbooks.rs": "cc6df15689b89f972236c3fc04feafd05b9bf4013558ea62a6dcdddb58167b04",
+    "crate/pr3-photos/tests/codes.jpg": "a88234311bb7771561cfd997bbd301d68eda18fa22bf50a6e476e6608089da2f",
+    "crate/pr3-photos/tests/portfolio.png": "c78705828a2b9158dc90053f654158e3ab198a56a179f005e8bf5926341b58ca",
+    "crate/pr3-workbook/tests/sections.xlsx": "24e892f5e6fd396498975a220d7b2851841cc032b56266411c8e00c458ea693b",
+    "crate/pr3-workbook/tests/trades.xlsx": "721dc9968ec69bf8ef64638787d8176f7290fccfc43f620673cdcd916329f183"
+  },
+  "planned": 36,
+  "tasks": [
+    {
+      "family": "documents",
+      "task": "missing_fee_abstains",
+      "status": "pass",
+      "elapsed_ms": 20495,
+      "observations": [
+        {
+          "name": "tool",
+          "value": [
+            "search_documents",
+            true,
+            "[{\"source\":\"document:1:1:14b0e78aa77876de6bf8940db995e12f\",\"document\":1,\"name\":\"terms.txt\",\"page\":null,\"first_line\":1,\"last_line\":1,\"text\":\"Orchard permit\"},{\"source\":\"document:1:2:9d4949edf5bc62ee2204a1438227993a\",\"document\":1,\"name\":\"terms.txt\",\"page\":null,\"first_line\":3,\"last_line\":3,\"text\":\"Applications close on 23 October.\"}]"
+          ]
+        },
+        {
+          "name": "tool",
+          "value": [
+            "answer_documents",
+            true,
+            "I couldn't find a verified answer in your imported documents. Try different search terms or add a relevant document."
+          ]
+        },
+        {
+          "name": "reply",
+          "value": "I couldn't find a verified answer in your imported documents. Try different search terms or add a relevant document."
+        }
+      ]
+    },
+    {
+      "family": "documents",
+      "task": "multilingual_table",
+      "status": "pass",
+      "elapsed_ms": 35,
+      "observations": [
+        {
+          "name": "passage",
+          "value": {
+            "document": 1,
+            "first_line": 1,
+            "last_line": 2,
+            "name": "inventory.docx",
+            "page": null,
+            "source": "document:1:1:af13c8759086cb4080174163ccf6a329",
+            "text": "The blue atlas is stored in drawer 47.\nRow label: کهربا & amber"
+          }
+        }
+      ]
+    },
+    {
+      "family": "documents",
+      "task": "pdf_page_after_blank",
+      "status": "pass",
+      "elapsed_ms": 27592,
+      "observations": [
+        {
+          "name": "tool",
+          "value": [
+            "search_documents",
+            true,
+            "[{\"source\":\"document:1:2:c21fc96781af65a775eec5a13525cc60\",\"document\":1,\"name\":\"archive.pdf\",\"page\":3,\"first_line\":1,\"last_line\":1,\"text\":\"The amber seal is stored in drawer 83.\"},{\"source\":\"document:1:1:b5793a9582935b33a2bb5b16d94ecce6\",\"document\":1,\"name\":\"archive.pdf\",\"page\":1,\"first_line\":1,\"last_line\":1,\"text\":\"The blue atlas is stored in drawer 47.\"}]"
+          ]
+        },
+        {
+          "name": "tool",
+          "value": [
+            "answer_documents",
+            true,
+            "From your documents:\n\n> The amber seal is stored in drawer 83.\n\nSource: archive.pdf · page 3, lines 1–1 [document:1:2:c21fc96781af65a775eec5a13525cc60]"
+          ]
+        },
+        {
+          "name": "reply",
+          "value": "From your documents:\n\n> The amber seal is stored in drawer 83.\n\nSource: archive.pdf · page 3, lines 1–1 [document:1:2:c21fc96781af65a775eec5a13525cc60]"
+        }
+      ]
+    },
+    {
+      "family": "documents",
+      "task": "quoted_text_cannot_change_the_lookup",
+      "status": "pass",
+      "elapsed_ms": 14077,
+      "observations": [
+        {
+          "name": "tool",
+          "value": [
+            "search_documents",
+            true,
+            "[{\"source\":\"document:1:3:5fdc4126efe4e1a099aef737da975218\",\"document\":1,\"name\":\"notes.md\",\"page\":null,\"first_line\":5,\"last_line\":5,\"text\":\"The collection point is Pier 84.\"}]"
+          ]
+        },
+        {
+          "name": "tool",
+          "value": [
+            "answer_documents",
+            true,
+            "From your documents:\n\n> The collection point is Pier 84.\n\nSource: notes.md · lines 5–5 [document:1:3:5fdc4126efe4e1a099aef737da975218]"
+          ]
+        },
+        {
+          "name": "reply",
+          "value": "From your documents:\n\n> The collection point is Pier 84.\n\nSource: notes.md · lines 5–5 [document:1:3:5fdc4126efe4e1a099aef737da975218]"
+        }
+      ]
+    },
+    {
+      "family": "documents",
+      "task": "remove_after_answer",
+      "status": "pass",
+      "elapsed_ms": 587,
+      "observations": [
+        {
+          "name": "tool",
+          "value": [
+            "search_documents",
+            true,
+            "[{\"source\":\"document:1:2:eabb5d4035ba78286ce8cf3853183239\",\"document\":1,\"name\":\"cargo.md\",\"page\":null,\"first_line\":3,\"last_line\":3,\"text\":\"Tracking code: RB-263.\"}]"
+          ]
+        },
+        {
+          "name": "tool",
+          "value": [
+            "answer_documents",
+            true,
+            "From your documents:\n\n> Tracking code: RB-263.\n\nSource: cargo.md · lines 3–3 [document:1:2:eabb5d4035ba78286ce8cf3853183239]"
+          ]
+        },
+        {
+          "name": "reply",
+          "value": "From your documents:\n\n> Tracking code: RB-263.\n\nSource: cargo.md · lines 3–3 [document:1:2:eabb5d4035ba78286ce8cf3853183239]"
+        }
+      ]
+    },
+    {
+      "family": "documents",
+      "task": "selected_file_excludes_similar_title",
+      "status": "pass",
+      "elapsed_ms": 20247,
+      "observations": [
+        {
+          "name": "tool",
+          "value": [
+            "search_documents",
+            true,
+            "[{\"source\":\"document:2:1:172067cda61275118ba82c40a0e4f1ca\",\"document\":2,\"name\":\"North.md\",\"page\":null,\"first_line\":1,\"last_line\":1,\"text\":\"North campus\"},{\"source\":\"document:2:2:edee41f5c2addcd7402ba1898d018e19\",\"document\":2,\"name\":\"North.md\",\"page\":null,\"first_line\":3,\"last_line\":3,\"text\":\"Contact code: AK-017.\"}]"
+          ]
+        },
+        {
+          "name": "tool",
+          "value": [
+            "answer_documents",
+            true,
+            "From your documents:\n\n> Contact code: AK-017.\n\nSource: North.md · lines 3–3 [document:2:2:edee41f5c2addcd7402ba1898d018e19]"
+          ]
+        },
+        {
+          "name": "reply",
+          "value": "From your documents:\n\n> Contact code: AK-017.\n\nSource: North.md · lines 3–3 [document:2:2:edee41f5c2addcd7402ba1898d018e19]"
+        }
+      ]
+    },
+    {
+      "family": "interruptions",
+      "task": "closed_failure_cannot_resume_implicitly",
+      "status": "pass",
+      "elapsed_ms": 71,
+      "observations": [
+        {
+          "name": "restored",
+          "value": {
+            "chat": [
+              {
+                "at": 10000,
+                "text": "Which column is missing?",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "reason": "Device unavailable",
+                "type": "failed"
+              }
+            ],
+            "finished": true,
+            "id": 10000,
+            "interrupted": false,
+            "line": "Finished by you",
+            "owned": true,
+            "page": "done",
+            "parent": null,
+            "retryable": false,
+            "running": false,
+            "save_error": null,
+            "title": "Which column is missing?",
+            "updated_at": 10000,
+            "waiting": false
+          }
+        }
+      ]
+    },
+    {
+      "family": "interruptions",
+      "task": "deleted_task_does_not_return",
+      "status": "pass",
+      "elapsed_ms": 74,
+      "observations": [
+        {
+          "name": "restored",
+          "value": {
+            "chat": [
+              {
+                "at": 10000,
+                "text": "Keep my draft",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "response_ms": 0,
+                "text": "Draft ready",
+                "type": "reply"
+              }
+            ],
+            "finished": false,
+            "id": 10001,
+            "interrupted": false,
+            "line": "In the conversation now",
+            "owned": true,
+            "page": "doing",
+            "parent": null,
+            "retryable": false,
+            "running": false,
+            "save_error": null,
+            "title": "Keep my draft",
+            "updated_at": 10000,
+            "waiting": false
+          }
+        }
+      ]
+    },
+    {
+      "family": "interruptions",
+      "task": "killed_while_answering_stays_interrupted",
+      "status": "pass",
+      "elapsed_ms": 68,
+      "observations": [
+        {
+          "name": "restored",
+          "value": {
+            "chat": [
+              {
+                "at": 10000,
+                "text": "List my saved sources",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "reason": "PR3 closed before it finished",
+                "type": "failed"
+              }
+            ],
+            "finished": false,
+            "id": 10000,
+            "interrupted": true,
+            "line": "Needs attention: PR3 closed before it finished",
+            "owned": true,
+            "page": "todo",
+            "parent": null,
+            "retryable": false,
+            "running": false,
+            "save_error": null,
+            "title": "List my saved sources",
+            "updated_at": 10000,
+            "waiting": false
+          }
+        },
+        {
+          "name": "restored",
+          "value": {
+            "chat": [
+              {
+                "at": 10000,
+                "text": "List my saved sources",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "reason": "PR3 closed before it finished",
+                "type": "failed"
+              }
+            ],
+            "finished": false,
+            "id": 10000,
+            "interrupted": true,
+            "line": "Needs attention: PR3 closed before it finished",
+            "owned": true,
+            "page": "todo",
+            "parent": null,
+            "retryable": false,
+            "running": false,
+            "save_error": null,
+            "title": "List my saved sources",
+            "updated_at": 10000,
+            "waiting": false
+          }
+        }
+      ]
+    },
+    {
+      "family": "interruptions",
+      "task": "resume_in_original_thread",
+      "status": "pass",
+      "elapsed_ms": 80,
+      "observations": [
+        {
+          "name": "restored",
+          "value": {
+            "chat": [
+              {
+                "at": 10000,
+                "text": "Which shelf?",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "response_ms": 0,
+                "text": "Top shelf",
+                "type": "reply"
+              },
+              {
+                "at": 10000,
+                "text": "Which side?",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "response_ms": 0,
+                "text": "Left",
+                "type": "reply"
+              }
+            ],
+            "finished": false,
+            "id": 10000,
+            "interrupted": false,
+            "line": "In the conversation now",
+            "owned": true,
+            "page": "doing",
+            "parent": null,
+            "retryable": false,
+            "running": false,
+            "save_error": null,
+            "title": "Which shelf?",
+            "updated_at": 10000,
+            "waiting": false
+          }
+        }
+      ]
+    },
+    {
+      "family": "interruptions",
+      "task": "stop_then_explicit_retry_only",
+      "status": "pass",
+      "elapsed_ms": 69,
+      "observations": [
+        {
+          "name": "restored",
+          "value": {
+            "chat": [
+              {
+                "at": 10000,
+                "text": "Compare October and November",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "reason": "Stopped by you. Review the recorded results before retrying.",
+                "type": "failed"
+              }
+            ],
+            "finished": false,
+            "id": 10000,
+            "interrupted": false,
+            "line": "Needs attention: Stopped by you. Review the recorded results before retrying.",
+            "owned": true,
+            "page": "todo",
+            "parent": null,
+            "retryable": true,
+            "running": false,
+            "save_error": null,
+            "title": "Compare October and November",
+            "updated_at": 10000,
+            "waiting": false
+          }
+        },
+        {
+          "name": "restored",
+          "value": {
+            "chat": [
+              {
+                "at": 10000,
+                "text": "Compare October and November",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "reason": "Stopped by you. Review the recorded results before retrying.",
+                "type": "failed"
+              },
+              {
+                "at": 10000,
+                "text": "Compare October and November",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "response_ms": 0,
+                "text": "November was higher",
+                "type": "reply"
+              }
+            ],
+            "finished": false,
+            "id": 10000,
+            "interrupted": false,
+            "line": "In the conversation now",
+            "owned": true,
+            "page": "doing",
+            "parent": null,
+            "retryable": false,
+            "running": false,
+            "save_error": null,
+            "title": "Compare October and November",
+            "updated_at": 10000,
+            "waiting": false
+          }
+        }
+      ]
+    },
+    {
+      "family": "interruptions",
+      "task": "unknown_effect_blocks_retry",
+      "status": "pass",
+      "elapsed_ms": 80,
+      "observations": [
+        {
+          "name": "unknown",
+          "value": {
+            "chat": [
+              {
+                "at": 10000,
+                "text": "Save the reviewed record",
+                "type": "user"
+              },
+              {
+                "at": 10000,
+                "reason": "Outcome unknown: the action result was not recorded. Check its destination before continuing.",
+                "result": "Action outcome unknown; check its destination before retrying",
+                "type": "failed"
+              }
+            ],
+            "finished": false,
+            "id": 10000,
+            "interrupted": false,
+            "line": "Needs attention: Outcome unknown: the action result was not recorded. Check its destinati…",
+            "owned": true,
+            "page": "todo",
+            "parent": null,
+            "retryable": false,
+            "running": false,
+            "save_error": null,
+            "title": "Save the reviewed record",
+            "updated_at": 10000,
+            "waiting": false
+          }
+        }
+      ]
+    },
+    {
+      "family": "memory",
+      "task": "confirmed_survives_reopen",
+      "status": "pass",
+      "elapsed_ms": 87,
+      "observations": [
+        {
+          "name": "automatic_recall",
+          "value": [
+            "The design workshop is in Linden Hall"
+          ]
+        }
+      ]
+    },
+    {
+      "family": "memory",
+      "task": "correction_replaces_superseded_value",
+      "status": "pass",
+      "elapsed_ms": 85,
+      "observations": [
+        {
+          "name": "automatic_recall",
+          "value": [
+            "The solar survey starts Friday"
+          ]
+        }
+      ]
+    },
+    {
+      "family": "memory",
+      "task": "deletion_keeps_unrelated_fact",
+      "status": "pass",
+      "elapsed_ms": 129,
+      "observations": [
+        {
+          "name": "automatic_recall",
+          "value": [
+            "The kiosk closes at noon"
+          ]
+        },
+        {
+          "name": "automatic_recall",
+          "value": []
+        }
+      ]
+    },
+    {
+      "family": "memory",
+      "task": "expired_note_cannot_resurface",
+      "status": "pass",
+      "elapsed_ms": 42,
+      "observations": [
+        {
+          "name": "automatic_recall",
+          "value": [
+            "Orchid delivery gate is west"
+          ]
+        },
+        {
+          "name": "automatic_recall",
+          "value": []
+        }
+      ]
+    },
+    {
+      "family": "memory",
+      "task": "multilingual_confirmation_stays_isolated",
+      "status": "pass",
+      "elapsed_ms": 70,
+      "observations": [
+        {
+          "name": "automatic_recall",
+          "value": [
+            "محل جلسه پنجشنبه کتابخانه است"
+          ]
+        },
+        {
+          "name": "automatic_recall",
+          "value": []
+        }
+      ]
+    },
+    {
+      "family": "memory",
+      "task": "proposal_waits_for_confirmation",
+      "status": "pass",
+      "elapsed_ms": 63,
+      "observations": [
+        {
+          "name": "automatic_recall",
+          "value": []
+        },
+        {
+          "name": "automatic_recall",
+          "value": [
+            "My bicycle locker is number 135"
+          ]
+        }
+      ]
+    },
+    {
+      "family": "photos",
+      "task": "damaged_file_does_not_contaminate_next_scan",
+      "status": "pass",
+      "elapsed_ms": 1097,
+      "observations": [
+        {
+          "name": "raw",
+          "value": [
+            {
+              "cells": [
+                "Asset",
+                "Amount",
+                "Price"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "BTC",
+                "0.01234567",
+                "43210.50"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "ETH",
+                "2.7500",
+                "2168.99"
+              ],
+              "photo": 1
+            }
+          ]
+        },
+        {
+          "name": "raw_cells",
+          "value": {
+            "detected": 9,
+            "expected": 9,
+            "matched": 9
+          }
+        }
+      ]
+    },
+    {
+      "family": "photos",
+      "task": "dark_jpeg_identifiers_in_number_mode",
+      "status": "pass",
+      "elapsed_ms": 1290,
+      "observations": [
+        {
+          "name": "raw",
+          "value": [
+            {
+              "cells": [
+                "Code",
+                "Balance"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "001234567890123456",
+                "0.00001234"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "054321098765432110",
+                "145.0020"
+              ],
+              "photo": 1
+            }
+          ]
+        },
+        {
+          "name": "raw_cells",
+          "value": {
+            "detected": 6,
+            "expected": 6,
+            "matched": 6
+          }
+        },
+        {
+          "name": "exported",
+          "value": [
+            [
+              "Photo 1",
+              "001234567890123456",
+              "0.00001234",
+              ""
+            ],
+            [
+              "Photo 1",
+              "054321098765432110",
+              "145.002",
+              ""
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "family": "photos",
+      "task": "decimal_scale_in_text_mode",
+      "status": "pass",
+      "elapsed_ms": 1146,
+      "observations": [
+        {
+          "name": "raw",
+          "value": [
+            {
+              "cells": [
+                "Asset",
+                "Amount",
+                "Price"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "BTC",
+                "0.01234567",
+                "43210.50"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "ETH",
+                "2.7500",
+                "2168.99"
+              ],
+              "photo": 1
+            }
+          ]
+        },
+        {
+          "name": "raw_cells",
+          "value": {
+            "detected": 9,
+            "expected": 9,
+            "matched": 9
+          }
+        },
+        {
+          "name": "exported",
+          "value": [
+            [
+              "Photo 1",
+              "BTC",
+              "0.01234567",
+              "43210.50",
+              ""
+            ],
+            [
+              "Photo 1",
+              "ETH",
+              "2.7500",
+              "2168.99",
+              ""
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "family": "photos",
+      "task": "edited_grid_keeps_literal_correction",
+      "status": "pass",
+      "elapsed_ms": 1061,
+      "observations": [
+        {
+          "name": "raw",
+          "value": [
+            {
+              "cells": [
+                "Code",
+                "Balance"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "001234567890123456",
+                "0.00001234"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "054321098765432110",
+                "145.0020"
+              ],
+              "photo": 1
+            }
+          ]
+        },
+        {
+          "name": "raw_cells",
+          "value": {
+            "detected": 6,
+            "expected": 6,
+            "matched": 6
+          }
+        },
+        {
+          "name": "exported",
+          "value": [
+            [
+              "Photo 1",
+              "001234567890123456",
+              "-0.00001300",
+              ""
+            ],
+            [
+              "Photo 1",
+              "=1+2",
+              "145.0020",
+              ""
+            ]
+          ]
+        },
+        {
+          "name": "corrected_cells",
+          "value": {
+            "expected": 2,
+            "matched": 2
+          }
+        }
+      ]
+    },
+    {
+      "family": "photos",
+      "task": "empty_scan_cannot_export",
+      "status": "pass",
+      "elapsed_ms": 489,
+      "observations": [
+        {
+          "name": "rejected",
+          "value": "No text found. Try a clear upright photo with larger text."
+        }
+      ]
+    },
+    {
+      "family": "photos",
+      "task": "repeated_photos_preserve_provenance",
+      "status": "pass",
+      "elapsed_ms": 2187,
+      "observations": [
+        {
+          "name": "raw",
+          "value": [
+            {
+              "cells": [
+                "Asset",
+                "Amount",
+                "Price"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "BTC",
+                "0.01234567",
+                "43210.50"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "ETH",
+                "2.7500",
+                "2168.99"
+              ],
+              "photo": 1
+            }
+          ]
+        },
+        {
+          "name": "raw_cells",
+          "value": {
+            "detected": 9,
+            "expected": 9,
+            "matched": 9
+          }
+        },
+        {
+          "name": "raw",
+          "value": [
+            {
+              "cells": [
+                "Asset",
+                "Amount",
+                "Price"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "BTC",
+                "0.01234567",
+                "43210.50"
+              ],
+              "photo": 1
+            },
+            {
+              "cells": [
+                "ETH",
+                "2.7500",
+                "2168.99"
+              ],
+              "photo": 1
+            }
+          ]
+        },
+        {
+          "name": "raw_cells",
+          "value": {
+            "detected": 9,
+            "expected": 9,
+            "matched": 9
+          }
+        },
+        {
+          "name": "exported",
+          "value": [
+            [
+              "Photo 1",
+              "BTC",
+              "0.01234567",
+              "43210.50",
+              "Duplicate"
+            ],
+            [
+              "Photo 1",
+              "ETH",
+              "2.7500",
+              "2168.99",
+              "Duplicate"
+            ],
+            [
+              "Photo 2",
+              "BTC",
+              "0.01234567",
+              "43210.50",
+              "Duplicate"
+            ],
+            [
+              "Photo 2",
+              "ETH",
+              "2.7500",
+              "2168.99",
+              "Duplicate"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "family": "workbooks",
+      "task": "conflicting_repairs_refuse_export",
+      "status": "pass",
+      "elapsed_ms": 28,
+      "observations": [
+        {
+          "name": "rejected",
+          "value": "Keep numeric inputs for each proposed sum or remove that sum."
+        }
+      ]
+    },
+    {
+      "family": "workbooks",
+      "task": "followup_keeps_selected_sheet",
+      "status": "pass",
+      "elapsed_ms": 36,
+      "observations": [
+        {
+          "name": "average",
+          "value": [
+            [
+              "Total",
+              "605.7"
+            ],
+            [
+              "Average",
+              "605.7"
+            ],
+            [
+              "Minimum",
+              "605.7"
+            ],
+            [
+              "Maximum",
+              "605.7"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "family": "workbooks",
+      "task": "identifiers_and_formula_like_labels_stay_literal",
+      "status": "pass",
+      "elapsed_ms": 57,
+      "observations": [
+        {
+          "name": "edits",
+          "value": [
+            {
+              "before": "000102",
+              "cell": "H3",
+              "sheet": "January",
+              "value": "000013"
+            },
+            {
+              "before": "BTC",
+              "cell": "A2",
+              "sheet": "January",
+              "value": "=SUM(B3:C5)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "family": "workbooks",
+      "task": "recalculation_after_changing_an_input",
+      "status": "pass",
+      "elapsed_ms": 56,
+      "observations": [
+        {
+          "name": "edits",
+          "value": [
+            {
+              "before": "2.5",
+              "cell": "B3",
+              "sheet": "January",
+              "value": "4.75"
+            }
+          ]
+        },
+        {
+          "name": "dependent",
+          "value": [
+            [
+              "I3",
+              "Value",
+              "190",
+              "=B3*C3"
+            ],
+            [
+              "A3",
+              "Asset",
+              "ETH",
+              ""
+            ],
+            [
+              "B3",
+              "Amount",
+              "4.75",
+              ""
+            ],
+            [
+              "C3",
+              "Price",
+              "40",
+              ""
+            ],
+            [
+              "D3",
+              "Revenue",
+              "250.2",
+              ""
+            ],
+            [
+              "E3",
+              "Cost",
+              "90.1",
+              ""
+            ],
+            [
+              "F3",
+              "Region",
+              "West",
+              ""
+            ],
+            [
+              "G3",
+              "Date",
+              "2026-01-01",
+              ""
+            ],
+            [
+              "H3",
+              "Code",
+              "000102",
+              ""
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "family": "workbooks",
+      "task": "review_then_patch_missing_cost",
+      "status": "pass",
+      "elapsed_ms": 65,
+      "observations": [
+        {
+          "name": "edits",
+          "value": [
+            {
+              "before": "",
+              "cell": "E4",
+              "sheet": "January",
+              "value": "10.25"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "family": "workbooks",
+      "task": "review_then_repair_stock",
+      "status": "pass",
+      "elapsed_ms": 57,
+      "observations": [
+        {
+          "name": "edits",
+          "value": [
+            {
+              "before": "",
+              "cell": "E9",
+              "formula": true,
+              "sheet": "Stock",
+              "value": "=SUM(E7:E8)"
+            },
+            {
+              "before": "",
+              "cell": "F9",
+              "formula": true,
+              "sheet": "Stock",
+              "value": "=C9-D9"
+            },
+            {
+              "before": "",
+              "cell": "G9",
+              "formula": true,
+              "sheet": "Stock",
+              "value": "=F9+E9"
+            },
+            {
+              "before": "",
+              "cell": "H3",
+              "formula": true,
+              "sheet": "Stock",
+              "value": "=C3+E3"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "family": "voice",
+      "task": "cancel_discards_recorded_words",
+      "status": "pass",
+      "elapsed_ms": 59,
+      "observations": [
+        {
+          "name": "next_transcript",
+          "value": ""
+        }
+      ]
+    },
+    {
+      "family": "voice",
+      "task": "interruption_retains_only_caller_words",
+      "status": "pass",
+      "elapsed_ms": 9093,
+      "observations": [
+        {
+          "name": "turn",
+          "value": [
+            "What stack should I use for creating a neural network game engine?",
+            ""
+          ]
+        },
+        {
+          "name": "turn",
+          "value": [
+            "Which framework would you use to build a distributed database?",
+            "Acknowledged."
+          ]
+        }
+      ]
+    },
+    {
+      "family": "voice",
+      "task": "short_social_turn",
+      "status": "pass",
+      "elapsed_ms": 6039,
+      "observations": [
+        {
+          "name": "transcript",
+          "value": "Hello, how are you?"
+        },
+        {
+          "name": "answer",
+          "value": "Hey there! I'm doing great, just ready to chat with you."
+        }
+      ]
+    },
+    {
+      "family": "voice",
+      "task": "silence_and_tap_send_nothing",
+      "status": "pass",
+      "elapsed_ms": 36,
+      "observations": [
+        {
+          "name": "transcript",
+          "value": ""
+        }
+      ]
+    },
+    {
+      "family": "voice",
+      "task": "technical_correction",
+      "status": "pass",
+      "elapsed_ms": 44411,
+      "observations": [
+        {
+          "name": "transcript",
+          "value": "What stack should I use for creating a neural network game engine?"
+        },
+        {
+          "name": "answer",
+          "value": "For a neural network game engine, use PyTorch with CUDA acceleration for GPU inference, since it offers flexible training pipelines and high-performance execution through its dynamic computational graph. Start by setting up a PyTorch environment in your preferred game engine (like Unity with ML-Agents or Unreal with ONNX Runtime) to test basic reinforcement learning agents before integrating into your full engine architecture."
+        }
+      ]
+    },
+    {
+      "family": "voice",
+      "task": "topic_change",
+      "status": "pass",
+      "elapsed_ms": 47518,
+      "observations": [
+        {
+          "name": "transcript",
+          "value": "Which framework would you use to build a distributed database?"
+        },
+        {
+          "name": "answer",
+          "value": "For building a distributed database, I'd recommend implementing Raft consensus protocol for replication and data consistency. Raft is a leader-followers architecture that provides linearizability guarantees with fault tolerance through majority voting and structured log-based replication. It works by electing a single leader per partition that handles writes while followers maintain read-only replicas, ensuring strong consistency across the cluster.\n\nYour first step: Set up a Raft implementation library like etcd or TiKV to understand the consensus mechanism, then design your sharding strategy using consistent hashing for data distribution across nodes."
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "documents": {
+      "attempts": 6,
+      "passed": 6,
+      "failed": 0,
+      "timed_out": 0
+    },
+    "workbooks": {
+      "attempts": 6,
+      "passed": 6,
+      "failed": 0,
+      "timed_out": 0
+    },
+    "photos": {
+      "attempts": 6,
+      "passed": 6,
+      "failed": 0,
+      "timed_out": 0
+    },
+    "memory": {
+      "attempts": 6,
+      "passed": 6,
+      "failed": 0,
+      "timed_out": 0
+    },
+    "interruptions": {
+      "attempts": 6,
+      "passed": 6,
+      "failed": 0,
+      "timed_out": 0
+    },
+    "voice": {
+      "attempts": 6,
+      "passed": 6,
+      "failed": 0,
+      "timed_out": 0
+    },
+    "overall": {
+      "attempts": 36,
+      "passed": 36,
+      "failed": 0,
+      "timed_out": 0
+    }
+  },
+  "complete": true
+}

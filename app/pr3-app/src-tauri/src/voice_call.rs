@@ -1,29 +1,23 @@
 //! Calls with PR3 (docs Sec. 4.3, "Speech, voice first"): voice to voice with
-//! LFM3-Omni, which hears the user and says its answer itself, in one of 19 languages
+//! LFM3-Omni and optional speech pack recognition, in one of 19 languages
 //! and a female or male voice the user picks in Settings, under Voice, where the model
 //! is downloaded like the speech pack (`model_files`). Audio stays on the device and is
-//! never kept. The microphone button's conversation is unchanged: the device's
-//! recognizer, PR3's chat model with its tools and memory, and the device's voice.
-//!
-//! The speech model handles quick exchanges. The configured chat model answers
-//! questions, including corrections, directly, with recent call turns and without
-//! agent tools. A paired phone can use its computer. The web provider sees only
-//! public questions when enabled and configured. While waiting, calls stay quiet.
-//! With no chat model available, the speech model can answer locally.
+//! never kept. Both push-to-talk and calls submit spoken turns through the chat host.
+//! The host owns memory, tool validation, research permissions and conversation history.
+//! The call model handles speech, including interruption and the opening greeting.
 //!
 //! PR3 speaks first, greeting the user by the name they confirmed in Memory, if any
 //! ([`user_name`]).
 //!
 //! Macs and iPhones hold calls on their GPU. On Android llama.cpp could use no GPU for
 //! the model (a Galaxy S25 Ultra's Vulkan driver could not build its shaders, and its
-//! OpenCL misheard every turn), so a phone holds calls on its CPU when that is fast
-//! enough: the model measures how fast it makes speech as it warms up, and a phone below
-//! [`LEAST_SPEED`] is told why it has no calls ([`too_slow`]), as is one with too little
-//! memory ([`memory_short`]). There PR3's voice plays through the plugin
+//! OpenCL misheard every turn), so Android uses the CPU. Warm-up speed varies with
+//! load. Playback buffers slower speech, and a failed startup can be retried.
+//! Phones still need enough memory ([`memory_short`]). Audio uses the plugin
 //! (`AndroidSpeaker`). A recorder with echo cancellation supports interruptions.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -41,12 +35,18 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 
 use crate::config::SpeechPack as Files;
-use crate::host::Host;
+use crate::host::{Host, TurnEvent, chat::ChatControls};
 
 mod conversation;
+#[cfg(test)]
+#[path = "../../../../bench/offline/voice.rs"]
+mod offline_voice;
 use crate::model_files::{FilesStatus, ModelFiles};
-use crate::task::Opened;
-use conversation::{Lookup, correction, quick_turn};
+use conversation::{Effort, Intent, Lookup, WebRoute, correction};
+pub(crate) use conversation::{
+    INTENT_GRAMMAR, INTENT_PROMPT, INTENT_REQUEST, READING_GRAMMAR, READING_PROMPT,
+    READING_REQUEST, WEB_GRAMMAR, WEB_PROMPT, WEB_REQUEST,
+};
 
 /// Event the UI listens to while the call model downloads.
 const CALL_MODEL: &str = "call-model";
@@ -63,39 +63,37 @@ const UNAVAILABLE: Option<&str> = if cfg!(any(target_vendor = "apple", target_os
     )
 };
 
-/// The least speed at which a phone's CPU holds a call, in seconds of speech made a
-/// second as the model warms up. On a Galaxy S25 Ultra (Snapdragon 8 Elite) the warm-up
-/// made it at 1.2 to 1.5 times real time and its calls at 0.88 to 0.98 times, the first
-/// sound coming 1.7 to 1.9 s after the user stopped (median) and a long answer pausing
-/// for up to 0.4 s; calls run below the warm-up's speed, so a phone below 1 would pause
-/// through every answer.
-const LEAST_SPEED: f64 = 1.0;
-
 /// The least memory for a call on a phone: the call model takes 1.6 GB beside the chat
 /// model. Android reports about 7.3 GB on a phone sold with 8 GB.
 const LEAST_MEMORY_KB: u64 = 6 * 1024 * 1024;
 
-/// Why a phone whose call model made speech at `speed` times real time has no calls.
-fn too_slow(speed: f64) -> Option<String> {
-    (speed < LEAST_SPEED).then(|| {
-        format!(
-            "This phone made PR3's call voice at {speed:.1} times the speed it is spoken, \
-             and calls need at least {LEAST_SPEED:.0}, or every answer would pause. Talk \
-             with PR3 with the microphone button instead."
-        )
-    })
+/// A busy phone may synthesize slowly. Only missing audio fails this attempt.
+fn check_voice(speed: f64) -> Result<(), String> {
+    if speed.is_finite() && speed > 0.0 {
+        Ok(())
+    } else {
+        Err("PR3 could not generate audio. Please try calling again.".into())
+    }
 }
 
-/// Why a phone whose `/proc/meminfo` reads `meminfo` has too little memory for calls.
-fn memory_short(meminfo: &str) -> Option<String> {
-    let total: u64 = meminfo
+fn memory_kb(meminfo: &str, key: &str) -> Option<u64> {
+    meminfo
         .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .find_map(|line| line.strip_prefix(key))?
         .trim()
         .strip_suffix("kB")?
         .trim()
         .parse()
-        .ok()?;
+        .ok()
+}
+
+/// Budget for 1.6 GB of call weights, 0.7 GB of ASR weights and working memory.
+fn pack_fits(meminfo: &str) -> bool {
+    memory_kb(meminfo, "MemAvailable:").is_some_and(|kb| kb >= 3 * 1024 * 1024)
+}
+
+fn memory_short(meminfo: &str) -> Option<String> {
+    let total = memory_kb(meminfo, "MemTotal:")?;
     (total < LEAST_MEMORY_KB).then(|| {
         format!(
             "Calls need a phone with 8 GB of memory or more, and this one has {:.1} GB. \
@@ -125,6 +123,46 @@ fn cannot() -> Option<String> {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn phone_threads(cores: usize) -> usize {
     cores.saturating_sub(2).clamp(4, 6)
+}
+
+/// Time from the detected end of a question to the first queued audio.
+/// Only durations leave this observer. Ignore greetings and cancelled turns.
+#[derive(Default)]
+struct CallTiming {
+    end: Option<Instant>,
+    heard: Option<Instant>,
+    reply: Option<Instant>,
+}
+
+impl CallTiming {
+    fn observe(&mut self, event: &CallEvent, now: Instant) -> Option<[u128; 3]> {
+        match event {
+            CallEvent::Thinking => {
+                *self = Self {
+                    end: Some(now),
+                    ..Self::default()
+                }
+            }
+            CallEvent::Heard(text) if !text.is_empty() => self.heard = Some(now),
+            CallEvent::Text(text) if !text.is_empty() => {
+                self.reply.get_or_insert(now);
+            }
+            CallEvent::Speaking => {
+                let turn = std::mem::take(self);
+                let (end, heard, reply) = (turn.end?, turn.heard?, turn.reply?);
+                return Some([
+                    (heard - end).as_millis(),
+                    (reply - heard).as_millis(),
+                    (now - reply).as_millis(),
+                ]);
+            }
+            CallEvent::Answered { .. } | CallEvent::Failed(_) | CallEvent::Listening => {
+                *self = Self::default();
+            }
+            _ => {}
+        }
+        None
+    }
 }
 
 /// Output takes about this long to be heard once a piece is queued.
@@ -164,8 +202,6 @@ pub struct VoiceCall {
     files: ModelFiles,
     call: Mutex<CallSlot>,
     opening: AtomicUsize,
-    /// Why the last call could not start on this phone's CPU, until one can.
-    too_slow: Mutex<Option<String>>,
     /// Held by each call while it starts, until it is up or has failed, even when hung
     /// up meanwhile: it may still be loading the model or opening the audio. The next
     /// call, still connecting, and a removal of the model wait for it, so two never
@@ -223,8 +259,8 @@ fn reserve(
 
 /// Opens the call `generation` reserved with `start` and keeps it in `slot`, unless it
 /// was ended first. The slot is not held while `start` opens the audio, which the first
-/// time waits on the microphone prompt: Speaker and Mute, which run on the main thread,
-/// and End take it meanwhile. A call ended while it opened is dropped, outside the slot,
+/// time waits on the microphone prompt. The audio controls and End can take it
+/// meanwhile. A call ended while it opened is dropped, outside the slot,
 /// since dropping it waits for its worker.
 fn connect(
     slot: &Mutex<CallSlot>,
@@ -258,10 +294,10 @@ enum CallModel {
 }
 
 impl CallModel {
-    fn audio(self, app: &AppHandle) -> Result<Ends, String> {
+    fn audio(self, app: &AppHandle, updates: &Channel<CallUpdate>) -> Result<Ends, String> {
         match self {
             Self::Local(talker) => {
-                let (microphone, speaker) = call_audio(app)?;
+                let (microphone, speaker) = call_audio(app, updates)?;
                 Ok((microphone, speaker, talker))
             }
             #[cfg(feature = "e2e")]
@@ -278,7 +314,7 @@ pub type Ends = (Arc<dyn Microphone>, Arc<dyn Speaker>, Arc<dyn Talker>);
 
 /// The e2e build's stand-ins for the call's ends, for a language and voice.
 #[cfg(feature = "e2e")]
-pub type OpenScripted = Box<dyn Fn(&str, Gender) -> Ends + Send + Sync>;
+pub type OpenScripted = Box<dyn Fn(&str, Gender, Arc<dyn Writer>) -> Ends + Send + Sync>;
 
 /// Calls, for Settings and the call button.
 #[derive(Serialize)]
@@ -302,6 +338,17 @@ pub struct CallLanguage {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallUpdate {
+    #[cfg(target_os = "android")]
+    AudioRoute {
+        private_route: String,
+        speaker: bool,
+    },
+    Chat {
+        event: TurnEvent,
+    },
+    ChatReply {
+        text: String,
+    },
     Connected {
         duplex: bool,
     },
@@ -319,10 +366,6 @@ pub enum CallUpdate {
     Speaking,
     Answered {
         stopped: bool,
-    },
-    /// The exchange is in the conversation's task; `opened` when it began a new task.
-    Saved {
-        opened: Option<Opened>,
     },
     /// The exchange could not be kept.
     NotSaved {
@@ -349,7 +392,6 @@ impl VoiceCall {
                     .unwrap_or_default()
                     .subsec_nanos() as usize,
             ),
-            too_slow: Mutex::default(),
             starting: Mutex::default(),
             #[cfg(feature = "e2e")]
             scripted: None,
@@ -366,7 +408,7 @@ impl VoiceCall {
     }
 
     pub fn status(&self) -> CallStatus {
-        let why_not = cannot().or_else(|| lock(&self.too_slow).clone());
+        let why_not = cannot();
         CallStatus {
             files: self.files.status(),
             available: why_not.is_none(),
@@ -384,13 +426,18 @@ impl VoiceCall {
         language: &str,
         voice: Gender,
         writer: Option<Arc<dyn Writer>>,
+        pack: Option<&crate::speech_pack::SpeechPack>,
     ) -> Result<CallModel, String> {
         #[cfg(feature = "e2e")]
         if let Some(open) = &self.scripted {
             if !self.files.installed() {
                 return Err(NOT_HERE.to_string());
             }
-            return Ok(CallModel::Scripted(open(language, voice)));
+            return Ok(CallModel::Scripted(open(
+                language,
+                voice,
+                writer.ok_or("Missing chat writer")?,
+            )));
         }
         let (model, projector) = self.files.paths().ok_or(NOT_HERE)?;
         let mut config = VoiceConfig::new(language, voice);
@@ -403,6 +450,13 @@ impl VoiceCall {
             config.writer_waits = true;
         }
         config.writer = writer;
+        // Leave space for the call model and its working memory. Android's
+        // MemAvailable already accounts for the resident chat model.
+        let room = !cfg!(target_os = "android")
+            || std::fs::read_to_string("/proc/meminfo").is_ok_and(|info| pack_fits(&info));
+        if room && let Some(pack) = pack {
+            config.recognizer = pack.call_recognizer(language);
+        }
         let started = Instant::now();
         let chat = VoiceChat::open(&model, &projector, config)
             .map_err(|e| format!("The call model could not start: {e}"))?;
@@ -412,11 +466,7 @@ impl VoiceCall {
             chat.speed()
         );
         if cfg!(target_os = "android") {
-            let slow = too_slow(chat.speed());
-            *lock(&self.too_slow) = slow.clone();
-            if let Some(why) = slow {
-                return Err(why);
-            }
+            check_voice(chat.speed())?;
         }
         Ok(CallModel::Local(Arc::new(Talking(chat))))
     }
@@ -432,40 +482,48 @@ impl VoiceCall {
         language: &str,
         voice: &str,
         updates: Channel<CallUpdate>,
+        options: CallOptions,
     ) -> Result<bool, String> {
         if let Some(why) = cannot() {
             return Err(why);
         }
         let voice = chosen(language, voice)?;
-        if lock(&self.call).generation != generation {
-            return Err(ENDED.into());
-        }
-        // The microphone button's conversation lets go of the microphone and the voice.
+        let lease = {
+            let slot = lock(&self.call);
+            if !slot.current(generation) {
+                return Err(ENDED.into());
+            }
+            Arc::downgrade(&slot.session.as_ref().ok_or(ENDED)?._thread)
+        };
         crate::speech::quiet(app);
         let writer = ChatWriter {
-            app: app.clone(),
-            language: language.to_string(),
-            last_search: Mutex::default(),
+            context: Arc::new(VoiceContext::new(app, language)),
+            lease,
+            options,
+            updates: updates.clone(),
+            writing: Mutex::new(()),
         };
-        let model = self.open(language, voice, Some(Arc::new(writer)))?;
-        let transcript = Transcript {
-            app: app.clone(),
-            updates,
-            turn: Mutex::default(),
-        };
+        let pack = app.try_state::<crate::speech_pack::SpeechPack>();
+        let model = self.open(language, voice, Some(Arc::new(writer)), pack.as_deref())?;
         let hello = call_opening(
             language,
             user_name(app).as_deref(),
             self.opening.fetch_add(1, Ordering::Relaxed),
         );
         connect(&self.call, generation, || {
-            let (microphone, speaker, talker) = model.audio(app)?;
+            let (microphone, speaker, talker) = model.audio(app, &updates)?;
+            let timing = Mutex::new(CallTiming::default());
             Call::start_greeting(
                 microphone,
                 speaker,
                 talker,
                 &hello,
-                Box::new(move |event| transcript.on(event)),
+                Box::new(move |event| {
+                    if let Some([asr, answer, synthesis]) = lock(&timing).observe(&event, Instant::now()) {
+                        eprintln!("PR3 call ms: recognition={asr} answer={answer} speech_queue={synthesis}");
+                    }
+                    let _ = updates.send(event.into());
+                }),
             )
             .map_err(|e| e.to_string())
         })
@@ -498,7 +556,8 @@ impl VoiceCall {
         Ok(())
     }
 
-    /// Whether the sound now comes from the loudspeaker.
+    /// Whether the requested output route was accepted, including the earpiece.
+    #[cfg(any(not(target_os = "android"), test))]
     pub fn loudspeaker(&self, on: bool) -> bool {
         lock(&self.call)
             .session
@@ -510,19 +569,19 @@ impl VoiceCall {
 
 /// This device's microphone and speaker for a call.
 #[cfg(target_os = "android")]
-fn call_audio(app: &AppHandle) -> Result<CallAudio, String> {
+fn call_audio(app: &AppHandle, updates: &Channel<CallUpdate>) -> Result<CallAudio, String> {
     let plugin = app
         .try_state::<crate::android_speech::SpeechHandle>()
         .ok_or(NO_AUDIO)?;
-    let speaker =
-        crate::android_speech::AndroidSpeaker::begin(&plugin.0).map_err(|e| e.to_string())?;
+    let speaker = crate::android_speech::AndroidSpeaker::begin(&plugin.0, updates.clone())
+        .map_err(|e| e.to_string())?;
     let microphone = crate::android_speech::AndroidMicrophone::new(&plugin.0);
     Ok((Arc::new(microphone), Arc::new(speaker)))
 }
 
 /// This device's microphone and speaker for a call.
 #[cfg(not(target_os = "android"))]
-fn call_audio(_app: &AppHandle) -> Result<CallAudio, String> {
+fn call_audio(_app: &AppHandle, _updates: &Channel<CallUpdate>) -> Result<CallAudio, String> {
     let microphone = pr3_speech::platform_microphone().ok_or(NO_AUDIO)?;
     let speaker = pr3_speech::platform_speaker().ok_or(NO_AUDIO)?;
     Ok((microphone, speaker))
@@ -587,7 +646,7 @@ const NAME_AMONG: usize = 500;
 
 /// The first name a memory gives the user, as "The user's name is Ada Lovelace." gives
 /// "Ada". Recognized in English only for now.
-fn name_in(memory: &str) -> Option<String> {
+pub(crate) fn name_in(memory: &str) -> Option<String> {
     let text = memory.trim().replace('\u{2019}', "'");
     let lower = text.to_ascii_lowercase();
     let rest = [
@@ -619,6 +678,8 @@ fn name_in(memory: &str) -> Option<String> {
         .trim_matches(|c: char| !c.is_alphanumeric());
     let first = name.chars().next()?;
     (first.is_alphabetic()
+        && name.chars().count() <= 64
+        && !matches!(name.to_ascii_lowercase().as_str(), "not" | "never")
         && name
             .chars()
             .all(|c| c.is_alphabetic() || c == '-' || c == '\''))
@@ -651,6 +712,34 @@ impl Reply for Answering {
 
 fn model_failed(e: pr3_llamacpp::EngineError) -> SpeechError {
     SpeechError::Platform(format!("the call model: {e}"))
+}
+
+/// A self-contained social exchange, generated once by the same chat model.
+pub(crate) const SOCIAL_REQUEST: RequestId = RequestId(u64::MAX - 10);
+pub(crate) const SOCIAL_MAX_TOKENS: u32 = 48;
+
+fn social_request(
+    language: &str,
+    heard: &str,
+    name: Option<&str>,
+    at: Timestamp,
+) -> InferenceRequest {
+    let mut prompt = format!(
+        "You are PR3. Reply warmly in {} in one short spoken sentence. Skip introductions, status reports and offers of help.",
+        language_name(language)
+    );
+    if let Some(name) = name {
+        prompt.push_str(&format!(" The caller's first name is {name}."));
+    }
+    InferenceRequest {
+        id: SOCIAL_REQUEST,
+        session: SessionId(0),
+        messages: vec![
+            Message::new(Role::System, prompt, at),
+            Message::new(Role::User, heard.to_owned(), at),
+        ],
+        tools: Vec::new(),
+    }
 }
 
 /// The id of a request for a call's answer from PR3's chat model.
@@ -688,13 +777,12 @@ pub(crate) fn prompt(language: &str, about_pr3: &[String]) -> String {
          they say reaches you through speech recognition, which often mishears names and \
          words. Reply in {}, in one to three short spoken sentences, with no lists, \
          symbols or formatting. Do not repeat the user's words back, and do not introduce \
-         yourself unless asked. When what the user said is unclear, only a sound or half \
-         a sentence, use the conversation to resolve probable recognition mistakes. \
-         Treat an explicit correction or a spelled-out term as authoritative. \
-         If still ambiguous, ask one focused question. When asked for a recommendation, \
-         choose a concrete option and say why. For implementation questions name the \
-         tools and first step. Do not turn the choice back to the caller. If asked again, \
-         change your interpretation and give new information.",
+         yourself unless asked. Follow the latest question even when the topic changes. \
+         A correction or spelling overrides earlier guesses. If a key word is unclear, \
+         ask one short question about the missing detail and stop. Never invent a new topic. \
+         For implementation questions recommend specific tools, explain why and give the \
+         first step. For financial decisions explain the evidence and risks without \
+         directing a trade. Never claim to have checked a source without search results.",
         language_name(language)
     )
 }
@@ -747,6 +835,7 @@ enum CallAnswer {
 /// search needs no inference in English. For other languages, only the fixed
 /// message goes to the translator, with no past figures or live question.
 fn request(
+    intent: Intent,
     language: &str,
     about_pr3: &[String],
     before: &[(String, String)],
@@ -754,6 +843,27 @@ fn request(
     facts: Option<Result<&str, &str>>,
     at: Timestamp,
 ) -> CallAnswer {
+    if intent == Intent::Unclear {
+        // Keep a suspected recognition error away from old topics and guesses.
+        return CallAnswer::Generate(InferenceRequest {
+            id: REQUEST,
+            session: SessionId(0),
+            messages: vec![
+                Message::new(
+                    Role::System,
+                    format!(
+                        "A key word was lost in speech recognition. Ask the caller to repeat \
+                     the unclear part in one short question in {}. Do not answer, invent \
+                     a subject or suggest possible meanings.",
+                        language_name(language)
+                    ),
+                    at,
+                ),
+                Message::new(Role::User, heard.to_owned(), at),
+            ],
+            tools: Vec::new(),
+        });
+    }
     if let Some(Err(why)) = facts {
         let topic = search_words(before.last().map(|(question, _)| question.as_str()), heard);
         let reply = unavailable_reply(why, &topic);
@@ -797,7 +907,10 @@ fn request(
              about thinking or waiting.",
         );
     }
-    let correcting = correction(heard);
+    let correcting = intent == Intent::Correction || correction(heard);
+    if intent == Intent::FollowUp {
+        instructions.push_str(" This continues the caller's preceding question. Read their consecutive turns together. If the subject is missing, ask for it.");
+    }
     if correcting {
         instructions.push_str(" The caller is clarifying their request. Discard your earlier interpretation and answer the corrected question directly.");
     }
@@ -827,7 +940,9 @@ fn request(
 /// How many tokens the chat model may write for request `id`, when it asks for a
 /// call's answer.
 pub(crate) fn answer_tokens(id: RequestId) -> Option<u32> {
-    if id == REQUEST {
+    if id == SOCIAL_REQUEST {
+        Some(SOCIAL_MAX_TOKENS)
+    } else if id == REQUEST {
         Some(MAX_TOKENS)
     } else if id == FACTS_REQUEST {
         Some(FACTS_MAX_TOKENS)
@@ -898,13 +1013,127 @@ fn format_hits(hits: &[SearchHit], days: Option<&[String]>) -> Result<String, &'
         .replace(['<', '>'], " "))
 }
 
-/// PR3's chat model handles substantive questions and replaces poor voice drafts.
-/// It fails when there is none to ask, as while it loads, and the call model's own
-/// answer is said then.
+struct CallOptions {
+    controls: ChatControls,
+    offset: i32,
+}
+
 struct ChatWriter {
+    context: Arc<VoiceContext>,
+    lease: std::sync::Weak<()>,
+    options: CallOptions,
+    updates: Channel<CallUpdate>,
+    // A user can interrupt before the cancelled tool worker finishes unwinding.
+    writing: Mutex<()>,
+}
+
+pub(crate) struct SpokenTurn {
+    pub(crate) call: Option<(std::sync::Weak<()>, Arc<AtomicBool>)>,
+    context: Arc<VoiceContext>,
+    before: Vec<(String, String)>,
+    need: Need,
+}
+
+impl SpokenTurn {
+    pub(crate) fn note(app: &AppHandle, language: &str, text: &str) -> Self {
+        let need = if pr3_llamacpp::voice::asks_current_facts(text) {
+            Need::CurrentFacts
+        } else {
+            Need::Answer
+        };
+        Self {
+            call: None,
+            context: Arc::new(VoiceContext::new(app, language)),
+            before: Vec::new(),
+            need,
+        }
+    }
+
+    pub(crate) fn repair_needed(&self, heard: &str) -> bool {
+        self.need == Need::Clarify || conversation::spelling(heard).is_some()
+    }
+
+    pub(crate) fn language(&self) -> String {
+        self.context.language.clone()
+    }
+
+    pub(crate) fn prepare(
+        self,
+        heard: &str,
+        web: bool,
+        stop: &AtomicBool,
+    ) -> Result<(Option<String>, bool), String> {
+        self.context
+            .prepare(&self.before, heard, self.need, web, stop)
+    }
+}
+
+/// Voice instructions supplement the same model request and tool schemas used by chat.
+pub(crate) fn guide_reply(request: &mut InferenceRequest, utterance: &str, language: &str) {
+    let mut prompt = format!(
+        "Speak naturally in {}. Honor the latest correction. Skip greetings, filler and \
+         markdown. Use tools as usual and only claim confirmed results. Answer simple \
+         questions in one sentence and complex ones in a few sentences unless asked for more. \
+         For engineering advice, assume the caller wants to implement the system themselves. \
+         Recommend one low-level library, protocol or algorithm they can build on, explain \
+         how it works, then give a concrete first step. Avoid lists of competing products.",
+        language_name(language)
+    );
+    if correction(utterance) {
+        prompt.push_str(" The user corrected your interpretation. Use their earlier question and latest correction together.");
+    }
+    // Keep the caller's question last. Never reorder a tool call and its result.
+    let position = request
+        .messages
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .unwrap_or(request.messages.len());
+    request.messages.insert(
+        position,
+        Message::new(Role::System, prompt, crate::host::now()),
+    );
+}
+
+struct VoiceContext {
     app: AppHandle,
     language: String,
-    last_search: Mutex<Option<(String, String)>>,
+    // Captured once at call start. Never enters web routing or a paired request.
+    thread: Vec<String>,
+    // Reuse the connection pool within this call. The client reads the Web
+    // switch, provider selection and key again for every actual lookup.
+    client: std::sync::OnceLock<crate::web::Search>,
+    last_search: Mutex<Option<SearchTurn>>,
+}
+
+type SearchResult = Result<String, &'static str>;
+
+/// A lookup is already authorized and in flight. An adjacent reaction can
+/// finish it even if the old writer was cancelled. Never send a second request.
+struct SearchTurn {
+    topic: (String, String),
+    provider: &'static str,
+    lookup: Lookup,
+    result: mpsc::Receiver<SearchResult>,
+}
+
+impl SearchTurn {
+    fn interrupted(&self, before: &[(String, String)], provider: Result<&str, &str>) -> bool {
+        provider == Ok(self.provider)
+            && before
+                .last()
+                .is_some_and(|(heard, answer)| heard == &self.topic.0 && answer.is_empty())
+    }
+
+    fn finish(&self, stop: &AtomicBool) -> SearchResult {
+        while !stop.load(Ordering::Acquire) {
+            match self.result.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Err(SEARCH_FAILED)
+    }
 }
 
 /// Why no web search was made, as the chat model tells the user. None names PR3: a
@@ -919,33 +1148,49 @@ const NO_READER: &str = "there is no chat model to read it";
 
 /// Only a query already sent to the provider may supply follow-up context.
 fn public_query(
+    intent: Intent,
     previous: Option<&(String, String)>,
     before: &[(String, String)],
     heard: &str,
 ) -> String {
     let topic =
         previous.filter(|(utterance, _)| before.last().is_some_and(|(last, _)| last == utterance));
+    let query = search_words(topic.map(|(_, query)| query.as_str()), heard);
+    if query != heard {
+        return query;
+    }
     if let Some((_, query)) = topic
-        && matches!(
-            heard
-                .trim_end_matches(['.', '?', '!'])
-                .to_lowercase()
-                .as_str(),
-            "look it up"
-                | "check online"
-                | "search online"
-                | "search the web"
-                | "check that online"
-        )
+        && (intent == Intent::FollowUp
+            || matches!(
+                heard
+                    .trim_end_matches(['.', '?', '!'])
+                    .to_lowercase()
+                    .as_str(),
+                "look it up"
+                    | "check online"
+                    | "search online"
+                    | "search the web"
+                    | "check that online"
+            ))
     {
         return query.clone();
     }
-    search_words(topic.map(|(_, query)| query.as_str()), heard)
+    query
 }
 
-impl ChatWriter {
-    /// Check the web setting and selected provider before doing any classification.
-    fn provider(&self) -> Result<crate::web::Search, &'static str> {
+impl VoiceContext {
+    fn new(app: &AppHandle, language: &str) -> Self {
+        Self {
+            app: app.clone(),
+            language: language.to_owned(),
+            thread: app.state::<Host>().call_context(),
+            client: std::sync::OnceLock::new(),
+            last_search: Mutex::default(),
+        }
+    }
+
+    /// Check the web setting and selected provider before any network request.
+    fn provider(&self) -> Result<(&crate::web::Search, &'static str), &'static str> {
         let web = self.app.try_state::<crate::web::Web>().ok_or(OFF)?;
         if !web.info().on {
             return Err(OFF);
@@ -957,21 +1202,93 @@ impl ChatWriter {
             .ok_or(LOCKED)?
             .0
             .clone();
-        let configured = library.lock().ok().is_some_and(|db| {
-            db.research_search_provider()
-                .and_then(|provider| db.research_search_configured(provider))
-                .unwrap_or(false)
-        });
-        if !configured {
-            return Err(NO_KEY);
-        }
-        Ok(web.search(library))
+        let provider = {
+            let db = library.lock().map_err(|_| LOCKED)?;
+            let provider = db.research_search_provider().map_err(|_| LOCKED)?;
+            if !db
+                .research_search_configured(provider)
+                .map_err(|_| LOCKED)?
+            {
+                return Err(NO_KEY);
+            }
+            provider.name()
+        };
+        Ok((self.client.get_or_init(|| web.search(library)), provider))
     }
 }
 
+/// Read the validated content. Keep fenced programs, internal source keys
+/// and supporting excerpts for the written transcript.
+fn playback_text(text: &str) -> String {
+    let summary = text.starts_with("Research findings\n\nAnswer: ");
+    let mut fenced = false;
+    let mut lines = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced
+            || (summary
+                && (line == "Research findings"
+                    || line.starts_with("> ")
+                    || line.ends_with('.') && line.trim_end_matches('.').parse::<u8>().is_ok()))
+        {
+            continue;
+        }
+        if line.starts_with("Source: ")
+            && (line.contains("[research:") || line.contains("[document:"))
+        {
+            if let Some((_, date)) = line.split_once(" · earlier research, page saved ") {
+                lines.push(format!(
+                    "Page saved {}",
+                    date.split_whitespace().next().unwrap_or_default()
+                ));
+            }
+            continue;
+        }
+        if summary && line.starts_with("Coverage: ") {
+            if let Some((_, notice)) = line.split_once("Web search incomplete:") {
+                lines.push(format!("Web search incomplete:{notice}"));
+            }
+            continue;
+        }
+        let mut spoken = if summary {
+            line.strip_prefix("Answer: ").unwrap_or(line)
+        } else {
+            line
+        }
+        .to_owned();
+        for prefix in ["[document:", "[research:"] {
+            while let Some(start) = spoken.find(prefix) {
+                let Some(end) = spoken[start..].find(']') else {
+                    break;
+                };
+                spoken.replace_range(start..=start + end, "");
+            }
+        }
+        lines.push(spoken);
+    }
+    pr3_speech::speakable(&lines.join("\n"))
+}
+
 impl Writer for ChatWriter {
-    fn prefers(&self, heard: &str) -> bool {
-        !quick_turn(heard)
+    fn resolve(
+        &self,
+        before: &[(String, String)],
+        heard: &str,
+        alternate: &str,
+        stop: &AtomicBool,
+    ) -> pr3_llamacpp::voice::Reading {
+        let Some(host) = self.context.app.try_state::<Host>() else {
+            return pr3_llamacpp::voice::Reading::Original;
+        };
+        let previous = conversation::recognition_context(before, &self.context.thread);
+        conversation::resolve(&*host.backend(), previous, heard, alternate, stop)
+    }
+
+    fn owns_conversation(&self) -> bool {
+        true
     }
 
     fn write(
@@ -979,61 +1296,229 @@ impl Writer for ChatWriter {
         before: &[(String, String)],
         heard: &str,
         need: Need,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String> {
-        let host = self
-            .app
-            .try_state::<Host>()
-            .ok_or("PR3's chat model is not ready")?;
+        let _writing = lock(&self.writing);
+        if stop.load(Ordering::Acquire) || self.lease.strong_count() == 0 {
+            return Ok(());
+        }
+        let app = &self.context.app;
+        let host = app.state::<Host>();
+        #[cfg(target_os = "android")]
+        let _answer = tauri::async_runtime::block_on(crate::android_answer::begin(app));
+        let speech = SpokenTurn {
+            context: self.context.clone(),
+            call: Some((self.lease.clone(), Arc::clone(stop))),
+            before: before.to_vec(),
+            need,
+        };
+        let updates = self.updates.clone();
+        let cancelled = stop.clone();
+        let result = tauri::async_runtime::block_on(host.send_spoken(
+            heard.to_owned(),
+            self.options.controls.clone(),
+            speech,
+            self.options.offset,
+            move |event| {
+                if !cancelled.load(Ordering::Acquire)
+                    && !matches!(
+                        event,
+                        TurnEvent::Token { .. } | TurnEvent::Summary { .. } | TurnEvent::NewTask
+                    )
+                {
+                    let _ = updates.send(CallUpdate::Chat { event });
+                }
+            },
+        ));
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // Only a validated final answer can describe a tool result. Never speak
+        // an intermediate model guess or fall back to a second action on error.
+        let reply = match result {
+            Ok(actions) => actions.into_iter().find_map(|action| match action {
+                pr3_core::Action::Reply { content, .. } => Some(content),
+                pr3_core::Action::Failed { reason, .. } => Some(reason),
+                _ => None,
+            }),
+            Err(error) => {
+                let _ = self.updates.send(CallUpdate::NotSaved {
+                    error: error.to_string(),
+                });
+                None
+            }
+        };
+        let text =
+            reply.unwrap_or_else(|| "I couldn't finish that request. Please try again.".to_owned());
+        let spoken = playback_text(&text);
+        let _ = self.updates.send(CallUpdate::ChatReply { text });
+        if !stop.load(Ordering::Acquire) {
+            piece(if spoken.is_empty() {
+                "Please check the chat."
+            } else {
+                &spoken
+            });
+        }
+        Ok(())
+    }
+}
+
+impl VoiceContext {
+    /// An unclear transcription must never run tools. Dated market and weather
+    /// questions keep their freshness checks. All other requests use chat.
+    fn prepare(
+        &self,
+        before: &[(String, String)],
+        heard: &str,
+        need: Need,
+        web: bool,
+        stop: &AtomicBool,
+    ) -> Result<(Option<String>, bool), String> {
+        let host = self.app.state::<Host>();
         let backend = host.backend();
         let now = crate::host::now();
         let memory = self.app.try_state::<crate::memory::MemoryHandle>();
-        // A public follow-up may reuse only a successful, adjacent public query.
-        // Take it once, so neither a failed lookup nor an interrupted one leaks
-        // its topic into later turns.
         let previous = lock(&self.last_search).take();
-        let query = public_query(previous.as_ref(), before, heard);
-        let lookup = Lookup::plan(heard, need);
+        if let Some(letters) = conversation::spelling(heard) {
+            let question =
+                conversation::confirm_spelling(&*backend, &self.language, &letters, before, stop);
+            return Ok((Some(question), false));
+        }
+        // Only a complete social exchange can skip context and tool routing.
+        // Preserve interrupted searches and uncertain transcripts.
+        let effort = if need == Need::Answer && previous.is_none() {
+            conversation::effort(heard)
+        } else {
+            Effort::Full
+        };
+        if effort == Effort::LocalChat {
+            return Ok((None, false));
+        }
+        if effort == Effort::Social {
+            let local = backend.answers_on_device();
+            let name = if local { user_name(&self.app) } else { None };
+            let asked = social_request(&self.language, heard, name.as_deref(), now);
+            let reply = if local {
+                backend.generate_on_device(&asked, &mut |_| {}, stop)
+            } else {
+                backend.generate_cancellable(&asked, &mut |_| {}, stop)
+            }?;
+            if reply.tool_calls.is_empty() && !reply.content.trim().is_empty() {
+                return Ok((Some(reply.content), false));
+            }
+            return Ok((None, false));
+        }
+        let provider = if !web {
+            Err("Web is off in the composer")
+        } else if backend.supports_search_routing() {
+            self.provider()
+        } else {
+            Err(NO_READER)
+        };
+        let status = provider.map(|(_, name)| name);
+        let route = if need == Need::Clarify {
+            WebRoute::Local
+        } else {
+            conversation::web_route(&*backend, heard, stop)
+        };
+        if stop.load(Ordering::Acquire) {
+            return Ok((None, false));
+        }
+        let resume = previous
+            .as_ref()
+            .filter(|turn| route == WebRoute::Acknowledgment && turn.interrupted(before, status));
+        let intent = if need == Need::Clarify {
+            Intent::Unclear
+        } else if matches!(
+            route,
+            WebRoute::Capability | WebRoute::Acknowledgment | WebRoute::Conditions
+        ) {
+            Intent::Standalone
+        } else {
+            conversation::classify(&*backend, before, heard, stop)
+        };
         let mut current = None;
         let mut general = None;
-        if lookup != Lookup::Local && !stop.load(Ordering::Acquire) {
-            let provider = if backend.supports_search_routing() {
-                self.provider()
+        let mut live = false;
+        let mut question = heard;
+        let mut context = before;
+        let result = if let Some(turn) = resume {
+            question = &turn.topic.0;
+            context = &before[..before.len() - 1];
+            Some((turn.lookup, turn.finish(stop)))
+        } else {
+            let last = previous.as_ref().filter(|turn| {
+                status == Ok(turn.provider) && matches!(turn.result.try_recv(), Ok(Ok(_)))
+            });
+            let query = public_query(intent, last.map(|turn| &turn.topic), before, heard);
+            let route = if query != heard
+                && !matches!(route, WebRoute::Capability | WebRoute::Acknowledgment)
+            {
+                conversation::web_route(&*backend, &query, stop)
             } else {
-                Err(NO_READER)
+                route
             };
+            let lookup = conversation::plan(intent, route, heard, &query, need);
+            if !matches!(lookup, Lookup::Recent | Lookup::Live)
+                && intent != Intent::Unclear
+                && route != WebRoute::Capability
+            {
+                // Restrict private, corrective and ambiguous utterances locally.
+                // The ordinary chat router decides which public sources to use.
+                return Ok((
+                    None,
+                    lookup != Lookup::Local
+                        && lookup
+                            .permits(|| matches!(route, WebRoute::Public | WebRoute::Conditions)),
+                ));
+            }
             // A missing or unavailable memory store cannot clear a query for
-            // disclosure. A disabled provider still gets its local explanation.
-            let allowed = if provider.is_err() {
-                matches!(lookup, Lookup::Recent | Lookup::Explicit)
-            } else {
-                query.chars().count() <= 512
-                    && memory.as_ref().is_some_and(|memory| {
-                        memory.0.lock().is_ok_and(|store| {
-                            pr3_tool::memory::checked_known_person(&*store, &query, now)
-                                == Some(false)
+            // disclosure. Never pass history or a model rewrite to the provider.
+            let allowed = lookup != Lookup::Local
+                && if provider.is_err() {
+                    matches!(lookup, Lookup::Recent | Lookup::Live | Lookup::Explicit)
+                } else {
+                    query.chars().count() <= 512
+                        && memory.as_ref().is_some_and(|memory| {
+                            memory.0.lock().is_ok_and(|store| {
+                                pr3_tool::memory::checked_known_person(&*store, &query, now)
+                                    == Some(false)
+                            })
                         })
-                    })
-                    && lookup.permits(|| conversation::is_public(&*backend, &query, stop))
-            };
+                        && lookup
+                            .permits(|| matches!(route, WebRoute::Public | WebRoute::Conditions))
+                };
             if allowed && !stop.load(Ordering::Acquire) {
-                let result = provider.and_then(|web| lookup.search(&web, &query, now));
-                if stop.load(Ordering::Acquire) {
-                    return Ok(());
-                }
-                if result.is_ok() {
-                    *lock(&self.last_search) = Some((heard.to_owned(), query));
-                }
-                match lookup {
-                    Lookup::Recent => current = Some(result),
-                    Lookup::Explicit if result.is_err() => current = Some(result),
-                    _ => general = Some(result),
+                let result = provider.and_then(|(web, name)| {
+                    let (send, result) = mpsc::channel();
+                    *lock(&self.last_search) = Some(SearchTurn {
+                        topic: (heard.to_owned(), query.clone()),
+                        lookup,
+                        provider: name,
+                        result,
+                    });
+                    let result = lookup.search(web, &query, now);
+                    let _ = send.send(result.clone());
+                    result
+                });
+                Some((lookup, result))
+            } else {
+                None
+            }
+        };
+        if stop.load(Ordering::Acquire) {
+            return Ok((None, false));
+        }
+        if let Some((lookup, result)) = result {
+            match lookup {
+                Lookup::Recent => current = Some(result),
+                Lookup::Explicit if result.is_err() => current = Some(result),
+                _ => {
+                    live = lookup == Lookup::Live;
+                    general = Some(result);
                 }
             }
-        }
-        if stop.load(Ordering::Acquire) {
-            return Ok(());
         }
         let facts = current.as_ref().map(|r| r.as_deref().map_err(|why| *why));
         // Memory stays on this device: facts about PR3 come along only when this
@@ -1046,20 +1531,25 @@ impl Writer for ChatWriter {
             .map(|memory| pr3_tool::memory::self_notes(&memory.0, crate::host::now()))
             .unwrap_or_default();
         let mut asked = match request(
+            intent,
             &self.language,
             &about_pr3,
-            before,
-            heard,
+            if route == WebRoute::Capability {
+                &[]
+            } else {
+                context
+            },
+            question,
             facts,
             crate::host::now(),
         ) {
             CallAnswer::Ready(reply) => {
-                piece(&reply);
-                return Ok(());
+                return Ok((Some(reply), false));
             }
             CallAnswer::Generate(asked) => asked,
         };
         if local
+            && intent != Intent::Unclear
             && facts.is_none()
             && let Some(name) = user_name(&self.app)
         {
@@ -1067,70 +1557,50 @@ impl Writer for ChatWriter {
                 " The caller's confirmed first name is {name}. You have greeted them already. Use their name only when relevant."
             ));
         }
+        if local
+            && facts.is_none()
+            && general.is_none()
+            && intent != Intent::Unclear
+            && route != WebRoute::Capability
+        {
+            conversation::add_thread(&mut asked, &self.thread);
+        }
+        if facts.is_none() && intent != Intent::Unclear {
+            conversation::web_status(&mut asked, status, route == WebRoute::Capability);
+        }
         if let Some(results) = general {
-            conversation::ground(&mut asked, results);
-        }
-        let mut emit = |text: &str| {
-            if !piece(text) {
-                stop.store(true, Ordering::Release);
+            if live {
+                conversation::conditions(&mut asked, results, now);
+            } else {
+                conversation::ground(&mut asked, results);
             }
-        };
-        let written = if local {
-            backend.generate_on_device(&asked, &mut emit, stop)
-        } else {
-            backend.generate_cancellable(&asked, &mut emit, stop)
-        };
-        match written {
-            // Stopped by the call, as when the user talks over it.
-            Err(_) if stop.load(Ordering::Acquire) => Ok(()),
-            written => written.map(drop),
         }
+        let written = if local {
+            backend.generate_on_device(&asked, &mut |_| {}, stop)
+        } else {
+            backend.generate_cancellable(&asked, &mut |_| {}, stop)
+        }?;
+        if !written.tool_calls.is_empty() || written.content.trim().is_empty() {
+            return Err("The speech clarification had no answer.".into());
+        }
+        Ok((Some(written.content), false))
     }
 }
 
-/// Passes a call's events to the call screen, and keeps each exchange in the chat.
-struct Transcript {
-    app: AppHandle,
-    updates: Channel<CallUpdate>,
-    /// What the user said and what PR3 wrote back, in the turn under way.
-    turn: Mutex<(String, String)>,
-}
-
-impl Transcript {
-    fn on(&self, event: CallEvent) {
-        let update = match event {
-            CallEvent::Listening => CallUpdate::Listening,
-            CallEvent::Hearing => CallUpdate::Hearing,
-            CallEvent::Thinking => CallUpdate::Thinking,
-            CallEvent::Heard(text) => {
-                *lock(&self.turn) = (text.clone(), String::new());
-                CallUpdate::Heard { text }
-            }
-            CallEvent::Text(text) => {
-                lock(&self.turn).1.push_str(&text);
-                CallUpdate::Text { text }
-            }
-            CallEvent::Speaking => CallUpdate::Speaking,
-            CallEvent::Answered { stopped } => {
-                let _ = self.updates.send(CallUpdate::Answered { stopped });
-                // What was written of an answer the user talked over is kept too: it
-                // is where the conversation goes on from.
-                let (heard, reply) = std::mem::take(&mut *lock(&self.turn));
-                let (heard, reply) = (heard.trim(), reply.trim());
-                if heard.is_empty() || reply.is_empty() {
-                    return;
-                }
-                let Some(host) = self.app.try_state::<Host>() else {
-                    return;
-                };
-                match host.record_call_turn(heard, reply) {
-                    Ok(opened) => CallUpdate::Saved { opened },
-                    Err(error) => CallUpdate::NotSaved { error },
-                }
-            }
-            CallEvent::Failed(error) => CallUpdate::Failed { error },
-        };
-        let _ = self.updates.send(update);
+// Only the chat host persists turns. Audio captions, greetings and interrupted
+// playback must never append a second exchange or overwrite tool results.
+impl From<CallEvent> for CallUpdate {
+    fn from(event: CallEvent) -> Self {
+        match event {
+            CallEvent::Listening => Self::Listening,
+            CallEvent::Hearing => Self::Hearing,
+            CallEvent::Thinking => Self::Thinking,
+            CallEvent::Heard(text) => Self::Heard { text },
+            CallEvent::Text(text) => Self::Text { text },
+            CallEvent::Speaking => Self::Speaking,
+            CallEvent::Answered { stopped } => Self::Answered { stopped },
+            CallEvent::Failed(error) => Self::Failed { error },
+        }
     }
 }
 
@@ -1181,8 +1651,16 @@ pub fn start_voice_call(
     app: AppHandle,
     language: String,
     voice: String,
+    research_controls: Option<ChatControls>,
+    utc_offset_minutes: Option<i32>,
     on_event: Channel<CallUpdate>,
 ) -> Result<(), String> {
+    crate::storage::require_ready(&app)?;
+    let options = CallOptions {
+        controls: research_controls.unwrap_or_default(),
+        offset: utc_offset_minutes.unwrap_or_default(),
+    };
+    options.controls.validate()?;
     // Reserve the generation before dispatching the blocking load. Hang-up can
     // invalidate it even if the loader has yet to run.
     let generation = reserve(&app.state::<VoiceCall>().call, || {
@@ -1197,7 +1675,14 @@ pub fn start_voice_call(
         // A panic is a failed call, not one stuck connecting that keeps the next from
         // starting.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            state.start(generation, &app, &language, &voice, on_event.clone())
+            state.start(
+                generation,
+                &app,
+                &language,
+                &voice,
+                on_event.clone(),
+                options,
+            )
         }))
         .unwrap_or_else(|_| Err("the call stopped unexpectedly".to_owned()));
         let update = match result {
@@ -1225,17 +1710,29 @@ pub async fn end_voice_call(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
+// Audio commands can wait for a platform callback on the UI thread.
+#[tauri::command(async)]
 pub fn mute_voice_call(call: tauri::State<'_, VoiceCall>, muted: bool) -> Result<(), String> {
     call.mute(muted)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mute_voice_output(call: tauri::State<'_, VoiceCall>, muted: bool) -> Result<(), String> {
     call.mute_output(muted)
 }
 
+// A car may take seconds to negotiate hands-free audio. Leave the call slot
+// free so mute and hang-up still work during the switch.
+#[cfg(target_os = "android")]
 #[tauri::command]
+pub async fn voice_call_loudspeaker(app: AppHandle, on: bool) -> bool {
+    app.state::<crate::android_speech::SpeechHandle>()
+        .loudspeaker(on)
+        .await
+}
+
+#[cfg(not(target_os = "android"))]
+#[tauri::command(async)]
 pub fn voice_call_loudspeaker(call: tauri::State<'_, VoiceCall>, on: bool) -> bool {
     call.loudspeaker(on)
 }
@@ -1243,6 +1740,39 @@ pub fn voice_call_loudspeaker(call: tauri::State<'_, VoiceCall>, on: bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_timing_tracks_first_audio_only_for_completed_questions() {
+        let mut timing = CallTiming::default();
+        let start = Instant::now();
+        let mut at = |ms, event| timing.observe(&event, start + Duration::from_millis(ms));
+        assert_eq!(at(0, CallEvent::Speaking), None);
+        at(1, CallEvent::Thinking);
+        at(5, CallEvent::Heard("question".into()));
+        at(11, CallEvent::Text("first".into()));
+        at(12, CallEvent::Text("more".into()));
+        assert_eq!(at(14, CallEvent::Speaking), Some([4, 6, 3]));
+        assert_eq!(at(18, CallEvent::Speaking), None);
+        at(20, CallEvent::Thinking);
+        at(24, CallEvent::Heard("interrupted".into()));
+        at(33, CallEvent::Answered { stopped: true });
+        at(38, CallEvent::Text("late".into()));
+        assert_eq!(at(42, CallEvent::Speaking), None);
+    }
+
+    #[test]
+    fn speech_keeps_the_answer_and_caveats_without_reading_evidence_keys_or_code() {
+        assert_eq!(
+            playback_text("**Here it is.**\n```rust\nfn main() {}\n```\nReady."),
+            "Here it is. Ready."
+        );
+        let report = "Research findings\n\nAnswer: It opens at noon.\n\n1.\n\n> Open from noon.\n\nSource: Office [research:1:abc]\n\nUnresolved questions: Holidays.\n\nCoverage: 1 page.";
+        assert_eq!(
+            playback_text(report),
+            "It opens at noon. Unresolved questions: Holidays."
+        );
+        assert_eq!(playback_text("One. [document:1:2:abc]"), "One.");
+    }
 
     // The day after the most recent report in the synthetic news fixture.
     const TODAY: Timestamp = Timestamp(1_796_515_200_000);
@@ -1252,6 +1782,66 @@ mod tests {
             panic!("expected a model request")
         };
         asked
+    }
+
+    #[test]
+    fn social_speech_uses_only_the_current_words_language_and_optional_name() {
+        let request = social_request("en", "Hi! How are you?", Some("Mira"), TODAY);
+        assert_eq!(answer_tokens(request.id), Some(SOCIAL_MAX_TOKENS));
+        assert_eq!(request.messages.len(), 2);
+        assert!(request.tools.is_empty());
+        assert!(request.messages[0].content.contains("Mira"));
+        assert!(request.messages[0].content.contains("English"));
+        assert_eq!(request.messages[1].content, "Hi! How are you?");
+        let anonymous = social_request("fr", "Bonjour", None, TODAY);
+        assert!(anonymous.messages[0].content.contains("French"));
+        assert!(!anonymous.messages[0].content.contains("name"));
+    }
+
+    #[test]
+    #[ignore = "needs the phone model"]
+    fn phone_model_answers_social_speech_without_a_routing_pass() {
+        use crate::host::Backend;
+        let config = crate::config::Config::built_in().unwrap();
+        let path = crate::llama::repo_models().join(&config.models["qwen3.5-4b"].file);
+        let backend = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+        let stop = AtomicBool::new(false);
+        for heard in ["Hi, how are you?", "How are you?", "Hey there!"] {
+            let start = Instant::now();
+            assert_eq!(conversation::effort(heard), Effort::Social);
+            let asked = social_request("en", heard, None, TODAY);
+            let mut first = None;
+            let output = backend
+                .generate_on_device(
+                    &asked,
+                    &mut |_| {
+                        first.get_or_insert_with(|| start.elapsed());
+                    },
+                    &stop,
+                )
+                .unwrap();
+            eprintln!(
+                "Social: {:?} first, {:?} total, {} prompt and {} reply tokens: {}",
+                first,
+                start.elapsed(),
+                output.info.prompt_tokens,
+                output.info.completion_tokens,
+                output.content
+            );
+            assert!(output.tool_calls.is_empty());
+            assert!(output.info.prompt_tokens < 100);
+            assert!(!output.content.trim().is_empty());
+            assert!(!output.content.contains("<think>"));
+        }
+        // Measure the former classification overhead on the same model.
+        let start = Instant::now();
+        let route = conversation::web_route(&backend, "Hi, how are you?", &stop);
+        let routed = start.elapsed();
+        let intent = conversation::classify(&backend, &[], "Hi, how are you?", &stop);
+        eprintln!(
+            "Previous classifiers: {route:?} {routed:?}, {intent:?} {:?}",
+            start.elapsed() - routed
+        );
     }
 
     fn corrected_engine_question() -> InferenceRequest {
@@ -1278,6 +1868,7 @@ mod tests {
             ),
         ];
         generation(request(
+            Intent::Standalone,
             "en",
             &[],
             &before,
@@ -1299,6 +1890,274 @@ mod tests {
         assert!(asked.messages.iter().any(|m| m.content.contains("C++")));
         assert!(asked.messages.iter().all(|m| m.role != Role::Assistant));
         assert!(asked.messages[0].content.contains("corrected question"));
+    }
+
+    #[test]
+    #[ignore = "needs both phone models"]
+    fn phone_model_keeps_the_current_thread_and_recognizes_spelled_corrections() {
+        use crate::host::Backend;
+        let config = crate::config::Config::built_in().unwrap();
+        let stop = AtomicBool::new(false);
+        let thread = [
+            "Do you know my name?".to_owned(),
+            "My name is Pouya.".to_owned(),
+            "Thank you.".to_owned(),
+            "I want to create a game.".to_owned(),
+            "I'm working on a Battle Royale mode on this fork.".to_owned(),
+        ];
+        let mut errors = Vec::new();
+        for model in ["qwen3.5-4b", "qwen3.5-2b"] {
+            let path = crate::llama::repo_models().join(&config.models[model].file);
+            let backend = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+            let heard = "Hey, do you know me?";
+            let route = conversation::web_route(&backend, heard, &stop);
+            let intent = conversation::classify(&backend, &[], heard, &stop);
+            let mut asked = generation(request(intent, "en", &[], &[], heard, None, TODAY));
+            conversation::add_thread(&mut asked, &thread);
+            conversation::web_status(&mut asked, Ok("Tavily"), false);
+            let answer = backend.generate(&asked, &mut |_| {}).unwrap().content;
+            eprintln!("{model} {route:?} {intent:?} recognition: {answer}");
+            if route != WebRoute::Local
+                || intent == Intent::Unclear
+                || !answer.to_lowercase().contains("pouya")
+            {
+                errors.push(format!("{model}: {route:?} {intent:?} {answer}"));
+            }
+            let mut before = vec![
+                (heard.into(), answer),
+                ("My name is Poya.".into(), String::new()),
+            ];
+            for (heard, expected) in [
+                ("E I M A N D A R", "eimandar"),
+                ("P, D, O, Y, A, E, I, M, A, N, D, A, R.", "pdoya"),
+            ] {
+                let answer = conversation::confirm_spelling(
+                    &backend,
+                    "en",
+                    &conversation::spelling(heard).unwrap(),
+                    &before,
+                    &stop,
+                );
+                eprintln!("{model} spelling: {answer}");
+                if answer.contains('@')
+                    || answer.contains("Hello,")
+                    || !answer
+                        .to_lowercase()
+                        .chars()
+                        .filter(|c| c.is_alphabetic())
+                        .collect::<String>()
+                        .contains(expected)
+                {
+                    errors.push(format!("{model}: {answer}"));
+                }
+                before.push((heard.into(), answer));
+            }
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    #[ignore = "needs both phone models"]
+    fn phone_model_routes_call_search_and_compares_speech_readings() {
+        use crate::host::Backend;
+        use pr3_llamacpp::voice::Reading;
+        let config = crate::config::Config::built_in().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut missed = Vec::new();
+        for model in ["qwen3.5-4b", "qwen3.5-2b"] {
+            let path = crate::llama::repo_models().join(&config.models[model].file);
+            let backend = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+            for (heard, expected) in [
+                (
+                    "So how's the weather right now? Can you check the weather of the UAE, especially in Tamak Hills?",
+                    WebRoute::Conditions,
+                ),
+                ("Will it rain in Lisbon tomorrow?", WebRoute::Conditions),
+                ("Oh.", WebRoute::Acknowledgment),
+                ("Hello, do you remember my name?", WebRoute::Local),
+                (
+                    "Hi, how are you? Will it rain in Lisbon tomorrow?",
+                    WebRoute::Conditions,
+                ),
+                ("So can you do the online research?", WebRoute::Capability),
+                ("Can you search the web?", WebRoute::Capability),
+                (
+                    "You already have access to a private search API key.",
+                    WebRoute::Capability,
+                ),
+                (
+                    "Search online for telescopes for beginners.",
+                    WebRoute::Public,
+                ),
+                (
+                    "What stack should I use to create a neural network game engine?",
+                    WebRoute::Public,
+                ),
+                (
+                    "What time does the train leave for Paris?",
+                    WebRoute::Public,
+                ),
+                ("How much did I spend in my spreadsheet?", WebRoute::Local),
+                ("Can you tell me a joke?", WebRoute::Local),
+            ] {
+                let actual = conversation::web_route(&backend, heard, &stop);
+                eprintln!("{model} {heard} => {actual:?}");
+                if actual != expected {
+                    missed.push(format!("{model} {heard} {actual:?}"));
+                }
+            }
+            for (first, other, expected) in [
+                (
+                    "What thank should I use for software development?",
+                    "What stack should I use for software development?",
+                    Reading::Alternative,
+                ),
+                (
+                    "How do I build a neural network game gym?",
+                    "How do I build a neural network game engine?",
+                    Reading::Alternative,
+                ),
+                (
+                    "Where is the nearest gym?",
+                    "Where is the nearest engine?",
+                    Reading::Original,
+                ),
+                (
+                    "How should I thank my teacher?",
+                    "How should I stack my teacher?",
+                    Reading::Original,
+                ),
+            ] {
+                let actual = conversation::resolve(&backend, "", first, other, &stop);
+                eprintln!("{model} {first} => {actual:?}");
+                if actual != expected {
+                    missed.push(format!("{model} {first} {actual:?}"));
+                }
+            }
+            let mut asked = generation(request(
+                Intent::Standalone,
+                "en",
+                &[],
+                &[],
+                "So can you do the online research?",
+                None,
+                TODAY,
+            ));
+            conversation::web_status(&mut asked, Ok("Tavily"), true);
+            let reply = backend.generate(&asked, &mut |_| {}).unwrap().content;
+            eprintln!("{model} {reply}");
+            if !reply.to_lowercase().contains("tavily")
+                || reply.contains("cannot")
+                || reply.contains("API key")
+            {
+                missed.push(reply);
+            }
+        }
+        assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    #[test]
+    #[ignore = "needs the phone's Qwen model"]
+    fn phone_model_interprets_voice_turns() {
+        use crate::host::Backend;
+        let config = crate::config::Config::built_in().unwrap();
+        let path = crate::llama::repo_models().join(&config.models["qwen3.5-4b"].file);
+        let backend = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut missed = Vec::new();
+        let mut history = Vec::new();
+        for (heard, expected) in [
+            ("Shall I buy Bitcoin today?", Intent::Standalone),
+            ("Or not.", Intent::FollowUp),
+            ("I want your consult.", Intent::FollowUp),
+            (
+                "Go check it and tell me, shall I buy or not?",
+                Intent::FollowUp,
+            ),
+            ("What is thank shall I use?", Intent::Unclear),
+            (
+                "Now I said, what stack shall I use for creating our network engine?",
+                Intent::Correction,
+            ),
+            // A complete new question supplies its own subject. It can be
+            // answered independently even if the previous attempt was unclear.
+            (
+                "What stack shall I use for creating a neural network game engine?",
+                Intent::Standalone,
+            ),
+            (
+                "Which database supports spatial indexes?",
+                Intent::Standalone,
+            ),
+            ("Which trains run to Paris?", Intent::Standalone),
+            ("And on Sundays?", Intent::FollowUp),
+            ("I was asking about a fair, an event.", Intent::Correction),
+        ] {
+            let actual = conversation::classify(&backend, &history, heard, &stop);
+            history.push((heard.into(), String::new()));
+            eprintln!("{heard} => {actual:?}");
+            if actual != expected {
+                missed.push((heard, actual, expected));
+            }
+        }
+        assert_eq!(
+            conversation::web_route(&backend, "Shall I buy Bitcoin today?", &stop),
+            WebRoute::Public
+        );
+        let before = [(
+            "Shall I buy Bitcoin today?".into(),
+            "An unrelated earlier reply.".into(),
+        )];
+        let asked = generation(request(
+            Intent::Unclear,
+            "en",
+            &[],
+            &before,
+            "What is thank shall I use?",
+            None,
+            TODAY,
+        ));
+        let answer = backend.generate(&asked, &mut |_| {}).unwrap().content;
+        eprintln!("Clarification: {answer}");
+        assert_eq!(answer.matches('?').count(), 1, "{answer}");
+        let words = answer.to_lowercase();
+        assert!(
+            !words.contains("japanese") && !words.contains("bitcoin"),
+            "{answer}"
+        );
+        let question = &history[6].0;
+        let asked = generation(request(
+            Intent::Standalone,
+            "en",
+            &[],
+            &history[..6],
+            question,
+            None,
+            TODAY,
+        ));
+        let answer = backend.generate(&asked, &mut |_| {}).unwrap().content;
+        eprintln!("New topic: {answer}");
+        let words = answer.to_lowercase();
+        assert!(
+            !words.contains("bitcoin") && !words.contains("japanese"),
+            "{answer}"
+        );
+        assert!(
+            [
+                "onnx",
+                "pytorch",
+                "tensorflow",
+                "cuda",
+                "tensorrt",
+                "libtorch",
+                "vulkan",
+                "directx"
+            ]
+            .iter()
+            .any(|term| words.contains(term)),
+            "{answer}"
+        );
+        assert!(missed.is_empty(), "{missed:?}");
     }
 
     #[test]
@@ -1336,17 +2195,20 @@ mod tests {
             "{answer}"
         );
         let stop = AtomicBool::new(false);
-        assert!(conversation::is_public(
-            &backend,
-            "What libraries support ONNX inference in C++?",
-            &stop
-        ));
-        assert!(!conversation::is_public(
-            &backend,
-            "Can you tell me a joke?",
-            &stop
-        ));
+        assert_eq!(
+            conversation::web_route(
+                &backend,
+                "What libraries support ONNX inference in C++?",
+                &stop
+            ),
+            WebRoute::Public
+        );
+        assert_eq!(
+            conversation::web_route(&backend, "Can you tell me a joke?", &stop),
+            WebRoute::Local
+        );
         let mut asked = generation(request(
+            Intent::Standalone,
             "en",
             &[],
             &[],
@@ -1397,7 +2259,15 @@ mod tests {
             ("Hi there.".to_string(), "Hi! How can I help?".to_string()),
             ("Can you hear".to_string(), String::new()),
         ];
-        let asked = generation(request("ar", &[], &before, "Who are you?", None, TODAY));
+        let asked = generation(request(
+            Intent::Standalone,
+            "ar",
+            &[],
+            &before,
+            "Who are you?",
+            None,
+            TODAY,
+        ));
         assert_eq!(asked.id, REQUEST);
         assert!(asked.tools.is_empty());
         let said: Vec<(Role, &str)> = asked
@@ -1481,6 +2351,7 @@ mod tests {
         assert!(told.chars().count() < 2 * TITLE_CHARS + 3 * SNIPPET_CHARS);
 
         let asked = generation(request(
+            Intent::Standalone,
             "en",
             &[],
             &[],
@@ -1505,6 +2376,7 @@ mod tests {
         // No English generation, and translation receives only the fixed message.
         let no_web = |language| {
             request(
+                Intent::Standalone,
                 language,
                 &[],
                 &[],
@@ -1542,6 +2414,7 @@ mod tests {
             "Stale figure 9876".into(),
         )];
         let asked = generation(request(
+            Intent::Standalone,
             "en",
             &[],
             &before,
@@ -1552,6 +2425,7 @@ mod tests {
         assert!(asked.messages.iter().any(|m| m.content == before[0].0));
         assert!(!asked.messages.iter().any(|m| m.content.contains("9876")));
         let CallAnswer::Ready(reply) = request(
+            Intent::Standalone,
             "en",
             &[],
             &before,
@@ -1562,7 +2436,15 @@ mod tests {
             panic!("expected a fixed reply")
         };
         assert!(reply.contains("no prediction") && !reply.contains("9876"));
-        let regular = generation(request("en", &[], &before, "Repeat that", None, TODAY));
+        let regular = generation(request(
+            Intent::Standalone,
+            "en",
+            &[],
+            &before,
+            "Repeat that",
+            None,
+            TODAY,
+        ));
         assert!(regular.messages.iter().any(|m| m.content == before[0].1));
     }
 
@@ -1619,7 +2501,7 @@ mod tests {
             .any(|word| sentence.contains(word))
         };
         let mut tested = 0;
-        for id in [&choice.desktop, &choice.mobile, &choice.mobile_small]
+        for id in [&choice.mobile_small, &choice.mobile, &choice.desktop]
             .into_iter()
             .chain(&choice.desktop_medium)
         {
@@ -1631,6 +2513,7 @@ mod tests {
             let backend = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
             for facts in [Ok(told.as_str()), Err(OFF)] {
                 let asked = request(
+                    Intent::Standalone,
                     "en",
                     &[],
                     &[],
@@ -1695,6 +2578,7 @@ mod tests {
                     .to_string(),
             )];
             let asked = generation(request(
+                Intent::Standalone,
                 "en",
                 &[],
                 &before,
@@ -1721,19 +2605,124 @@ mod tests {
     }
 
     #[test]
+    fn clarification_is_isolated_and_restatements_drop_assistant_guesses() {
+        let before = [("I want a fair.".into(), "Train tickets?".into())];
+        let unclear = generation(request(
+            Intent::Unclear,
+            "en",
+            &[],
+            &before,
+            "The where fare?",
+            None,
+            TODAY,
+        ));
+        assert_eq!(unclear.messages.len(), 2);
+        assert!(unclear.messages[0].content.contains("repeat"));
+        assert_eq!(unclear.messages[1].content, "The where fare?");
+        let correction = generation(request(
+            Intent::Correction,
+            "en",
+            &[],
+            &before,
+            "What I was referring to was a summer festival.",
+            None,
+            TODAY,
+        ));
+        assert!(
+            correction
+                .messages
+                .iter()
+                .all(|m| m.role != Role::Assistant)
+        );
+        assert_eq!(correction.messages[1].content, before[0].0);
+        assert!(
+            correction.messages[0]
+                .content
+                .contains("corrected question")
+        );
+    }
+
+    #[test]
+    fn an_interrupted_search_can_only_complete_for_the_same_pending_turn() {
+        let (send, result) = mpsc::channel();
+        let topic = "Is it raining in Oslo?".to_string();
+        let turn = SearchTurn {
+            topic: (topic.clone(), topic.clone()),
+            provider: "Tavily",
+            lookup: Lookup::Live,
+            result,
+        };
+        let pending = [(topic.clone(), String::new())];
+        assert!(turn.interrupted(&pending, Ok("Tavily")));
+        assert!(!turn.interrupted(&pending, Ok("Brave Search")));
+        assert!(!turn.interrupted(&pending, Err(OFF)));
+        assert!(!turn.interrupted(&[], Ok("Tavily")));
+        assert!(!turn.interrupted(&[(topic, "Done".into())], Ok("Tavily")));
+        assert!(!turn.interrupted(&[("new topic".into(), String::new())], Ok("Tavily")));
+        send.send(Ok("one report".to_string())).unwrap();
+        assert_eq!(turn.finish(&AtomicBool::new(false)).unwrap(), "one report");
+        assert_eq!(turn.finish(&AtomicBool::new(true)), Err(SEARCH_FAILED));
+    }
+
+    #[test]
+    fn a_follow_up_can_only_reuse_an_adjacent_public_query() {
+        let previous = (
+            "When does the museum open?".to_owned(),
+            "museum opening hours".to_owned(),
+        );
+        let before = [(previous.0.clone(), "At ten.".to_owned())];
+        let heard = "Can you double check it for me?";
+        assert_eq!(
+            public_query(Intent::FollowUp, Some(&previous), &before, heard),
+            previous.1
+        );
+        assert_eq!(
+            public_query(Intent::FollowUp, Some(&previous), &[], heard),
+            heard
+        );
+        assert_eq!(public_query(Intent::FollowUp, None, &before, heard), heard);
+        assert_eq!(
+            public_query(
+                Intent::Standalone,
+                Some(&previous),
+                &before,
+                "How do planes fly?"
+            ),
+            "How do planes fly?"
+        );
+        assert_eq!(
+            public_query(Intent::FollowUp, Some(&previous), &before, "And Sunday?"),
+            "museum opening hours And Sunday?"
+        );
+    }
+
+    #[test]
     fn the_web_is_asked_in_the_user_s_own_words() {
         let topic = "How is Bitcoin doing?".to_string();
         let previous = (topic.clone(), topic.clone());
         let before = vec![(topic.clone(), "Up today.".to_string())];
         assert_eq!(
-            public_query(Some(&previous), &before, "And Ethereum?"),
+            public_query(
+                Intent::Standalone,
+                Some(&previous),
+                &before,
+                "And Ethereum?"
+            ),
             "How is Bitcoin doing? And Ethereum?"
         );
         assert_eq!(
-            public_query(Some(&previous), &before, "Your data is outdated."),
+            public_query(
+                Intent::Standalone,
+                Some(&previous),
+                &before,
+                "Your data is outdated."
+            ),
             topic
         );
-        assert_eq!(public_query(Some(&previous), &before, "Look it up."), topic);
+        assert_eq!(
+            public_query(Intent::Standalone, Some(&previous), &before, "Look it up."),
+            topic
+        );
         let private = vec![("My appointment is at noon.".into(), "Okay.".into())];
         for query in [
             "Bitcoin price?",
@@ -1741,8 +2730,14 @@ mod tests {
             "Your data is outdated.",
             "Look it up.",
         ] {
-            assert_eq!(public_query(None, &private, query), query);
-            assert_eq!(public_query(Some(&previous), &private, query), query);
+            assert_eq!(
+                public_query(Intent::Standalone, None, &private, query),
+                query
+            );
+            assert_eq!(
+                public_query(Intent::Standalone, Some(&previous), &private, query),
+                query
+            );
         }
     }
 
@@ -1754,6 +2749,7 @@ mod tests {
             ("User's name is Jean-Luc", Some("Jean-Luc")),
             ("The user prefers to be called \"Mo\".", Some("Mo")),
             ("My name is Ada", Some("Ada")),
+            ("My name is not Albert.", None),
             ("The user’s first name is Pooya.", Some("Pooya")),
             ("The user is named Ada Lovelace.", Some("Ada")),
             ("Please call me Mo.", Some("Mo")),
@@ -1776,7 +2772,7 @@ mod tests {
         // Without the model, a call does not start.
         let call = VoiceCall::new(None, None);
         assert_eq!(
-            call.open("en", Gender::Female, None).err().as_deref(),
+            call.open("en", Gender::Female, None, None).err().as_deref(),
             Some(NOT_HERE)
         );
     }
@@ -1825,12 +2821,14 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_holds_calls_only_when_it_speaks_faster_than_real_time() {
-        // A Galaxy S25 Ultra's warm-ups, cool and warm.
-        assert_eq!(too_slow(1.48), None);
-        assert_eq!(too_slow(1.21), None);
-        let why = too_slow(0.94).unwrap();
-        assert!(why.contains("0.9 times") && why.contains("microphone button"));
+    fn a_slow_warmup_or_failed_attempt_cannot_disable_the_next_call() {
+        for speed in [1.48, 0.94, 0.47] {
+            assert!(check_voice(speed).is_ok());
+        }
+        for bad in [0.0, f64::NAN] {
+            assert!(check_voice(bad).is_err());
+            assert!(check_voice(0.82).is_ok());
+        }
     }
 
     #[test]
@@ -1839,6 +2837,13 @@ mod tests {
         assert_eq!(phone_threads(10), 6);
         assert_eq!(phone_threads(6), 4);
         assert_eq!(phone_threads(4), 4);
+    }
+
+    #[test]
+    fn supplementary_recognition_depends_on_available_memory() {
+        assert!(!pack_fits("MemTotal: 12000000 kB"));
+        assert!(!pack_fits("MemAvailable: 1500000 kB"));
+        assert!(pack_fits("MemTotal: 12000000 kB\nMemAvailable: 4000000 kB"));
     }
 
     #[test]

@@ -6,9 +6,8 @@
 //! Wi-Fi unless the user allows mobile data. It lives beside the models in the data
 //! folder's `model/`.
 //!
-//! The pack hears only where the platform does not: a language the device recognizes
-//! itself stays with the device's recognizer. Audio is transcribed on the device and
-//! never kept; the model loads the first time PR3 listens in a language that needs it.
+//! Dictation prefers the device's recognizer. Calls can share the installed
+//! recognizer for supported languages. Audio stays on the device and is not saved.
 
 use std::path::{Path, PathBuf};
 #[cfg(feature = "e2e")]
@@ -54,29 +53,27 @@ struct Engine {
 }
 
 impl Engine {
+    fn recognizer(&self) -> Result<Arc<pr3_llamacpp::Transcriber>, SpeechError> {
+        let mut loaded = lock(&self.loaded);
+        if let Some(transcriber) = &*loaded {
+            return Ok(Arc::clone(transcriber));
+        }
+        let started = Instant::now();
+        // Metal on Macs and iPhones, the CPU on Android and in the iOS simulator.
+        let gpu = !cfg!(any(target_os = "android", target_abi = "sim"));
+        let opened = pr3_llamacpp::Transcriber::open(&self.model, &self.projector, gpu)
+            .map_err(|e| SpeechError::Unavailable(format!("the speech pack: {e}")))?;
+        eprintln!(
+            "PR3: speech pack loaded in {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        let opened = Arc::new(opened);
+        *loaded = Some(Arc::clone(&opened));
+        Ok(opened)
+    }
+
     fn transcribe(&self, audio: Vec<f32>) -> Result<String, SpeechError> {
-        let transcriber = {
-            let mut loaded = lock(&self.loaded);
-            match &*loaded {
-                Some(transcriber) => Arc::clone(transcriber),
-                None => {
-                    let started = Instant::now();
-                    // Metal on Macs and iPhones, the CPU on Android and in the iOS
-                    // simulator, as for the models (llama.rs).
-                    let gpu = !cfg!(any(target_os = "android", target_abi = "sim"));
-                    let opened = pr3_llamacpp::Transcriber::open(&self.model, &self.projector, gpu)
-                        .map_err(|e| SpeechError::Unavailable(format!("the speech pack: {e}")))?;
-                    eprintln!(
-                        "PR3: speech pack loaded in {:.1} s",
-                        started.elapsed().as_secs_f64()
-                    );
-                    let opened = Arc::new(opened);
-                    *loaded = Some(Arc::clone(&opened));
-                    opened
-                }
-            }
-        };
-        transcriber
+        self.recognizer()?
             .transcribe(audio)
             .map(|heard| heard.text)
             .map_err(|e| SpeechError::Platform(format!("the speech pack: {e}")))
@@ -149,24 +146,38 @@ impl SpeechPack {
         if let Some((_, transcribe)) = &self.scripted {
             return self.installed().then(|| Arc::clone(transcribe));
         }
-        let engine = {
-            // Found under the engine's lock, which a removal holds until the files count
-            // as gone, so none loads them meanwhile.
-            let mut engine = lock(&self.engine);
-            let (model, projector) = self.files.paths()?;
-            let fresh = engine
-                .as_ref()
-                .is_none_or(|e| e.model != model || e.projector != projector);
-            if fresh {
-                *engine = Some(Arc::new(Engine {
-                    model,
-                    projector,
-                    loaded: Mutex::default(),
-                }));
-            }
-            Arc::clone(engine.as_ref()?)
-        };
+        let engine = self.engine(true)?;
         Some(Arc::new(move |audio| engine.transcribe(audio)))
+    }
+
+    pub(crate) fn call_recognizer(&self, language: &str) -> Option<Arc<pr3_llamacpp::Transcriber>> {
+        if !hears(language) {
+            return None;
+        }
+        // Reuse dictation's engine if present. Otherwise only the call holds
+        // the extra model, so hanging up releases its weights.
+        self.engine(false)?.recognizer().ok()
+    }
+
+    fn engine(&self, cache: bool) -> Option<Arc<Engine>> {
+        // Removal holds this lock until the files count as gone.
+        let mut engine = lock(&self.engine);
+        let (model, projector) = self.files.paths()?;
+        if let Some(current) = &*engine
+            && current.model == model
+            && current.projector == projector
+        {
+            return Some(Arc::clone(current));
+        }
+        let new = Arc::new(Engine {
+            model,
+            projector,
+            loaded: Mutex::default(),
+        });
+        if cache {
+            *engine = Some(Arc::clone(&new));
+        }
+        Some(new)
     }
 
     fn microphone(&self, app: &AppHandle) -> Option<Arc<dyn Microphone>> {

@@ -1,8 +1,6 @@
-//! Talking with PR3 (docs Sec. 4.3, "Speech, voice first"): speech-to-text, and the
-//! answers spoken, from one tap of the microphone button to the next; replies to typed
-//! messages are spoken by the user's choice. Recognition and voices run on the device
-//! (`pr3-speech`); no audio is sent anywhere or kept. A transcript is sent like typed
-//! text, so the memories it leads to are proposals with the user's words as source.
+//! A microphone hold records one message. Release flushes the transcript to
+//! chat. Playback of chat replies is optional. Hands-free conversations use
+//! `voice_call`. Both modes recognize audio on the device and discard it.
 //!
 //! Both speak the system's language unless the user picks another; changing it swaps
 //! the engines, which commands borrow without holding the lock while they wait. Where
@@ -378,19 +376,12 @@ pub async fn set_speech_language(
 
 /// Starts a voice note: the transcript so far, or a failure, streams through
 /// `on_event`. The first time, the system asks for the microphone and speech
-/// recognition, and this waits for the answer. Outside a call it stops what is being
-/// spoken; in one (`in_call`), what is spoken goes on and the user can talk over it.
+/// recognition, and this waits for the answer. Release sends only the final text.
 #[tauri::command]
-pub async fn start_listening(
-    app: AppHandle,
-    on_event: Channel<Hearing>,
-    in_call: Option<bool>,
-) -> Result<(), String> {
+pub async fn start_listening(app: AppHandle, on_event: Channel<Hearing>) -> Result<(), String> {
     blocking(app, move |speech| {
         let current = speech.current();
-        if !in_call.unwrap_or(false)
-            && let Ok(voice) = current.voice()
-        {
+        if let Ok(voice) = current.voice() {
             voice.stop();
         }
         current
@@ -465,39 +456,7 @@ pub async fn speak(
     .await
 }
 
-/// Whether anything is still being spoken or waits to be.
-#[tauri::command]
-pub async fn speaking(app: AppHandle) -> Result<bool, String> {
-    blocking(app, |speech| Ok(speech.current().voice()?.speaking())).await
-}
-
-/// Starts a call: the microphone and the voice stay open until `end_call`. Answers
-/// whether PR3 hears the user while it speaks (its own voice cancelled from the
-/// microphone); where it does not, the call listens only while nothing is spoken.
-#[tauri::command]
-pub async fn begin_call(app: AppHandle) -> Result<bool, String> {
-    blocking(app, |speech| {
-        let current = speech.current();
-        if let Ok(voice) = current.voice() {
-            voice.stop();
-        }
-        Ok(current.recognizer()?.begin_call())
-    })
-    .await
-}
-
-/// Ends the call: what is heard is dropped and what is spoken stops.
-#[tauri::command]
-pub async fn end_call(app: AppHandle) -> Result<(), String> {
-    blocking(app, |speech| {
-        speech.quiet();
-        Ok(())
-    })
-    .await
-}
-
-/// Stops listening and speaking and ends the microphone button's call, so a voice
-/// call (`voice_call`) can have the microphone and the speaker.
+/// Stop pending dictation and playback before giving audio to a call.
 pub fn quiet(app: &AppHandle) {
     if let Some(speech) = app.try_state::<Speech>() {
         speech.quiet();

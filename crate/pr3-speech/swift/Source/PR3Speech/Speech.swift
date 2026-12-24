@@ -335,7 +335,8 @@ private final class Call {
     func begin() throws {
         #if os(iOS)
             let audio = AVAudioSession.sharedInstance()
-            try audio.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker])
+            // In phone uses the normal call route. Only an explicit Speaker choice overrides it.
+            try audio.setCategory(.playAndRecord, mode: .voiceChat)
             try audio.setActive(true)
         #endif
         do {

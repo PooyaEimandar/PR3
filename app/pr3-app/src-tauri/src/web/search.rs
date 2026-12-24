@@ -42,18 +42,28 @@ fn secret_header(value: &str) -> Result<ureq::http::HeaderValue, String> {
 }
 impl pr3_tool::research::SearchWeb for Search {
     fn search(&self, user_topic: &str) -> Result<Vec<SearchHit>, String> {
-        self.find(user_topic, false)
+        self.find(user_topic, Scope::General)
     }
 
     fn search_recent(&self, user_topic: &str) -> Result<Vec<SearchHit>, String> {
-        self.find(user_topic, true)
+        self.find(user_topic, Scope::News)
+    }
+
+    fn search_live(&self, user_topic: &str) -> Result<Vec<SearchHit>, String> {
+        self.find(user_topic, Scope::Live)
     }
 }
 
+#[derive(Clone, Copy)]
+enum Scope {
+    General,
+    News,
+    Live,
+}
+
 impl Search {
-    /// What the provider set in Settings → Web finds for `user_topic`: anything, or
-    /// only news of the past week, dated.
-    fn find(&self, user_topic: &str, recent: bool) -> Result<Vec<SearchHit>, String> {
+    /// Always use the provider selected in Settings → Web.
+    fn find(&self, user_topic: &str, scope: Scope) -> Result<Vec<SearchHit>, String> {
         self.fetch.check_enabled()?;
         // Read selection and its credential under one lock. Never fall back to a
         // different provider or retry a billable request automatically.
@@ -71,7 +81,7 @@ impl Search {
         let response = match provider {
             SearchProvider::Tavily => {
                 let bearer = zeroize::Zeroizing::new(format!("Bearer {}", key.as_str()));
-                let body = tavily_body(user_topic, recent).to_string();
+                let body = tavily_body(user_topic, scope).to_string();
                 self.agent
                     .post("https://api.tavily.com/search")
                     .header("Authorization", secret_header(bearer.as_str())?)
@@ -86,9 +96,11 @@ impl Search {
                     .query("q", user_topic)
                     .query("count", "5")
                     .query("text_decorations", "false");
-                if recent {
-                    request = request.query("freshness", "pw");
-                }
+                request = match scope {
+                    Scope::General => request,
+                    Scope::News => request.query("freshness", "pw"),
+                    Scope::Live => request.query("freshness", "pd"),
+                };
                 request
                     .header("Accept", "application/json")
                     .header("X-Subscription-Token", secret_header(key.as_str())?)
@@ -126,7 +138,7 @@ impl Search {
 /// which Tavily dates: its general search, with no time limit, answered a call's
 /// "What will the Bitcoin price be next week?" with prices months old from pages it
 /// gave no date for.
-fn tavily_body(user_topic: &str, recent: bool) -> serde_json::Value {
+fn tavily_body(user_topic: &str, scope: Scope) -> serde_json::Value {
     let mut body = serde_json::json!({
         "query": user_topic,
         "search_depth": "basic",
@@ -137,10 +149,17 @@ fn tavily_body(user_topic: &str, recent: bool) -> serde_json::Value {
         "include_raw_content": false,
         "include_images": false,
     });
-    if recent {
-        body["topic"] = "news".into();
-        body["time_range"] = "week".into();
-        body["include_published_date"] = true.into();
+    match scope {
+        Scope::General => {}
+        Scope::News => {
+            body["topic"] = "news".into();
+            body["time_range"] = "week".into();
+            body["include_published_date"] = true.into();
+        }
+        Scope::Live => {
+            body["time_range"] = "day".into();
+            body["include_published_date"] = true.into();
+        }
     }
     body
 }

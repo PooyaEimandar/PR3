@@ -439,6 +439,10 @@ impl Loaded {
     /// The most likely text token after the last decode, greedily, as the model card
     /// advises for text, leaving out the banned ones.
     pub fn pick_text(&self) -> Result<sys::llama_token, String> {
+        self.pick_reading().map(|(token, _)| token)
+    }
+
+    pub fn pick_reading(&self) -> Result<(i32, Option<(i32, f32)>), String> {
         // SAFETY: the last output row holds `n_vocab` logits until the next decode; they
         // are only read here.
         let logits = unsafe {
@@ -448,18 +452,20 @@ impl Loaded {
             }
             std::slice::from_raw_parts(l, self.n_vocab)
         };
-        let mut best = (f32::NEG_INFINITY, 0usize);
-        for (token, &logit) in logits.iter().enumerate() {
-            if logit > best.0
-                && !self
-                    .banned
-                    .iter()
-                    .any(|&b| usize::try_from(b).ok() == Some(token))
-            {
-                best = (logit, token);
+        let mut best = (f32::NEG_INFINITY, 0);
+        let mut second = best;
+        for (token, &logit) in (0_i32..).zip(logits) {
+            if logit > second.0 && !self.banned.contains(&token) {
+                if logit > best.0 {
+                    second = best;
+                    best = (logit, token);
+                } else {
+                    second = (logit, token);
+                }
             }
         }
-        i32::try_from(best.1).map_err(|e| e.to_string())
+        let gap = best.0 - second.0;
+        Ok((best.1, (gap <= 1.0).then_some((second.1, gap))))
     }
 
     /// One frame of speech from `hidden`, the state after the last one.

@@ -21,21 +21,27 @@ class ShareArgs {
   lateinit var paths: Array<String>
 }
 
+@InvokeArg
+class WorkbookArgs {
+  lateinit var name: String
+}
+
 /**
  * Hands an exported task to the share sheet (share.rs): the user picks the app it goes
  * to, and that app gets read access to these files only, through the FileProvider.
  */
 @TauriPlugin
 class SharePlugin(private val activity: Activity) : Plugin(activity) {
-  // A revised workbook needs a durable local destination even on phones
+  // Every workbook needs a durable local destination even on phones
   // without a spreadsheet app or a Save target in the share sheet.
   @Command
   fun saveWorkbook(invoke: Invoke) {
     try {
+      val workbook = invoke.parseArgs(WorkbookArgs::class.java)
       startActivityForResult(invoke, Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
         addCategory(Intent.CATEGORY_OPENABLE)
         type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        putExtra(Intent.EXTRA_TITLE, "PR3 Revised.xlsx")
+        putExtra(Intent.EXTRA_TITLE, workbook.name)
         putExtra(Intent.EXTRA_LOCAL_ONLY, true)
       }, "workbookDestination")
     } catch (e: Exception) {

@@ -168,8 +168,7 @@ export function photosToExcel(adapter: Adapter): (files?: File[]) => void {
   picker.id = "photo-picker";
   picker.multiple = picker.hidden = true;
   picker.accept = "image/png,image/jpeg,image/webp,image/heic,image/heif";
-  intro.append(element("strong", "Turn a table or a list of numbers into a workbook"),
-    element("p", "Choose up to 12 clear, upright photos or screenshots. Processing stays on this device, outside chat and saved files.", "meta"),
+  intro.append(element("p", "Up to 12 upright photos. Processed locally, outside chat.", "meta"),
     choose, picker);
   const credits = element("details", "", "photo-credits");
   credits.append(element("summary", "OCR credits"), element("p",
@@ -204,7 +203,7 @@ export function photosToExcel(adapter: Adapter): (files?: File[]) => void {
   exportButton.id = "export-photos";
   const footer = element("div", "", "photo-footer");
   footer.append(label, exportButton);
-  review.append(sourceBar, canvas, fullValue, element("p", "Scroll across wide tables. Tap a cell to check every digit and decimal point against the photo.", "meta"),
+  review.append(sourceBar, canvas, fullValue, element("p", "Tap a cell to check it against the photo.", "meta"),
     scroll, options, footer);
   dialog.append(heading, intro, skipped, status, review);
   document.body.append(dialog);

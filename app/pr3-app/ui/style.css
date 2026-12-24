@@ -299,7 +299,7 @@ header svg, #attach-file svg, #settings .settings-row svg, .composer-line summar
   margin: 4px auto 12px;
 }
 .composer-line {
-  display: flex; align-items: center; gap: 4px; min-width: 0;
+  display: flex; align-items: flex-end; gap: 4px; min-width: 0;
   padding: 5px 7px; border: 1px solid var(--line); border-radius: 16px; background: var(--panel);
 }
 .composer-line:focus-within { border-color: var(--accent); }
@@ -310,7 +310,7 @@ header svg, #attach-file svg, #settings .settings-row svg, .composer-line summar
 #to-end {
   position: fixed;
   right: max(calc(env(safe-area-inset-right, 0px) + 16px), calc((100% - 740px)/2));
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 76px);
+  bottom: calc(env(safe-area-inset-bottom, 0px) + var(--composer-height, 52px) + 24px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -334,17 +334,18 @@ header svg, #attach-file svg, #settings .settings-row svg, .composer-line summar
   fill: currentColor;
 }
 
-/* Four buttons share the row with the text box; on small phones they sit closer, so
-   "Message PR3" still fits. */
-@media (max-width: 400px) {
-  .composer-line {
-    gap: 6px;
-  }
-}
-
 #text {
   flex: 1;
   min-width: 0;
+  field-sizing: content;
+  min-height: 40px;
+  max-height: min(160px, 32vh);
+  max-height: min(160px, 32dvh);
+  resize: none;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  margin: 0;
   padding: 8px 2px;
   border: 0;
   background: transparent;
@@ -352,6 +353,17 @@ header svg, #attach-file svg, #settings .settings-row svg, .composer-line summar
   font: inherit;
   /* iOS WebKit zooms into inputs smaller than 16px on focus. */
   font-size: 16px;
+  line-height: 24px;
+}
+
+#text:placeholder-shown { height: 40px; overflow: hidden; }
+#text::placeholder { white-space: nowrap; text-overflow: ellipsis; }
+/* Keep the empty bar compact. While writing, give a narrow screen's entire
+   line to the draft. The action buttons stay at the bottom by the keyboard. */
+@media (max-width: 600px) {
+  .composer-line { flex-wrap: wrap; }
+  #text:not(:placeholder-shown) { order: -1; flex: 0 0 100%; padding-inline: 8px; }
+  #message-sources { margin-inline-end: auto; }
 }
 
 #text:focus { outline: none; }
@@ -523,14 +535,17 @@ button.small {
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
+.pane > * { flex-shrink: 0; }
 
-.pane h2,
-.pane h3 {
-  margin: 0;
-  font-size: 14px;
-  color: var(--accent);
-}
+.pane h2 { margin: 0 0 4px; font-size: 18px; }
+.pane h3 { margin: 8px 0 0; font-size: 15px; }
+.pane .settings-help { color: var(--muted); font-size: 13px; }
+.settings-help summary { padding: 10px 0; color: var(--accent); font-weight: 600; }
+.settings-help > * + * { margin-top: 6px; }
+.settings-help .item { color: var(--text); }
+.settings-help summary:focus-visible { outline-offset: -2px; }
 
 .pane p {
   margin: 0;
@@ -538,8 +553,10 @@ button.small {
 
 .pane .meta {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13px;
+  line-height: 1.4;
 }
+.pane .meta:empty { display: none; }
 
 .pane .error-text {
   color: var(--error);
@@ -670,6 +687,7 @@ button.small {
 
 /* A tap target: no text selection or callouts on touch. */
 #talk {
+  touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
@@ -690,15 +708,12 @@ button.small {
 #voice-language-switch[hidden] { display: none; }
 #voice-language-switch:disabled { opacity: .48; }
 
-/* On while PR3 is talking with the user; it pulses while PR3 listens. */
-#talk.in-call {
+#talk.recording {
   background: var(--action);
   color: #032108;
-}
-
-#talk.in-call.hearing {
   animation: listening 1.2s ease-in-out infinite;
 }
+@media (prefers-reduced-motion: reduce) { #talk.recording { animation: none; } }
 
 @keyframes listening {
   50% {
@@ -956,14 +971,17 @@ button.danger {
 #devices .row > button { flex-shrink: 0; white-space: nowrap; }
 #devices .continuity-settings { margin-top: 24px; }
 
-#voice-languages { display: flex; flex-direction: column; gap: 8px; }
-#voice-languages[hidden] { display: none; }
-#speech-pack { display: flex; flex-direction: column; gap: 8px; }
-#speech-pack[hidden], #speech-pack [hidden] { display: none; }
+#voice section { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--line); }
+#voice [hidden] { display: none; }
+.call-preferences { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 116px), 1fr)); gap: 8px; }
+.call-preferences .field { min-width: 0; }
+.pack-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; }
+.pack-controls .choices { margin-inline-start: auto; }
 #voice-language-list { display: flex; flex-direction: column; gap: 6px; }
-#voice-language-list .item { flex-direction: row; flex-wrap: wrap; align-items: center; column-gap: 12px; }
-#voice-language-list .item .meta { flex: 1 1 12em; }
-#voice-language-list .item button { margin-left: auto; }
+#voice-language-list .item { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+#voice-language-list .item button { grid-area: 1 / 2 / 3 / 3; }
+#voice-language-list .item .meta { grid-column: 1; }
+#voice-language-list input { flex-shrink: 0; }
 #voice-switch { align-self: flex-start; min-height: 42px; display: flex; gap: 8px; align-items: center; padding: 8px; background: transparent; color: var(--muted); border: 0; border-radius: 5px; }
 #voice-switch svg { width: 21px; height: 21px; }
 #voice-switch[aria-pressed="true"] { color: var(--accent); }
@@ -1020,14 +1038,42 @@ button.link { padding: 0; background: transparent; color: var(--accent); font-we
 #call-minimize { align-self: flex-end; display: grid; place-items: center; padding: 0; width: 44px; height: 44px; border-radius: 22px; background: transparent; color: var(--text); }
 #call-minimize svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .call-who { display: flex; flex-direction: column; align-items: center; gap: 6px; margin-top: 8vh; text-align: center; }
+/* A static glass lens. Only the three bands of light move during playback. */
 .call-avatar {
-  display: grid; place-items: center; width: 112px; height: 112px; border-radius: 50%;
-  background: var(--accent); color: var(--bg); font-size: 30px; font-weight: 800; letter-spacing: -.02em;
+  width: clamp(112px, 20vh, 164px); aspect-ratio: 1; border-radius: 50%;
+  background: radial-gradient(ellipse at 32% 12%, #58ffad66, transparent 38%),
+    radial-gradient(ellipse at 56% 60%, #00ae55, #003025 56%, #008763 78%);
+  box-shadow: 0 0 28px #13ee773f, 0 6px 16px #00835c26;
+  position: relative; isolation: isolate;
 }
-#call-screen.speaking .call-avatar { animation: speaking 1.4s ease-in-out infinite; }
-#call-screen.hearing .call-avatar { box-shadow: 0 0 0 8px color-mix(in srgb, var(--action) 45%, transparent); }
-@keyframes speaking { 50% { box-shadow: 0 0 0 12px color-mix(in srgb, var(--accent) 25%, transparent); } }
-@media (prefers-reduced-motion: reduce) { #call-screen.speaking .call-avatar { animation: none; box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 25%, transparent); } }
+.call-avatar svg { display: block; width: 100%; height: 100%; border-radius: inherit; overflow: hidden; }
+.call-avatar::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit;
+  background: radial-gradient(circle at 50% 50%, transparent 50%, #002e2e42 63%, #47ffa982 69%, #ceffdc 72%);
+  box-shadow: inset 0 1px 3px #b5ffdb, inset 0 -2px 8px #00ef72;
+}
+.call-wave { transform-origin: center; mix-blend-mode: screen; }
+.call-wave:nth-of-type(2) { rotate: 180deg; }
+.call-wave:nth-of-type(3) { opacity: .8; }
+#call-screen.hearing .call-avatar { box-shadow: 0 0 0 5px #28db8352, 0 0 32px #17f59252; }
+#call-screen.speaking .call-avatar { box-shadow: 0 0 24px #38f78888, 0 0 56px #0be57869; }
+@media (prefers-reduced-motion: no-preference) {
+  #call-screen.speaking .call-wave { animation: call-light 1.36s ease-in-out infinite; }
+  #call-screen.speaking .call-wave:nth-of-type(2) { animation-duration: 1.03s; animation-direction: reverse; }
+  #call-screen.speaking .call-wave:nth-of-type(3) { animation-duration: .79s; }
+  @keyframes call-light {
+    25% { transform: rotate(14deg) scale(1.05, 1.48); }
+    56% { transform: rotate(-10deg) scale(1.14, .72); }
+    80% { transform: rotate(-18deg) scale(1, 1.29); }
+  }
+}
+@media (max-height: 540px) {
+  #call-screen { padding-block: max(6px, env(safe-area-inset-top)) max(6px, env(safe-area-inset-bottom)); overflow-y: auto; }
+  .call-who { margin-top: 0; gap: 2px; }
+  .call-avatar { width: 72px; }
+  #call-screen #call-name { margin-top: 2px; font-size: 20px; }
+  #call-screen #call-caption { min-height: 24px; margin: 8px 0; }
+}
 #call-name { margin: 10px 0 0; font-size: 28px; letter-spacing: -.03em; }
 #call-time { margin: 0; font-size: 17px; font-variant-numeric: tabular-nums; color: var(--muted); }
 #call-state { display: flex; align-items: center; margin: 0; min-height: 22px; font-size: 14px; color: var(--muted); }
@@ -1035,9 +1081,10 @@ button.link { padding: 0; background: transparent; color: var(--accent); font-we
   flex: 1; width: min(520px, 100%); margin: 24px 0; overflow: auto;
   font-size: 16px; line-height: 1.45; text-align: center; color: var(--text); overflow-wrap: anywhere;
 }
-.call-buttons { display: flex; justify-content: center; width: 100%; gap: clamp(6px, calc((100% - 256px) / 3), 36px); }
+.call-buttons { display: flex; justify-content: center; width: 100%; gap: clamp(8px, calc((100% - 216px) / 2), 36px); }
 .call-round {
   display: flex; flex-direction: column; align-items: center; gap: 8px;
+  width: 72px;
   padding: 0; background: transparent; color: var(--text); font-size: 13px; font-weight: 600;
 }
 .call-round svg {
@@ -1045,8 +1092,9 @@ button.link { padding: 0; background: transparent; color: var(--accent); font-we
   background: var(--panel); border: 1px solid var(--line);
   fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
 }
-.call-round[aria-pressed="true"] svg { background: var(--text); color: var(--bg); border-color: var(--text); }
+.call-output[data-output="mute"] svg, .call-round[aria-pressed="true"] svg { background: var(--text); color: var(--bg); border-color: var(--text); }
 .call-round .muted-line { display: none; }
+#call-mute-label { white-space: nowrap; }
 .call-round[aria-pressed="true"] .muted-line { display: inline; stroke: currentColor; stroke-width: 2.5; }
 @media (max-width: 340px) {
   .call-round { font-size: 12px; }
@@ -1054,8 +1102,19 @@ button.link { padding: 0; background: transparent; color: var(--accent); font-we
 }
 .call-round.end svg { background: #e5383b; border-color: #e5383b; color: #fff; }
 .call-round svg .fill, #call-return svg .fill { fill: currentColor; stroke: none; }
-/* A Mac has one speaker: the choice is a phone's. */
-body.macos #call-speaker { display: none; }
+/* The native picker covers both the icon and its label. */
+.call-output { position: relative; }
+#call-output { position: absolute; z-index: 1; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+#call-output:focus-visible + svg { outline: 2px solid var(--accent); outline-offset: 2px; }
+#call-output:disabled ~ * { opacity: .5; }
+#call-output-label::after {
+  content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 0 3px 5px;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg);
+}
+.call-output path { display: none; }
+.call-output[data-output="bluetooth"] .bluetooth, .call-output[data-output="headset"] .headset,
+.call-output[data-output="phone"] .phone, .call-output[data-output="speaker"] .speaker,
+.call-output[data-output="mute"] .mute { display: inline; }
 
 /* The call goes on behind the chat: a bar back to it under the header. */
 #call-return {
@@ -1121,7 +1180,8 @@ body.macos #call-speaker { display: none; }
 .workbook-view { min-width: 0; overflow-wrap: anywhere; }
 .workbook-view h3 { margin: 12px 0 4px; color: var(--muted); font-size: 14px; }
 .workbook-view .meta, .workbook-status, .workbook-fields { font-size: 13px; margin: 7px 0; }
-.workbook-view summary { color: var(--accent); padding: 5px 0; font-size: 14px; }
+.workbook-view summary { color: var(--accent); padding: 9px 0; font-size: 14px; }
+.workbook-fields p { margin: 4px 0; }
 .workbook-result { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; margin: 0 0 12px; }
 .workbook-status:empty { display: none; }
 .workbook-table { overflow: auto; max-height: 37vh; border: 1px solid var(--line); border-radius: 12px; }

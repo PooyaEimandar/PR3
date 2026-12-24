@@ -202,8 +202,9 @@ mod android {
     use tauri::Wry;
     use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 
-    pub async fn save_revision(
+    pub async fn save_workbook(
         app: &tauri::AppHandle,
+        name: &str,
         copy: Vec<u8>,
     ) -> Result<Option<String>, String> {
         use std::{io::Write, os::fd::FromRawFd};
@@ -214,7 +215,7 @@ mod android {
         let picked: Destination = app
             .state::<ShareHandle>()
             .0
-            .run_mobile_plugin_async("saveWorkbook", ())
+            .run_mobile_plugin_async("saveWorkbook", serde_json::json!({ "name": name }))
             .await
             .map_err(|e| e.to_string())?;
         let Some(fd) = picked.fd else {
@@ -230,7 +231,7 @@ mod android {
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
-        Ok(Some("Saved the revised workbook.".into()))
+        Ok(Some("Saved the workbook.".into()))
     }
 
     /// The Kotlin plugin, registered at startup.
@@ -248,7 +249,7 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{plugin, save_revision};
+pub use android::{plugin, save_workbook};
 
 #[cfg(all(test, desktop))]
 mod tests {

@@ -90,6 +90,7 @@ pub struct ChatControls {
 }
 
 pub(super) struct TurnRouting<'a> {
+    pub spoken_language: Option<String>,
     pub utterance: &'a str,
     pub controls: Option<ChatControls>,
     pub research: bool,
@@ -119,12 +120,60 @@ impl ChatControls {
     }
 }
 
+/// Recognizers often mix digits with spoken operators and terminal punctuation.
+/// Normalize only an entire question. Keep the original words in the transcript,
+/// and send only the validated expression to the calculator.
+pub(super) fn arithmetic_expression(text: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let text = text.trim();
+    if text.len() > pr3_tool::calculator::MAX_LEN {
+        return None;
+    }
+    if let Some(expr) = symbolic_expression(text) {
+        return Some(expr.into());
+    }
+    if !text.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let lower = text
+        .trim_end_matches(['?', '!', '.', '؟', '？'])
+        .trim_end()
+        .to_ascii_lowercase();
+    let expression = [
+        "what is ",
+        "what's ",
+        "what’s ",
+        "how much is ",
+        "calculate ",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(prefix))
+    .unwrap_or(&lower);
+    let mut normalized = String::new();
+    let mut words = expression.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let token = match word {
+            "times" => "*",
+            "plus" => "+",
+            "minus" => "-",
+            "multiplied" if words.next_if_eq(&"by").is_some() => "*",
+            "divided" if words.next_if_eq(&"by").is_some() => "/",
+            other => other,
+        };
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(token);
+    }
+    symbolic_expression(&normalized)?;
+    Some(normalized.into())
+}
+
 /// Recognize a complete calculator expression containing a binary operator. Standalone
 /// numbers can be conversational answers, and so can numbers joined only by `-` or `/`
 /// with no space or bracket: `2026-12-08`, `555-1234`, `9/11` and `3-1` are a date, a
 /// phone number, a fraction and a score far more often than a sum, so they reach the
 /// model. Precedence and evaluation belong to the guest.
-pub(super) fn arithmetic_expression(text: &str) -> Option<&str> {
+fn symbolic_expression(text: &str) -> Option<&str> {
     let text = text.trim();
     if text.len() > pr3_tool::calculator::MAX_LEN {
         return None;
@@ -214,6 +263,7 @@ pub(super) fn direct_research(
                 .iter()
                 .any(|p| t.starts_with(p))
                 && (t.contains("https://") || names_own_material(&t)))))
+        || (saved && resumes_saved_sources(&t))
         || (saved
             && (matches!(t.trim_end_matches(['.', '!']), "continue" | "resume")
                 || t.starts_with("correction:"))
@@ -397,7 +447,7 @@ impl Host {
         F: FnMut(TurnEvent) + Send + 'static,
     {
         controls.validate().map_err(HostError::Host)?;
-        self.send_with_controls(text, Some(controls), offset, on_event)
+        self.send_with_controls(text, Some(controls), None, offset, on_event)
             .await
     }
 
@@ -633,18 +683,29 @@ fn continuation(text: &str) -> bool {
             .iter()
             .any(|p| t.starts_with(p))
 }
-fn saved_only(text: &str) -> bool {
-    let t = text.to_lowercase();
+fn references_saved_sources(t: &str) -> bool {
     [
         "saved source",
         "saved evidence",
         "saved snapshot",
         "saved page",
-        "do not fetch",
-        "don't fetch",
-        "web is off",
-        "offline",
     ]
     .iter()
-    .any(|p| t.contains(p))
+    .any(|phrase| t.contains(phrase))
+}
+
+fn resumes_saved_sources(t: &str) -> bool {
+    let request = t.strip_prefix("please ").unwrap_or(t);
+    matches!(
+        request.split_whitespace().next(),
+        Some("continue" | "resume")
+    ) && references_saved_sources(request)
+}
+
+pub(super) fn saved_only(text: &str) -> bool {
+    let t = text.to_lowercase();
+    references_saved_sources(&t)
+        || ["do not fetch", "don't fetch", "web is off", "offline"]
+            .iter()
+            .any(|p| t.contains(p))
 }

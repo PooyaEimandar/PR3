@@ -2,7 +2,7 @@
 
 Part of the [PR3 documentation](README.md). Section numbers are stable; code comments cite them as “docs Sec. N”.
 
-PR3’s reference app answers questions about local documents, shows the supporting passages and resumes tasks across the user’s devices. The [roadmap](roadmap.md) tracks implementation and acceptance.
+PR3’s reference app supports voice and text conversations, local document questions with inspectable passages, offline spreadsheet review and private work across paired devices. The [roadmap](roadmap.md) distinguishes implemented workflows from release acceptance and longer-term plans.
 
 ## 1. Executive Summary
 

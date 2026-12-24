@@ -8,6 +8,7 @@
 //! [`VoiceChat::hear`] while the user talks: the model hears it as it comes, under its
 //! speech-recognition prompt ("Perform ASR in Arabic."), so once the user stops
 //! ([`VoiceChat::answer`]) what they said is written out in about a tenth of a second.
+//! With a dedicated recognizer, the current turn is buffered in memory instead.
 //! A configured writer can take the question first. Otherwise the speech model
 //! drafts an answer, greedily as the model card advises for text, on a
 //! copy of the conversation. On replayed live calls it answered clear turns well, in
@@ -107,6 +108,8 @@ pub struct VoiceConfig {
     /// CPU threads for the model's work: by default as many as the device has, up to
     /// four.
     pub threads: usize,
+    /// Optional local speech pack. The call model handles unsupported or long turns.
+    pub recognizer: Option<Arc<crate::Transcriber>>,
     /// Answers selected turns directly and replaces poor drafts. Without one,
     /// the model's own is always said.
     pub writer: Option<Arc<dyn Writer>>,
@@ -123,6 +126,24 @@ pub struct VoiceConfig {
 /// it is written, and stops early once `piece` returns false. The answer is said in the
 /// call's language and voice.
 pub trait Writer: Send + Sync {
+    /// Choose only between the two readings supported by the audio, locally.
+    fn resolve(
+        &self,
+        _before: &[(String, String)],
+        _heard: &str,
+        _alternative: &str,
+        _stop: &AtomicBool,
+    ) -> Reading {
+        Reading::Original
+    }
+
+    /// This writer owns the whole conversation, including error handling.
+    /// Skip the speech model's separate dialogue history and never substitute
+    /// an unverified answer if the writer returns without a response.
+    fn owns_conversation(&self) -> bool {
+        false
+    }
+
     /// Route to this writer before drafting. A writer may leave quick exchanges
     /// to the speech model and handle questions and corrections directly.
     fn prefers(&self, _heard: &str) -> bool {
@@ -134,14 +155,24 @@ pub trait Writer: Send + Sync {
         before: &[(String, String)],
         heard: &str,
         need: Need,
-        stop: &AtomicBool,
+        stop: &Arc<AtomicBool>,
         piece: &mut dyn FnMut(&str) -> bool,
     ) -> Result<(), String>;
+}
+
+/// The result of resolving an acoustic ambiguity before committing a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reading {
+    Original,
+    Alternative,
+    Unclear,
 }
 
 /// What a [`Writer`] is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Need {
+    /// Neither acoustic reading made sense. Ask for clarification locally.
+    Clarify,
     /// A conversational answer or a correction to the call model's draft.
     Answer,
     /// An answer with current facts: the call model, which knows nothing after its
@@ -167,6 +198,7 @@ impl VoiceConfig {
             instructions: instructions(language),
             seed: None,
             threads: std::thread::available_parallelism().map_or(4, |n| n.get().min(4)),
+            recognizer: None,
             writer: None,
             writer_waits: false,
         }
@@ -338,10 +370,9 @@ pub fn call_opening(language: &str, name: Option<&str>, turn: usize) -> String {
 }
 
 /// Why the model's own answer to `heard` would not do, if it would not. Its clearest
-/// signs of having lost its way, from replays of two live calls: it names itself or its
-/// maker (it said who it was to sounds and half sentences, and the user asking who it is
-/// is better answered by the [`Writer`] too; "Pooya" alone is left out, since a user may
-/// be called that); it says the user's words back; or it says
+/// signs of having lost its way, from replays of two live calls: it names itself
+/// (it said who it was to sounds and half sentences, and the user asking who it is
+/// is better answered by the [`Writer`] too); it says the user's words back; or it says
 /// much the same as an answer already given in the call, which it copies once said.
 /// Its confidence told nothing: those answers were as sure as good ones.
 fn lost(heard: &str, draft: &str, before: &[(String, String)]) -> Option<Lost> {
@@ -431,7 +462,7 @@ fn wants_current_facts(draft: &str) -> bool {
 /// they were when it was trained, and answers from that as if it were now. Other current
 /// facts, the news or the weather, go to the writer only when the model turns them
 /// down. Recognized in English only for now.
-fn asks_current_facts(heard: &str) -> bool {
+pub fn asks_current_facts(heard: &str) -> bool {
     asks_about_markets(heard)
         || heard.split(|c: char| !c.is_alphanumeric()).any(|word| {
             matches!(
@@ -542,9 +573,10 @@ pub fn search_words(previous_search: Option<&str>, heard: &str) -> String {
     }
 }
 
-/// Whether `text` names PR3, its maker, or the call model and its maker.
+/// Whether `text` names PR3, the call model or its provider. A person's
+/// name alone could belong to the caller.
 fn names_itself(text: &str) -> bool {
-    ["PR3", "Eimandar", "LFM", "Liquid"]
+    ["PR3", "LFM", "Liquid AI"]
         .iter()
         .any(|name| text.contains(name))
 }
@@ -757,10 +789,10 @@ const LONGEST_HEARD: usize = 300;
 /// A turn with less speech than this, 0.1 s, is not heard: in silence the model's
 /// hearing wrote "you". The caller decides when someone talks; this is a floor.
 const QUIETEST_TURN: usize = HEARD_RATE as usize / 10;
-/// Match the duplex microphone gate (-46 dBFS). Otherwise an interruption
-/// loud enough to stop playback can still be discarded as silence.
+/// Match the call gate between answers (-60 dBFS). During playback the
+/// microphone already applies a stricter threshold before it opens a turn.
 const FRAME: usize = HEARD_RATE as usize / 50;
-const SPEECH_LEVEL: f32 = 0.005;
+const SPEECH_LEVEL: f32 = 0.001;
 
 /// The samples of `audio` in frames loud enough to be speech.
 fn voiced(audio: &[f32]) -> usize {
@@ -768,7 +800,7 @@ fn voiced(audio: &[f32]) -> usize {
         .chunks(FRAME)
         .filter(|frame| {
             let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
-            power.sqrt() >= SPEECH_LEVEL
+            power.sqrt() > SPEECH_LEVEL
         })
         .map(<[f32]>::len)
         .sum()
@@ -790,10 +822,15 @@ struct Conversation {
     closing: &'static str,
     /// A failure while hearing, reported by the next answer.
     failed: Option<EngineError>,
+    recognizer: Option<Arc<crate::Transcriber>>,
+    /// Only while using the optional speech pack, at most one turn.
+    recording: Vec<f32>,
     /// Samples of the turn being heard that are loud enough to be speech.
     voiced: usize,
     /// Answers when the model's own would not do.
     writer: Option<Arc<dyn Writer>>,
+    /// The host owns the dialogue. The voice model only hears and speaks.
+    hosted: bool,
     /// Whether the writer waits while speech is made ([`VoiceConfig::writer_waits`]).
     writer_waits: bool,
     /// The call's exchanges so far: what the user said and what PR3 said back.
@@ -871,6 +908,12 @@ fn run(
         closing: "",
         failed: None,
         voiced: 0,
+        recognizer: None,
+        recording: Vec::new(),
+        hosted: config
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.owns_conversation()),
         writer: config.writer,
         writer_waits: config.writer_waits,
         exchanges: Vec::new(),
@@ -878,6 +921,7 @@ fn run(
         spoken_per_char: None,
     };
     let speed = talk.warm_up();
+    talk.recognizer = config.recognizer;
     if ready.send(Ok(speed)).is_err() {
         return;
     }
@@ -927,16 +971,15 @@ impl Conversation {
         let _ = self.hear(&[0.0; HEARD_RATE as usize / 2]);
         let _ = self.transcribe();
         let opening = format!("{BEGIN}{USER}Hi{END}{ASSISTANT}");
-        if self.write(ffi::TALK, 0, &opening, true).is_ok() {
+        if !self.hosted && self.write(ffi::TALK, 0, &opening, true).is_ok() {
             let _ = self.llama.pick_text();
         }
         let sample = greeting(&self.language, None);
         let mut speed = self.measure_speech(&sample, &stop);
-        if speed < 1.0 {
-            // One slow sentence can be the device busy for a moment: on a Galaxy S25
-            // Ultra one warm-up made speech at 0.47 times real time and the next, a
-            // minute later, at 1.59. So it is timed again, and the faster counts.
-            speed = speed.max(self.measure_speech(&sample, &stop));
+        // Retry missing audio once. A slow sample is still usable, and
+        // repeating it under load delays the call for no benefit.
+        if speed == 0.0 {
+            speed = self.measure_speech(&sample, &stop);
         }
         self.start_over();
         speed
@@ -959,6 +1002,7 @@ impl Conversation {
         self.facts_last = false;
         self.n_past = 0;
         self.turn = None;
+        self.recording.clear();
         self.closing = "";
         self.failed = None;
         self.voiced = 0;
@@ -1018,13 +1062,8 @@ impl Conversation {
         Ok(())
     }
 
-    /// Opens a turn, on its own sequence, with the model's prompt for speech recognition
-    /// ("Perform ASR in Arabic."). The conversation starts over first when too little
-    /// room is left in it.
+    /// Open the call model's own speech recognition sequence.
     fn open_turn(&mut self) -> Result<(), EngineError> {
-        if self.n_past > 0 && self.n_past + ROOM >= self.llama.n_ctx {
-            self.start_over();
-        }
         self.llama.clear(ffi::HEARING);
         let header = format!(
             "{BEGIN}<|im_start|>system\nPerform ASR in {}.{END}{USER}",
@@ -1037,11 +1076,31 @@ impl Conversation {
     }
 
     fn hear(&mut self, samples: &[f32]) -> Result<(), EngineError> {
-        if self.turn.is_none() {
-            self.open_turn()?;
+        if self.turn.is_none() && self.recording.is_empty() {
+            if self.n_past > 0 && self.n_past + ROOM >= self.llama.n_ctx {
+                self.start_over();
+            }
             self.voiced = 0;
         }
         self.voiced += voiced(samples);
+        if self.turn.is_none() && self.recognizer.is_some() {
+            if self.recording.len() + samples.len() <= crate::LONGEST_SECONDS * HEARD_RATE as usize
+            {
+                self.recording.extend_from_slice(samples);
+                return Ok(());
+            }
+            // The pack truncates at 24 seconds. Replay the prefix once and
+            // stream the rest to the call model without losing the last words.
+            let prefix = std::mem::take(&mut self.recording);
+            self.stream_audio(&prefix)?;
+        }
+        self.stream_audio(samples)
+    }
+
+    fn stream_audio(&mut self, samples: &[f32]) -> Result<(), EngineError> {
+        if self.turn.is_none() {
+            self.open_turn()?;
+        }
         if let Some((stream, _)) = self.turn.as_mut() {
             stream.push(samples).map_err(failed)?;
         }
@@ -1050,32 +1109,53 @@ impl Conversation {
 
     /// What the user said in the turn just heard, as text; the turn's sequence is
     /// emptied.
-    fn transcribe(&mut self) -> Result<String, EngineError> {
+    fn transcribe(&mut self) -> Result<(String, Option<String>), EngineError> {
+        if !self.recording.is_empty() {
+            let audio = std::mem::take(&mut self.recording);
+            if let Some(recognizer) = &self.recognizer
+                && let Ok((transcript, other)) =
+                    recognizer.readings(audio.clone(), self.writer.is_some())
+                && transcript.text.chars().any(char::is_alphanumeric)
+            {
+                return Ok((transcript.text, other));
+            }
+            // An empty result or a model error shouldn't swallow a question.
+            self.stream_audio(&audio)?;
+        }
         let Some((stream, _)) = self.turn.as_mut() else {
-            return Ok(String::new());
+            return Ok((String::new(), None));
         };
         stream.end().map_err(failed)?;
         self.take_rows()?;
         let Some((_, mut at)) = self.turn.take() else {
-            return Ok(String::new());
+            return Ok((String::new(), None));
         };
         at += self.write(ffi::HEARING, at, &format!("{END}{ASSISTANT}"), true)?;
-        let mut utf8 = Utf8Stream::default();
-        let mut heard = String::new();
+        let mut candidates = crate::audio::Alternatives::default();
+        let mut heard = Vec::new();
         for _ in 0..LONGEST_HEARD {
-            let token = self.llama.pick_text().map_err(failed)?;
+            let (token, other) = self.llama.pick_reading().map_err(failed)?;
             if self.llama.ends(token) {
                 break;
             }
-            heard.push_str(&utf8.push(&self.llama.piece(token)));
+            let piece = self.llama.piece(token);
+            if self.writer.is_some()
+                && let Some((id, gap)) = other
+            {
+                candidates.consider(heard.len(), &piece, &self.llama.piece(id), gap);
+            }
+            heard.extend_from_slice(&piece);
             self.llama
                 .decode_tokens(ffi::HEARING, &[token], at, true)
                 .map_err(failed)?;
             at += 1;
         }
-        heard.push_str(&utf8.finish());
         self.llama.clear(ffi::HEARING);
-        Ok(heard.trim().to_string())
+        let other = std::str::from_utf8(&heard)
+            .ok()
+            .and_then(|raw| candidates.reading(raw))
+            .map(|s| s.trim().to_owned());
+        Ok((String::from_utf8_lossy(&heard).trim().to_owned(), other))
     }
 
     fn answer(
@@ -1084,14 +1164,25 @@ impl Conversation {
         stop: &Arc<AtomicBool>,
     ) -> Result<(), EngineError> {
         // Silence is no turn: the model's hearing makes up a word for it ("you").
-        let heard = if self.voiced < QUIETEST_TURN {
+        let (mut heard, other) = if self.voiced < QUIETEST_TURN {
+            self.recording.clear();
             self.turn = None;
             self.llama.clear(ffi::HEARING);
-            String::new()
+            (String::new(), None)
         } else {
             self.transcribe()?
         };
         self.voiced = 0;
+        let mut clarify = false;
+        if let (Some(writer), Some(alternate)) = (&self.writer, other)
+            && !stop.load(Ordering::Acquire)
+        {
+            match writer.resolve(&self.exchanges, &heard, &alternate, stop) {
+                Reading::Alternative => heard = alternate,
+                Reading::Unclear => clarify = true,
+                Reading::Original => {}
+            }
+        }
         let words = heard.chars().any(char::is_alphanumeric);
         let _ = spoken.send(Ok(Spoken::Heard(if words {
             heard.clone()
@@ -1099,30 +1190,46 @@ impl Conversation {
             String::new()
         })));
         if !words || stop.load(Ordering::SeqCst) {
+            // A caller can resume while recognition is still finishing. Keep
+            // their first clause available to the writer, even if no reply began.
+            if words {
+                self.remember(heard, String::new());
+            }
             let _ = spoken.send(Ok(Spoken::Done { stopped: words }));
             return Ok(());
         }
 
-        let opening = if self.n_past == 0 {
-            format!("{BEGIN}<|im_start|>system\n{}{END}", self.instructions)
-        } else {
-            self.closing.to_string()
-        };
-        let turn = format!("{opening}{USER}{heard}{END}{ASSISTANT}");
-        self.n_past += self.write(ffi::TALK, self.n_past, &turn, true)?;
-        self.closing = END;
-        self.llama.copy(ffi::TALK, ffi::DRAFT);
-        let replied = self.reply(&heard, spoken, stop);
+        if !self.hosted {
+            let opening = if self.n_past == 0 {
+                format!("{BEGIN}<|im_start|>system\n{}{END}", self.instructions)
+            } else {
+                self.closing.to_string()
+            };
+            let turn = format!("{opening}{USER}{heard}{END}{ASSISTANT}");
+            self.n_past += self.write(ffi::TALK, self.n_past, &turn, true)?;
+            self.closing = END;
+            self.llama.copy(ffi::TALK, ffi::DRAFT);
+        }
+        let replied = self.reply(&heard, clarify, spoken, stop);
         self.llama.clear(ffi::DRAFT);
         let (said, stopped) = replied?;
         // The conversation goes on from what was said, whoever wrote it.
-        if !said.is_empty() {
+        if !self.hosted && !said.is_empty() {
             self.n_past += self.write(ffi::TALK, self.n_past, &said, false)?;
         }
         self.llama.clear(ffi::SPEECH);
-        self.exchanges.push((heard, said));
+        self.remember(heard, said);
         let _ = spoken.send(Ok(Spoken::Done { stopped }));
         Ok(())
+    }
+
+    fn remember(&mut self, heard: String, said: String) {
+        // Hosted calls never fill a dialogue KV cache, so bound their short
+        // recognition context independently of the host's persisted history.
+        if self.hosted && self.exchanges.len() >= 32 {
+            self.exchanges.remove(0);
+        }
+        self.exchanges.push((heard, said));
     }
 
     /// Says `text` to open the conversation, which it starts; a conversation already
@@ -1135,16 +1242,18 @@ impl Conversation {
     ) -> Result<(), EngineError> {
         let mut said = SoFar::new("");
         let mut stopped = false;
-        if self.n_past == 0 {
+        if self.closing.is_empty() && self.exchanges.is_empty() {
             if let Some(cut) = self.say_piece(text, &mut said, spoken, stop)? {
                 stopped = cut;
             }
             if !said.text.is_empty() {
-                let opening = format!(
-                    "{BEGIN}<|im_start|>system\n{}{END}{ASSISTANT}{}",
-                    self.instructions, said.text
-                );
-                self.n_past += self.write(ffi::TALK, 0, &opening, false)?;
+                if !self.hosted {
+                    let opening = format!(
+                        "{BEGIN}<|im_start|>system\n{}{END}{ASSISTANT}{}",
+                        self.instructions, said.text
+                    );
+                    self.n_past += self.write(ffi::TALK, 0, &opening, false)?;
+                }
                 self.closing = END;
             }
             self.llama.clear(ffi::SPEECH);
@@ -1161,6 +1270,7 @@ impl Conversation {
     fn reply(
         &mut self,
         heard: &str,
+        clarify: bool,
         spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
         stop: &Arc<AtomicBool>,
     ) -> Result<(String, bool), EngineError> {
@@ -1179,17 +1289,22 @@ impl Conversation {
         let asked_at_once = self
             .writer
             .as_ref()
-            .is_some_and(|w| current || w.prefers(heard));
+            .is_some_and(|w| self.hosted || clarify || current || w.prefers(heard));
         if asked_at_once && let Some(writer) = self.writer.clone() {
-            let need = if current {
+            let need = if clarify {
+                Need::Clarify
+            } else if current {
                 Need::CurrentFacts
             } else {
                 Need::Answer
             };
             if let Some(written) = self.consult(&writer, heard, need, spoken, stop)? {
-                self.facts_last = current && !written.1;
+                self.facts_last = need == Need::CurrentFacts && !written.1;
                 return Ok(written);
             }
+        }
+        if self.hosted {
+            return Ok((String::new(), true));
         }
         let mut ready = Vec::new();
         while ready.len() < DECIDE_ON && !draft.ended {
@@ -1394,7 +1509,7 @@ impl Conversation {
         // ([`ahead_enough`]): played as it was made, slower than real time, a phone's
         // speaker ran dry mid-word and clicked.
         let expected = chars as f64 * self.spoken_per_char.unwrap_or(SPOKEN_PER_CHAR);
-        let started = Instant::now();
+        let mut first_packet = None;
         let mut held: Vec<Vec<f32>> = Vec::new();
         let mut flowing = false;
         let mut made = 0;
@@ -1431,7 +1546,18 @@ impl Conversation {
                 } else {
                     held.push(audio);
                     let seconds = made as f64 / f64::from(SPOKEN_RATE);
-                    if ahead_enough(seconds, started.elapsed().as_secs_f64(), expected) {
+                    // Loading the prompt and making the first packet are one-off
+                    // costs. Measure only the rate of subsequent PCM production.
+                    let (started, first) =
+                        *first_packet.get_or_insert_with(|| (Instant::now(), seconds));
+                    if seconds > first
+                        && ahead_enough(
+                            seconds,
+                            seconds - first,
+                            started.elapsed().as_secs_f64(),
+                            expected,
+                        )
+                    {
                         flowing = true;
                         held.drain(..).for_each(&mut *out);
                     }
@@ -1464,19 +1590,19 @@ const LEAST_AHEAD: f64 = 0.1;
 /// How much longer than expected a sentence is taken to be, to spare.
 const LONGER: f64 = 1.25;
 
-/// Whether `made` seconds of a sentence's speech, made in `took` seconds, are enough to
+/// Whether `made` seconds buffered, with `produced` made in `took` seconds, are enough to
 /// start playing it, when it is `expected` seconds long: at the pace so far, the rest is
 /// made before what is ahead of it is played. Made at `pace` times real time, that is
 /// once `made` is at least `(1 - pace)` of the whole; made faster than it plays, at
 /// once.
-fn ahead_enough(made: f64, took: f64, expected: f64) -> bool {
+fn ahead_enough(made: f64, produced: f64, took: f64, expected: f64) -> bool {
     if made < LEAST_AHEAD {
         return false;
     }
     if took <= 0.0 {
         return true;
     }
-    let pace = made / took;
+    let pace = produced / took;
     made >= expected * LONGER * (1.0 - pace)
 }
 
@@ -1555,6 +1681,8 @@ struct Sentences {
 
 /// A first clause this long, in words, is said on its own.
 const FIRST_CLAUSE: usize = 5;
+/// Bound how long both the writer and the speech model spend on the first audio.
+const FIRST_PHRASE: usize = 12;
 /// Past this many words a sentence is cut at the next space.
 const LONGEST_SENTENCE: usize = 30;
 
@@ -1595,6 +1723,7 @@ impl Sentences {
             let pause = bare.ends_with([',', ';', ':', '،', '؛']);
             if ends
                 || (pause && !self.cut_any && words >= FIRST_CLAUSE)
+                || (!self.cut_any && words >= FIRST_PHRASE && !abbreviation(bare))
                 || words >= LONGEST_SENTENCE
             {
                 return Some(at);
@@ -1777,15 +1906,15 @@ mod tests {
     #[test]
     fn speech_plays_once_the_rest_will_be_made_in_time() {
         // Made faster than real time, it plays once a little is ahead.
-        assert!(!ahead_enough(0.05, 0.01, 4.0));
-        assert!(ahead_enough(0.12, 0.06, 4.0));
+        assert!(!ahead_enough(0.05, 0.05, 0.01, 4.0));
+        assert!(ahead_enough(0.12, 0.12, 0.06, 4.0));
         // Made at 0.8 times real time, a 4 s sentence waits for a quarter of it
         // (a fifth, with a quarter to spare).
-        assert!(!ahead_enough(0.9, 0.9 / 0.8, 4.0));
-        assert!(ahead_enough(1.0, 1.0 / 0.8, 4.0));
+        assert!(!ahead_enough(0.9, 0.9, 0.9 / 0.8, 4.0));
+        assert!(ahead_enough(1.0, 1.0, 1.0 / 0.8, 4.0));
         // Made at half real time, it waits for most of it.
-        assert!(!ahead_enough(2.4, 4.8, 4.0));
-        assert!(ahead_enough(2.5, 5.0, 4.0));
+        assert!(!ahead_enough(2.4, 2.4, 4.8, 4.0));
+        assert!(ahead_enough(2.5, 2.5, 5.0, 4.0));
     }
 
     #[test]
@@ -1909,7 +2038,11 @@ mod tests {
             None
         );
         assert_eq!(
-            lost("My name is Pooya.", "Nice to meet you, Pooya!", &before),
+            lost(
+                "My name is Pooya Eimandar.",
+                "Nice to meet you, Pooya Eimandar!",
+                &before
+            ),
             None
         );
         assert_eq!(
@@ -1936,15 +2069,16 @@ mod tests {
         so_far.text = "I cannot join Orion.".into();
         assert!(so_far.ends_before("I am PR3, your private assistant."));
         assert!(!so_far.ends_before("What would you like to do instead?"));
-        // Pooya may be the user.
+        // Either part of a name may belong to the caller.
         assert!(!so_far.ends_before("Nice to meet you, Pooya."));
+        assert!(!so_far.ends_before("Did I get your surname right, Eimandar?"));
         // An answer about itself goes on naming itself.
         so_far.named = true;
         assert!(!so_far.ends_before("Pooya Eimandar made PR3."));
         // So does one to a user who named it.
         let mut so_far = SoFar::new("You're not built by Liquid AI.");
         so_far.text = "That is not right.".into();
-        assert!(!so_far.ends_before("I was built by Pooya Eimandar."));
+        assert!(!so_far.ends_before("I am PR3, built by Pooya Eimandar."));
     }
 
     fn cut(pieces: &[&str]) -> Vec<String> {
@@ -1996,7 +2130,7 @@ mod tests {
         let long = "word ".repeat(40);
         let pieces = cut(&[&long]);
         assert_eq!(pieces.len(), 2);
-        assert_eq!(pieces[0].split_whitespace().count(), LONGEST_SENTENCE);
+        assert_eq!(pieces[0].split_whitespace().count(), FIRST_PHRASE);
     }
 
     #[test]
@@ -2007,8 +2141,8 @@ mod tests {
             .map(|i| if i % 2 == 0 { 0.001 } else { -0.001 })
             .collect();
         assert_eq!(voiced(&hiss), 0);
-        // Quiet speech at about -44 dBFS still counts after a cut-in.
-        let quiet: Vec<_> = hiss.iter().map(|s| s * 6.0).collect();
+        // A quiet word accepted by the microphone must reach recognition.
+        let quiet: Vec<_> = hiss.iter().map(|s| s * 2.0).collect();
         assert_eq!(voiced(&quiet), 1600);
         // Speech at -20 dBFS for 60 ms between quiet: three frames.
         let mut said = vec![0.0; 320];

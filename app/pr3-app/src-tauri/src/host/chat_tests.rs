@@ -947,6 +947,41 @@ fn persian_web_followup_searches_the_named_person_and_cites_a_web_page() {
 
 #[test]
 #[ignore = "needs the 4B mobile GGUF in model/"]
+fn phone_model_answers_the_latest_spoken_problem_after_restoring_chat() {
+    let config = crate::config::Config::built_in().unwrap();
+    let path = crate::llama::repo_models().join(&config.models[&config.model.mobile].file);
+    let model = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+    let h = crate::compose_host(Arc::new(model), Some(library()), None, 30, None).unwrap();
+    // Social turns are recorded in the task, then restored on the next full turn.
+    let question = "If each ticket costs 3 more than a drink and two tickets plus three drinks cost 26, what does one ticket cost? Verify the result.";
+    {
+        let mut tasks = h.tasks().unwrap();
+        for (user, reply) in [
+            (question, "A ticket costs 7."),
+            ("Hi, how are you?", "Doing great!"),
+            ("How are you?", "I'm well, thanks."),
+        ] {
+            let (session, _) = tasks.begin(user, now());
+            tasks.end(session, Ok(reply.into()), now());
+        }
+    }
+    let (reply, _) = chat(
+        &h,
+        question,
+        ChatControls {
+            spoken: true,
+            ..Default::default()
+        },
+    );
+    assert!(
+        reply.contains('7') || reply.to_lowercase().contains("seven"),
+        "{reply}"
+    );
+    assert!(!reply.contains("think>"));
+}
+
+#[test]
+#[ignore = "needs the 4B mobile GGUF in model/"]
 fn mobile_model_replays_particle_conversation() {
     let config = crate::config::Config::built_in().unwrap();
     let path = crate::llama::repo_models().join(&config.models[&config.model.mobile].file);
@@ -1104,6 +1139,21 @@ fn only_a_request_about_the_users_own_sources_enters_research_directly() {
         assert!(!direct_research(question, false, &[], false), "{question}");
     }
     assert!(direct_research("Continue research", true, &[], false));
+    for text in [
+        "Continue with the saved sources.",
+        "Please resume using saved evidence",
+    ] {
+        assert!(!direct_research(text, false, &[], false));
+        assert!(direct_research(text, true, &[], false));
+        assert!(direct_research(text, true, &[], true));
+        assert!(super::chat::saved_only(text));
+    }
+    assert!(!direct_research(
+        "Continue playing offline",
+        true,
+        &[],
+        false
+    ));
 }
 
 #[test]

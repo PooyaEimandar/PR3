@@ -68,14 +68,50 @@ const PARTIAL_EVERY: usize = SAMPLE_RATE;
 /// How often a session says it still hears the user.
 const BEAT: Duration = Duration::from_millis(250);
 /// The longest a read waits, so stopping is noticed soon.
-const READ: Duration = Duration::from_millis(100);
+const READ: Duration = Duration::from_millis(20);
 
 const RUN: u8 = 0;
 const STOP: u8 = 1;
 const CANCEL: u8 = 2;
 
+// Serialize only microphone I/O. A slow preview must never keep recording
+// after release, or prevent cancellation from closing the microphone.
+#[derive(Default)]
+struct Capture {
+    command: AtomicU8,
+    tail: Mutex<Option<Result<Vec<f32>, SpeechError>>>,
+}
+
+impl Capture {
+    fn close(&self, mic: &dyn Microphone) {
+        let mut tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        tail.get_or_insert_with(|| self.finish(mic));
+    }
+
+    fn finish(&self, mic: &dyn Microphone) -> Result<Vec<f32>, SpeechError> {
+        let samples = if self.command.load(Ordering::SeqCst) == STOP {
+            mic.read(Duration::ZERO)
+        } else {
+            Ok(Vec::new())
+        };
+        mic.stop();
+        samples
+    }
+
+    // Either thread may reach the end first. Only the worker takes the
+    // buffered samples, and the device is closed exactly once.
+    fn read(&self, mic: &dyn Microphone) -> Result<(Vec<f32>, bool), SpeechError> {
+        let mut tail = self.tail.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.command.load(Ordering::SeqCst) == RUN {
+            return Ok((mic.read(READ)?, false));
+        }
+        let last = tail.get_or_insert_with(|| self.finish(mic));
+        Ok((std::mem::replace(last, Ok(Vec::new()))?, true))
+    }
+}
+
 struct Session {
-    control: Arc<AtomicU8>,
+    capture: Arc<Capture>,
     worker: JoinHandle<Result<String, SpeechError>>,
 }
 
@@ -100,12 +136,11 @@ impl PackRecognizer {
     }
 
     fn end(&self, how: u8) -> Option<Result<String, SpeechError>> {
-        let session = self
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
-        session.control.store(how, Ordering::SeqCst);
+        let mut current = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let session = current.take()?;
+        session.capture.command.store(how, Ordering::SeqCst);
+        session.capture.close(self.microphone.as_ref());
+        drop(current);
         Some(
             session.worker.join().unwrap_or_else(|_| {
                 Err(SpeechError::Platform("the speech pack stopped".to_string()))
@@ -121,19 +156,19 @@ impl Recognizer for PackRecognizer {
             return Err(SpeechError::Busy);
         }
         self.microphone.start()?;
-        let control = Arc::new(AtomicU8::new(RUN));
+        let capture = Arc::new(Capture::default());
         let (microphone, transcribe, flag) = (
             Arc::clone(&self.microphone),
             Arc::clone(&self.transcribe),
-            Arc::clone(&control),
+            Arc::clone(&capture),
         );
         let worker = std::thread::Builder::new()
             .name("pr3-speech-pack".to_string())
             .spawn(move || {
                 let heard = listen(microphone.as_ref(), &transcribe, &on_heard, &flag);
-                microphone.stop();
+                flag.close(microphone.as_ref());
                 if let Err(e) = &heard
-                    && flag.load(Ordering::SeqCst) == RUN
+                    && flag.command.load(Ordering::SeqCst) == RUN
                 {
                     on_heard(Heard::Failed(e));
                 }
@@ -141,7 +176,7 @@ impl Recognizer for PackRecognizer {
             });
         match worker {
             Ok(worker) => {
-                *session = Some(Session { control, worker });
+                *session = Some(Session { capture, worker });
                 Ok(())
             }
             Err(e) => {
@@ -176,16 +211,11 @@ impl Recognizer for PackRecognizer {
 /// down at once and up slowly.
 pub(crate) struct Gate {
     floor: f32,
-    /// Quieter than this is never speech.
-    quietest: f32,
 }
 
 impl Default for Gate {
     fn default() -> Self {
-        Self {
-            floor: 0.003,
-            quietest: Self::QUIETEST,
-        }
+        Self { floor: 0.003 }
     }
 }
 
@@ -193,18 +223,15 @@ impl Gate {
     /// Quieter than this is never speech: about -46 dBFS.
     const QUIETEST: f32 = 0.005;
 
-    /// A gate that takes speech down to about -60 dBFS, for a microphone that cannot
-    /// hear PR3's own voice as it listens. A Galaxy S25 Ultra's microphone for voice
-    /// calls heard a Mac's voice a metre away at -58 to -43 dBFS, and the room, its
-    /// noise taken out, below -70.
-    pub(crate) fn quiet_speech() -> Self {
-        Self {
-            quietest: 0.001,
-            ..Self::default()
-        }
+    pub(crate) fn voiced(&mut self, frame: &[f32]) -> bool {
+        self.call_voiced(frame, false)
     }
 
-    pub(crate) fn voiced(&mut self, frame: &[f32]) -> bool {
+    /// Keep one room estimate across transitions. Away from the earpiece a
+    /// call microphone can hear speech as quietly as -58 dBFS. During playback
+    /// use the stricter threshold so residual echo cannot interrupt a reply.
+    pub(crate) fn call_voiced(&mut self, frame: &[f32], playing: bool) -> bool {
+        let quietest = if playing { Self::QUIETEST } else { 0.001 };
         if frame.is_empty() {
             return false;
         }
@@ -216,7 +243,7 @@ impl Gate {
             // Doubles in about five seconds of steady sound.
             (self.floor * 1.003).min(loudness)
         };
-        loudness > self.quietest && loudness > self.floor * 3.0
+        loudness > quietest && loudness > self.floor * 3.0
     }
 }
 
@@ -224,7 +251,7 @@ impl Gate {
 #[derive(Default)]
 struct Stretch {
     audio: Vec<f32>,
-    spoke: bool,
+    voiced_samples: usize,
     /// Quiet since the last speech, in samples.
     quiet: usize,
     /// Its length when last transcribed, and what that said.
@@ -236,19 +263,37 @@ impl Stretch {
     fn push(&mut self, frame: &[f32], voiced: bool) {
         self.audio.extend_from_slice(frame);
         if voiced {
-            self.spoke = true;
+            self.voiced_samples += frame.len();
             self.quiet = 0;
         } else {
             self.quiet += frame.len();
-            if !self.spoke && self.audio.len() > LEAD {
+            if self.voiced_samples == 0 && self.audio.len() > LEAD {
                 let extra = self.audio.len() - LEAD;
                 self.audio.drain(..extra);
             }
         }
     }
 
+    // The same 100 ms minimum as a call. Don't ask the recognizer to
+    // invent words for an isolated tap, especially at quiet-room sensitivity.
+    fn has_speech(&self) -> bool {
+        self.voiced_samples >= SAMPLE_RATE / 10
+    }
+
+    fn finish(self, transcribe: &Transcribe, done: &mut String) -> Result<(), SpeechError> {
+        if self.has_speech() {
+            let text = if self.transcribed == self.audio.len() {
+                self.partial
+            } else {
+                transcribe(self.audio)?
+            };
+            *done = joined(done, text.trim());
+        }
+        Ok(())
+    }
+
     fn ended(&self) -> bool {
-        self.spoke
+        self.voiced_samples > 0
             && (self.quiet >= PAUSE
                 || (self.audio.len() >= LONG && self.quiet > 0)
                 || self.audio.len() >= LONGEST)
@@ -267,7 +312,7 @@ fn listen(
     microphone: &dyn Microphone,
     transcribe: &Transcribe,
     on_heard: &OnHeard,
-    control: &AtomicU8,
+    capture: &Capture,
 ) -> Result<String, SpeechError> {
     let mut gate = Gate::default();
     let mut done = String::new();
@@ -278,27 +323,33 @@ fn listen(
     // Partials wait as long as the last one took, so a slow device is not kept busy.
     let mut next_partial = Instant::now();
     loop {
-        match control.load(Ordering::SeqCst) {
-            CANCEL => return Ok(String::new()),
-            STOP => break,
-            _ => {}
-        }
-        pending.extend(microphone.read(READ)?);
+        let (chunk, last) = capture.read(microphone)?;
+        pending.extend(chunk);
         let mut voiced_now = false;
-        let (frames, _) = pending.as_chunks::<FRAME>();
-        let whole = frames.len() * FRAME;
-        for frame in frames {
+        let whole = if last {
+            pending.len()
+        } else {
+            pending.len() / FRAME * FRAME
+        };
+        for frame in pending[..whole].chunks(FRAME) {
+            if capture.command.load(Ordering::SeqCst) == CANCEL {
+                return Ok(String::new());
+            }
             let voiced = gate.voiced(frame);
             voiced_now |= voiced;
             stretch.push(frame, voiced);
             if stretch.ended() {
-                let text = transcribe(std::mem::take(&mut stretch.audio))?;
-                done = joined(&done, text.trim());
-                stretch = Stretch::default();
+                std::mem::take(&mut stretch).finish(transcribe, &mut done)?;
             }
         }
         pending.drain(..whole);
-        if stretch.spoke
+        if last {
+            break;
+        }
+        if capture.command.load(Ordering::SeqCst) != RUN {
+            continue;
+        }
+        if stretch.has_speech()
             && stretch.audio.len() >= stretch.transcribed + PARTIAL_EVERY
             && Instant::now() >= next_partial
         {
@@ -307,6 +358,9 @@ fn listen(
             stretch.transcribed = stretch.audio.len();
             next_partial = Instant::now() + started.elapsed();
         }
+        if capture.command.load(Ordering::SeqCst) != RUN {
+            continue;
+        }
         let so_far = joined(&done, &stretch.partial);
         if so_far != said || (voiced_now && last_said.elapsed() >= BEAT) {
             on_heard(Heard::Partial(&so_far));
@@ -314,17 +368,10 @@ fn listen(
             last_said = Instant::now();
         }
     }
-    // Stopped: what the microphone still holds is the end of the last word, and the
-    // stretch under way is transcribed whole.
-    pending.extend(microphone.read(Duration::ZERO).unwrap_or_default());
-    for frame in pending.chunks(FRAME) {
-        let voiced = gate.voiced(frame);
-        stretch.push(frame, voiced);
+    if capture.command.load(Ordering::SeqCst) == CANCEL {
+        return Ok(String::new());
     }
-    if stretch.spoke {
-        let text = transcribe(stretch.audio)?;
-        done = joined(&done, text.trim());
-    }
+    stretch.finish(transcribe, &mut done)?;
     Ok(done)
 }
 
@@ -468,6 +515,85 @@ mod tests {
     }
 
     #[test]
+    fn releasing_during_a_preview_closes_capture_before_waiting_for_the_model() {
+        use std::sync::mpsc;
+        let mic = Played::new(vec![tone(1.0)], false);
+        let (began, ready) = mpsc::channel();
+        let (resume, waiting) = mpsc::channel();
+        let waiting = Mutex::new(waiting);
+        let transcribe: Transcribe = Arc::new(move |audio| {
+            if audio.len() == SAMPLE_RATE {
+                began.send(()).unwrap();
+                waiting
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap();
+            }
+            Ok(audio.len().to_string())
+        });
+        let pack = PackRecognizer::new("en", mic.clone(), transcribe);
+        let (on_heard, _) = recorder();
+        pack.start(on_heard).unwrap();
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        mic.chunks.lock().unwrap().push_back(tone(0.2));
+        std::thread::scope(|scope| {
+            let stopped = scope.spawn(|| pack.stop());
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while *mic.capturing.lock().unwrap() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let released = !*mic.capturing.lock().unwrap();
+            mic.chunks.lock().unwrap().push_back(tone(0.5));
+            resume.send(()).unwrap();
+            let text = stopped.join().unwrap().unwrap();
+            assert!(
+                released,
+                "microphone still recording during final transcription"
+            );
+            assert_eq!(text, (SAMPLE_RATE * 12 / 10).to_string());
+        });
+    }
+
+    #[test]
+    fn release_observes_capture_errors_and_splits_a_large_backlog() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transcribe = measuring(&calls);
+        let run = |mic: Arc<Played>| {
+            let capture = Capture::default();
+            capture.command.store(STOP, Ordering::SeqCst);
+            capture.close(mic.as_ref());
+            listen(mic.as_ref(), &transcribe, &recorder().0, &capture)
+        };
+        assert!(matches!(
+            run(Played::new(vec![], true)),
+            Err(SpeechError::Platform(_))
+        ));
+        // A slow preview can leave more than one model window buffered.
+        // A pause between utterances must split this just as it would live.
+        let audio = [tone(12.0), quiet(1.0), tone(12.0)].concat();
+        assert_eq!(run(Played::new(vec![audio], false)).unwrap(), "w120 w120");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn taps_do_not_create_words_and_a_completed_preview_is_not_run_twice() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut text = String::new();
+        let mut tap = Stretch::default();
+        tap.push(&tone(0.02), true);
+        tap.finish(&measuring(&calls), &mut text).unwrap();
+        assert!(text.is_empty());
+        let mut preview = Stretch::default();
+        preview.push(&tone(1.0), true);
+        preview.partial = "already heard".into();
+        preview.transcribed = preview.audio.len();
+        preview.finish(&measuring(&calls), &mut text).unwrap();
+        assert_eq!(text, "already heard");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn quiet_is_never_transcribed() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mic = Played::new(chunked(&quiet(2.0)), false);
@@ -546,9 +672,10 @@ mod tests {
         // In a room whose noise was taken out, a voice at -50 dBFS (amplitude 0.0045).
         let room: Vec<f32> = tone(0.02).iter().map(|s| s * 0.0003).collect();
         let soft: Vec<f32> = tone(0.02).iter().map(|s| s * 0.015).collect();
-        let (mut usual, mut quiet) = (Gate::default(), Gate::quiet_speech());
-        assert!(!usual.voiced(&room) && !quiet.voiced(&room));
-        assert!(!usual.voiced(&soft));
-        assert!(quiet.voiced(&soft));
+        let mut usual = Gate::default();
+        assert!(!usual.voiced(&room) && !usual.call_voiced(&room, false));
+        assert!(usual.voiced(&soft));
+        assert!(usual.call_voiced(&soft, false));
+        assert!(!usual.call_voiced(&soft, true));
     }
 }

@@ -161,6 +161,8 @@ pub struct TaskView {
     /// A failed request can be explicitly retried without replaying a known or
     /// uncertain consequential effect.
     pub retryable: bool,
+    /// A process restart interrupted this turn. Only offer to recover its text.
+    pub interrupted: bool,
     pub save_error: Option<String>,
     pub chat: Vec<Step>,
 }
@@ -892,6 +894,8 @@ impl Tasks {
             owned: self.writable(id).is_ok(),
             waiting: task.waiting.is_some() && self.store.problem(id).is_none(),
             finished: task.ending == Ending::Finished && self.store.problem(id).is_none(),
+            interrupted: !task.running
+                && matches!(&task.ending, Ending::Failed(reason) if reason == CLOSED),
             retryable: !task.running
                 && self.store.problem(id).is_none()
                 && retry_text(task).is_some(),
@@ -1337,6 +1341,57 @@ impl Tasks {
         });
         *self = next;
         Ok(ids)
+    }
+
+    /// Snapshot only the caller's own words in the conversation reserved by
+    /// this call. No tool results, assistant guesses, summaries or other tasks.
+    pub(crate) fn call_context(&self) -> Vec<String> {
+        let Some(id) = self
+            .current
+            .filter(|&id| self.voice_call.strong_count() > 0 && self.writable(id).is_ok())
+        else {
+            return Vec::new();
+        };
+        let mut recent: Vec<_> = self
+            .chat_entries(id)
+            .iter()
+            .rev()
+            .filter_map(|(_, entry)| match entry {
+                Entry::User { text } => Some(text),
+                _ => None,
+            })
+            .take(8)
+            // Never truncate a correction or a negative instruction mid-sentence.
+            .filter(|text| text.len() <= 320)
+            .cloned()
+            .collect();
+        recent.reverse();
+        recent
+    }
+
+    /// Only the active audio session may start a turn while it owns the
+    /// thread. The public "spoken" flag on a chat message is never authority.
+    pub(crate) fn begin_call_turn(
+        &mut self,
+        lease: &std::sync::Weak<()>,
+        stop: Arc<AtomicBool>,
+        text: &str,
+        at: Timestamp,
+    ) -> Result<(SessionId, Option<Opened>), String> {
+        if !self.voice_call.ptr_eq(lease)
+            || lease.strong_count() == 0
+            || stop.load(Ordering::Acquire)
+        {
+            return Err("The call has ended.".into());
+        }
+        self.turn_idle()?;
+        let (id, opened) = self.begin(text, at);
+        // Interruption and hang-up reach the exact running turn, including
+        // model generation, tool execution and pending approvals.
+        if let Some(task) = self.get_mut(id) {
+            task.cancel = stop;
+        }
+        Ok((id, opened))
     }
 
     pub(crate) fn hold_call_thread(&mut self) -> Result<Arc<()>, String> {
@@ -1859,8 +1914,17 @@ pub fn list_tasks(host: tauri::State<'_, Host>) -> Result<Vec<TaskCard>, String>
 
 /// A task with its chat.
 #[tauri::command]
-pub fn open_task(id: u64, host: tauri::State<'_, Host>) -> Result<TaskView, String> {
-    host.task(SessionId(id))
+pub fn open_task(
+    id: u64,
+    if_idle: Option<bool>,
+    host: tauri::State<'_, Host>,
+) -> Result<Option<TaskView>, String> {
+    // A recreated webview only needs the transcript once the native turn ends.
+    let id = SessionId(id);
+    if if_idle == Some(true) && host.task_running(id)? {
+        return Ok(None);
+    }
+    host.task(id).map(Some)
 }
 
 /// The task the conversation is on, if any: what it shows when the app opens.
@@ -1926,6 +1990,8 @@ pub async fn retry_task(
     app: tauri::AppHandle,
     host: tauri::State<'_, Host>,
 ) -> Result<Vec<pr3_core::Action>, String> {
+    #[cfg(target_os = "android")]
+    let _answer = crate::android_answer::begin(&app).await;
     let result = host
         .retry_with_controls(
             SessionId(id),
@@ -2405,8 +2471,11 @@ mod tests {
             page(&tasks, id, at(30)),
             (Page::Todo, format!("Needs attention: {CLOSED}"))
         );
+        let view = tasks.view(id, at(30)).unwrap();
+        assert!(view.interrupted);
+        assert!(!view.retryable);
         assert_eq!(
-            texts(&tasks.view(id, at(30)).unwrap().chat),
+            texts(&view.chat),
             [
                 "user: Plan the trip".to_string(),
                 format!("failed: {CLOSED}")
@@ -2702,9 +2771,33 @@ mod tests {
         assert!(tasks.new_topic(at(3)).is_err());
         assert!(tasks.follow_up(first, at(4)).is_err());
         let later = Timestamp(FOLLOW_UP_MS + at(2).0 + 1);
-        assert_eq!(tasks.begin("Via voice", later).0, first);
+        let lease = Arc::downgrade(&call);
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(
+            tasks
+                .begin_call_turn(&std::sync::Weak::new(), cancel.clone(), "Other call", later)
+                .is_err()
+        );
+        assert!(
+            tasks
+                .begin_call_turn(&lease, Arc::new(AtomicBool::new(true)), "Stopped", later)
+                .is_err()
+        );
+        assert_eq!(
+            tasks
+                .begin_call_turn(&lease, cancel.clone(), "Via voice", later)
+                .unwrap()
+                .0,
+            first
+        );
+        assert!(Arc::ptr_eq(&tasks.cancellation(first).unwrap(), &cancel));
         tasks.end(first, Ok("A reply".into()), later);
         drop(call);
+        assert!(
+            tasks
+                .begin_call_turn(&lease, Arc::default(), "Late", later)
+                .is_err()
+        );
         tasks.new_topic(later).unwrap();
         assert_ne!(tasks.begin("Another chat", later).0, first);
     }

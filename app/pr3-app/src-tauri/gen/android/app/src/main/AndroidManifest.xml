@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Protect a user-requested inference when the app loses focus. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <!-- Talking with PR3, recognized on the phone (SpeechPlugin.kt). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- A call sets the communication mode and sends its sound to the earpiece or loudspeaker. -->
+    <!-- Calls route speech and the matching microphone through Android communication devices. -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Whether the phone is on mobile data, before downloading a model (NetworkPlugin.kt). -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -45,6 +48,16 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".AnswerService"
+            android:exported="false"
+            android:stopWithTask="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Finish a user-initiated AI answer when switching apps. On-device inference can take several minutes. Stops after completion or cancellation." />
+        </service>
 
         <provider
           android:name="androidx.core.content.FileProvider"

@@ -284,13 +284,7 @@ pub async fn revise_workbook_chunk(
             .await
             .map_err(|e| e.to_string())??;
     crate::storage::require_ready(&app)?;
-    #[cfg(target_os = "android")]
-    let saved = {
-        let _ = window;
-        crate::share::save_revision(&app, copy).await?
-    };
-    #[cfg(not(target_os = "android"))]
-    let saved = crate::photos::save(&app, &window, "PR3 Revised.xlsx", &copy).await?;
+    let saved = crate::photos::save(&app, &window, "PR3 Revised.xlsx", copy).await?;
     Ok(Some(Revision { saved }))
 }
 

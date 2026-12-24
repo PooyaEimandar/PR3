@@ -4,7 +4,8 @@ use super::{
     Edit, MAX_BYTES, read,
     xlsx::{column, named, xml},
 };
-use rust_decimal::Decimal;
+mod preview;
+use preview::{Input, Preview};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read, Write},
@@ -134,6 +135,7 @@ fn update_sheet(text: &str, changes: Option<&Changes<'_>>) -> Result<String> {
     }
     let mut replacements = Vec::new();
     let mut done = 0;
+    let mut recache = false;
     let mut row = 0;
     let table = root
         .children()
@@ -152,6 +154,7 @@ fn update_sheet(text: &str, changes: Option<&Changes<'_>>) -> Result<String> {
             next = col + 1;
             let formula = c.children().find(|n| named(*n, "f"));
             if let Some(f) = formula {
+                recache = true;
                 // Only the anchor has a formula tag. The other results look
                 // like ordinary data cells and cannot safely be edited or kept.
                 if matches!(f.attribute("t"), Some("array" | "dataTable"))
@@ -203,7 +206,9 @@ fn update_sheet(text: &str, changes: Option<&Changes<'_>>) -> Result<String> {
         return Err(INVALID);
     }
     let output = patch(text, replacements)?;
-    if changes.is_some_and(|edits| edits.values().any(|e| e.formula)) {
+    // A literal edit can also change existing calculations. Refresh the
+    // supported subset on every tab whose saved results we invalidated.
+    if recache || changes.is_some_and(|edits| edits.values().any(|e| e.formula)) {
         cache_repairs(&output)
     } else {
         Ok(output)
@@ -212,62 +217,48 @@ fn update_sheet(text: &str, changes: Option<&Changes<'_>>) -> Result<String> {
 
 // Mobile viewers may only display cached values. Rebuild a small, checked
 // subset from raw numeric inputs after patching, never from old formula results.
-// Anything else (including forward dependencies) waits for Excel on open.
+// Unresolved, unsupported and circular dependencies wait for Excel on open.
 fn cache_repairs(text: &str) -> Result<String> {
-    use super::{
-        repair::{binary, vertical_sum},
-        review::address,
-    };
+    use super::review::address;
     let doc = xml(text)?;
     let mut values = BTreeMap::new();
     let mut formulas = Vec::new();
-    for c in doc.descendants().filter(|n| named(*n, "c")) {
+    let data = doc
+        .root_element()
+        .children()
+        .find(|n| named(*n, "sheetData"))
+        .ok_or(UNSUPPORTED)?;
+    for c in data
+        .children()
+        .filter(|n| named(*n, "row"))
+        .flat_map(|row| row.children().filter(|n| named(*n, "c")))
+    {
         let Some(coord) = c.attribute("r").and_then(address) else {
             // Implicit coordinates could be inside a SUM range.
             return Ok(text.into());
         };
         if let Some(f) = c.children().find(|n| named(*n, "f")) {
-            values.insert(coord, None);
-            formulas.push((coord, f));
+            let input = if matches!(c.attribute("t"), None | Some("n"))
+                && matches!(f.attribute("t"), None | Some("normal" | "array"))
+            {
+                formulas.push((coord, f));
+                Input::Formula(f.text().unwrap_or_default())
+            } else {
+                Input::Number(None)
+            };
+            values.insert(coord, input);
         } else if let Some(raw) = c.children().find(|n| named(*n, "v")).and_then(|v| v.text()) {
             let value = match c.attribute("t") {
                 None | Some("n") => super::analysis::number(raw),
                 _ => None,
             };
-            values.insert(coord, value);
+            values.insert(coord, Input::Number(value));
         }
     }
     let mut replacements = Vec::new();
-    let mut budget = super::MAX_CELLS;
+    let mut preview = Preview::new(&values);
     for (coord, f) in formulas {
-        if !matches!(f.parent().and_then(|c| c.attribute("t")), None | Some("n"))
-            || !matches!(f.attribute("t"), None | Some("normal" | "array"))
-        {
-            continue;
-        }
-        let raw = f.text().unwrap_or_default();
-        let result = if let Some((r, (a, op, b))) = binary(raw) {
-            match (values.get(&(a, r)), values.get(&(b, r))) {
-                (Some(Some(x)), Some(Some(y))) => match op {
-                    '+' => x.checked_add(*y),
-                    '-' => x.checked_sub(*y),
-                    '*' => x.checked_mul(*y),
-                    _ => None,
-                },
-                _ => None,
-            }
-        } else if let Some((col, start, end)) = vertical_sum(raw) {
-            values
-                .range((col, start)..=(col, end))
-                .try_fold(Decimal::ZERO, |acc, (_, v)| {
-                    budget = budget.checked_sub(1)?;
-                    acc.checked_add((*v)?)
-                })
-        } else {
-            None
-        };
-        if let Some(value) = result {
-            values.insert(coord, Some(value));
+        if let Some(value) = preview.value(coord) {
             let at = f.range().end;
             let ns = namespace(f.parent().ok_or(UNSUPPORTED)?)?;
             replacements.push((at..at, format!("<v{ns}>{}</v>", value.normalize())));

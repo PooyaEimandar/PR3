@@ -81,12 +81,57 @@ pub struct Transcript {
     pub text: String,
 }
 
+/// A second reading can only come from the recognizer itself. Keep a close
+/// runner-up for one complete word, never a partial token, number or punctuation.
+#[derive(Default)]
+pub(crate) struct Alternatives(Vec<(std::ops::Range<usize>, String, f32)>);
+
+impl Alternatives {
+    pub(crate) fn consider(&mut self, offset: usize, piece: &[u8], second: &[u8], gap: f32) {
+        // The first word often has no leading space. Elsewhere such a token
+        // could be a suffix of the preceding word, so don't replace it.
+        fn word(bytes: &[u8], first: bool) -> Option<&str> {
+            let token = std::str::from_utf8(bytes).ok()?;
+            let text = token.strip_prefix(' ').or(first.then_some(token))?;
+            (text.chars().count() >= 3 && text.chars().all(char::is_alphabetic)).then_some(text)
+        }
+        if (0.0..=1.0).contains(&gap)
+            && let (Some(a), Some(b)) = (word(piece, offset == 0), word(second, offset == 0))
+            && a.to_lowercase() != b.to_lowercase()
+        {
+            let end = offset + piece.len();
+            self.0.push((end - a.len()..end, b.into(), gap));
+        }
+    }
+
+    pub(crate) fn reading(self, said: &str) -> Option<String> {
+        let (range, word, _) = self
+            .0
+            .into_iter()
+            .filter(|(range, _, _)| {
+                said.get(range.clone()).is_some()
+                    && said[range.end..].chars().next().is_none_or(|c| {
+                        c.is_whitespace()
+                            || matches!(c, ',' | '.' | '?' | '!' | ':' | ';' | '،' | '؟')
+                    })
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2))?;
+        let mut other = said.to_owned();
+        other.replace_range(range, &word);
+        Some(other)
+    }
+}
+
+type Readings = (Transcript, Option<String>);
+
 struct Job {
+    alternatives: bool,
     samples: Vec<f32>,
-    reply: mpsc::Sender<Result<Transcript, EngineError>>,
+    reply: mpsc::Sender<Result<Readings, EngineError>>,
 }
 
 /// A loaded Qwen3-ASR model. Calls are answered one at a time, in order.
+#[derive(Debug)]
 pub struct Transcriber {
     jobs: Option<mpsc::Sender<Job>>,
     thread: Option<JoinHandle<()>>,
@@ -128,13 +173,26 @@ impl Transcriber {
 
     /// Transcribes `samples`, 16 kHz mono audio of at most [`LONGEST_SECONDS`]; any more
     /// is left out.
-    pub fn transcribe(&self, mut samples: Vec<f32>) -> Result<Transcript, EngineError> {
+    pub fn transcribe(&self, samples: Vec<f32>) -> Result<Transcript, EngineError> {
+        self.readings(samples, false)
+            .map(|(transcript, _)| transcript)
+    }
+
+    pub(crate) fn readings(
+        &self,
+        mut samples: Vec<f32>,
+        alternatives: bool,
+    ) -> Result<Readings, EngineError> {
         samples.truncate(LONGEST_SECONDS * SAMPLE_RATE as usize);
         let (reply, answer) = mpsc::channel();
         self.jobs
             .as_ref()
             .ok_or(EngineError::Stopped)?
-            .send(Job { samples, reply })
+            .send(Job {
+                samples,
+                alternatives,
+                reply,
+            })
             .map_err(|_| EngineError::Stopped)?;
         answer.recv().map_err(|_| EngineError::Stopped)?
     }
@@ -215,7 +273,13 @@ fn run(
     }
     while let Ok(job) = inbox.recv() {
         context.clear_kv_cache();
-        let heard = transcribe(&model, &mut mtmd, &mut context, &job.samples);
+        let heard = transcribe(
+            &model,
+            &mut mtmd,
+            &mut context,
+            &job.samples,
+            job.alternatives,
+        );
         let _ = job.reply.send(heard);
     }
 }
@@ -225,10 +289,11 @@ fn transcribe(
     mtmd: &mut MtmdContext,
     context: &mut llama_cpp_2::context::LlamaContext<'_>,
     samples: &[f32],
-) -> Result<Transcript, EngineError> {
+    alternatives: bool,
+) -> Result<Readings, EngineError> {
     // Under a tenth of a second is no speech, and too short for the encoder.
     if samples.len() < SAMPLE_RATE as usize / 10 {
-        return Ok(Transcript::default());
+        return Ok((Transcript::default(), None));
     }
     let failed = |e: &dyn std::fmt::Display| EngineError::Decode(e.to_string());
     let audio = MtmdBitmap::from_audio_data(samples).map_err(|e| failed(&e))?;
@@ -262,13 +327,45 @@ fn transcribe(
     let mut sampler = LlamaSampler::greedy();
     let mut batch = LlamaBatch::new(1, 1);
     let mut said = Vec::new();
+    let mut candidates = Alternatives::default();
+    let mut text_start = None;
     let mut last = -1;
     for position in (start..).take(most) {
         let token = sampler.sample(context, last);
         if vocab.is_eog(token) {
             break;
         }
-        said.extend_from_slice(&vocab.token_to_piece(token, true, None));
+        let piece = vocab.token_to_piece(token, true, None);
+        if let Some(start) = text_start
+            && (said.len() == start || piece.starts_with(b" "))
+        {
+            let logits = context.logits_ith(last);
+            let best = logits[token.0 as usize];
+            let mut runner = None;
+            let mut score = best - 1.0;
+            for (id, &value) in (0_i32..).zip(logits) {
+                if value > score && id != token.0 {
+                    score = value;
+                    runner = Some(llama_cpp_2::token::LlamaToken::new(id));
+                }
+            }
+            if let Some(other) = runner {
+                candidates.consider(
+                    said.len() - start,
+                    &piece,
+                    &vocab.token_to_piece(other, true, None),
+                    best - score,
+                );
+            }
+        }
+        said.extend_from_slice(&piece);
+        if alternatives && text_start.is_none() {
+            const MARKER: &[u8] = b"<asr_text>";
+            text_start = said
+                .windows(MARKER.len())
+                .position(|p| p == MARKER)
+                .map(|i| i + MARKER.len());
+        }
         batch.clear();
         batch
             .add(token, position, &[0], true)
@@ -276,7 +373,11 @@ fn transcribe(
         context.decode(&mut batch).map_err(|e| failed(&e))?;
         last = 0;
     }
-    Ok(parse(&String::from_utf8_lossy(&said)))
+    let other = text_start
+        .and_then(|at| std::str::from_utf8(&said[at..]).ok())
+        .and_then(|raw| candidates.reading(raw))
+        .map(|text| text.trim().to_owned());
+    Ok((parse(&String::from_utf8_lossy(&said)), other))
 }
 
 /// Reads the model's answer, `language Persian<asr_text>…`, into a transcript.
@@ -301,7 +402,39 @@ pub(crate) fn parse(said: &str) -> Transcript {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_close_complete_recognizer_words_can_change() {
+        let mut candidates = super::Alternatives::default();
+        candidates.consider(0, b" send", b" tend", 0.2);
+        candidates.consider(8, b" files", b" tiles", 0.6);
+        candidates.consider(14, b" today", b" later", 2.0);
+        assert_eq!(
+            candidates.reading(" sending files today.").as_deref(),
+            Some(" sending tiles today.")
+        );
+        let mut candidates = super::Alternatives::default();
+        candidates.consider(0, b" nine", b" 9", 0.1);
+        candidates.consider(5, b" Cats", b" cats", 0.1);
+        assert!(candidates.reading(" nine Cats").is_none());
+    }
+
     use super::*;
+
+    #[test]
+    fn initial_words_need_no_space_but_suffixes_stay_literal() {
+        let mut candidates = Alternatives::default();
+        candidates.consider(0, "Écrire".as_bytes(), "Décrire".as_bytes(), 0.4);
+        assert_eq!(
+            candidates.reading("Écrire le plan?").as_deref(),
+            Some("Décrire le plan?")
+        );
+        let mut candidates = Alternatives::default();
+        candidates.consider(2, b"load", b"code", 0.1);
+        assert_eq!(candidates.reading("Upload the file."), None);
+        let mut candidates = Alternatives::default();
+        candidates.consider(0, b"Draw", b"Drop", 0.1);
+        assert_eq!(candidates.reading("Drawing a circle."), None);
+    }
 
     #[test]
     fn the_answer_names_its_language_before_the_text() {

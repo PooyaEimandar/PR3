@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">"PR3"</string>
     <string name="main_activity_title">"PR3"</string>
+    <string name="answer_channel">Active replies</string>
+    <string name="answer_title">PR3 is answering</string>
+    <string name="answer_return">Tap to return to the conversation</string>
 </resources>

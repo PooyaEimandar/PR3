@@ -10,8 +10,9 @@ Start with the overview; read the rest as you need it.
 | [Deployment modes](deployment.md) | Offline mobile and desktop, the private hybrid, OEM and embedded, browsers and game engines |
 | [Benchmarking](benchmarks.md) | The comparisons PR3 commits to, evaluation dimensions, acceptance gates, and results so far |
 | [Applications](applications.md) | Rules for applications that act, and the areas PR3 targets |
-| [Roadmap](roadmap.md) | Spike status, milestones M0–M6, success metrics and go/no-go gates |
-| [PR3 and OpenJarvis](openjarvis-parity.md) | Current capabilities, matched benchmark results and remaining gaps |
+| [Roadmap](roadmap.md) | What works, delivery order, open milestone gates M0–M6 and evidence for decisions |
+| [Android acceptance](android-acceptance.md) | Physical phone checks for calls, background replies, file revisions, search and handoff |
+| [PR3 and OpenJarvis](openjarvis-parity.md) | Historical comparison, matched benchmark results and criteria for a fresh comparison |
 | [Build, CI and quality gates](quality-gates.md) | Toolchain, CI matrix, formal verification targets, release channels |
 | [Risks and governance](risks-and-governance.md) | Risks with mitigations; governance and attribution |
 | [Related work and reuse](related-work.md) | OpenJarvis and ZeroClaw, and what PR3 takes from each; references |

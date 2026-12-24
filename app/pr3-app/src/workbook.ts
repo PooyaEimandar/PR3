@@ -245,15 +245,16 @@ function workbookSession(file: File, adapter: Adapter, chips: HTMLElement, remov
       const context = [answer.sheet, prose, !prose || !generic ? answer.summary : "", ...answer.rows.slice(0, 4).map(row => row.join(" "))].filter(Boolean).join("\n");
       exchanges.push({ question: text, answer: Array.from(context).slice(0, 1000).join("") });
       if (exchanges.length > 5) exchanges.shift();
-      if (!answer.edits?.length || !edits.size) {
-        const fields = el("details", "", "workbook-fields");
-        fields.append(el("summary", "Columns in " + answer.sheet), el("p", answer.columns.join(" · ")));
-        report.append(fields);
-      }
+      const fields = el("details", "", "workbook-fields");
+      fields.append(el("summary", `Columns (${answer.columns.length})`), el("p", answer.columns.join(" · ")));
       for (const note of answer.notes) {
         if (answer.edits?.length && edits.size && !note.startsWith("Remove a pending") && !note.startsWith("Save a macro-free")) continue;
-        report.append(el("p", note, "meta"));
+        // Group header detection with the columns. Keep formula, skipped-cell
+        // and other calculation warnings visible, including unfamiliar notes.
+        const header = /^(?:Headings from row \d+\.|Treated row \d+ as a title\.|Using column letters\. The first row is included in calculations\.)$/.test(note);
+        (header ? fields : report).append(el("p", note, "meta"));
       }
+      if (!answer.edits?.length || !edits.size) report.append(fields);
       const output = [[title, answer.sheet], ["Question", text]];
       if (prose) output.push(["Local model", prose]);
       if (!prose || !generic) output.push(["Result", answer.summary]);
@@ -303,7 +304,10 @@ export function workbookQueue(adapter: Adapter, changed: () => void) {
     // Don't carry an unsent private question into a web-enabled turn.
     if (active || error.textContent) {
       const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>("#composer #text");
-      if (input) input.value = "";
+      if (input?.value) {
+        input.value = "";
+        input.dispatchEvent(new Event("input"));
+      }
     }
     active?.close();
     active = undefined;

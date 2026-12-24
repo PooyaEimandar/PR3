@@ -141,6 +141,14 @@ impl Backend for ScriptedModel {
             .rev()
             .find(|m| m.role == Role::User)
             .map_or("", |m| m.content.as_str());
+        if request.id == crate::voice_call::SOCIAL_REQUEST {
+            assert!(request.tools.is_empty());
+            assert_eq!(request.messages.len(), 2);
+            return Ok(Generation {
+                content: format!("Short spoken reply to {last}"),
+                ..Generation::default()
+            });
+        }
         if request.id == crate::host::particle_chat::REQUEST {
             let context: serde_json::Value =
                 serde_json::from_str(last).map_err(|e| e.to_string())?;
@@ -227,6 +235,8 @@ impl Backend for ScriptedModel {
             } else {
                 result.content = "INVENTED: I sent your files!".into();
             }
+        } else if asked == "What should I cook tonight?" {
+            result.content = "Try a quick vegetable pasta.".into();
         } else if asked == "OK make something from particles" {
             // The phone model repeated this call even after receiving the scene.
             result.tool_calls.push(ProposedToolCall {
@@ -310,14 +320,23 @@ impl Backend for ScriptedModel {
             .is_some_and(|m| m.content.rsplit("\n\n").next() == Some("Slow request"))
         {
             if !self.stopped_once.swap(true, Ordering::AcqRel) {
-                if let Some(dir) = std::env::var_os("PR3_E2E_DIR") {
-                    let _ =
-                        std::fs::write(PathBuf::from(dir).join("slow-request-started"), b"running");
+                let fixture = std::env::var_os("PR3_E2E_DIR").map(PathBuf::from);
+                if let Some(dir) = &fixture {
+                    let _ = std::fs::write(dir.join("slow-request-started"), b"running");
                 }
                 // Bounded even if a broken UI never sends Stop.
                 for _ in 0..500 {
                     if cancel.load(Ordering::Acquire) {
                         return Err(crate::task::STOPPED.into());
+                    }
+                    if fixture
+                        .as_ref()
+                        .is_some_and(|dir| dir.join("finish-slow-request").exists())
+                    {
+                        return Ok(Generation {
+                            content: "Finished in background.".into(),
+                            ..Generation::default()
+                        });
                     }
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
@@ -477,12 +496,18 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 /// user says a thing once: PR3 listening again after its answer hears only quiet.
 #[derive(Default)]
 struct PlayedMicrophone {
+    fail_start: bool,
     /// Samples played so far, and whether it is capturing.
     played: Mutex<(usize, bool)>,
 }
 
 impl pr3_speech::Microphone for PlayedMicrophone {
     fn start(&self) -> Result<(), pr3_speech::SpeechError> {
+        if self.fail_start {
+            return Err(pr3_speech::SpeechError::Platform(
+                "call microphone disconnected".into(),
+            ));
+        }
         self.played.lock().unwrap_or_else(PoisonError::into_inner).1 = true;
         Ok(())
     }
@@ -517,29 +542,33 @@ impl pr3_speech::Microphone for PlayedMicrophone {
 }
 
 /// The call's scripted ends: a microphone that plays a tone, a speaker into silence, and
-/// a model that answers naming the call's language and voice.
+/// scripted recognition and playback around the real chat writer.
 fn manage_scripted_call(app: &tauri::App, call_dir: PathBuf) {
     app.manage(crate::voice_call::VoiceCall::scripted(
         Arc::new(AtomicBool::new(false)),
-        Box::new(move |language, voice| {
+        Box::new(move |language, voice, writer| {
+            let _ = std::fs::write(
+                call_dir.join("call-voice.txt"),
+                format!("{language}, {}", voice.as_str()),
+            );
             (
-                Arc::new(PlayedMicrophone::default()),
+                Arc::new(PlayedMicrophone {
+                    fail_start: call_dir.join("call-mic-unavailable").exists(),
+                    ..Default::default()
+                }),
                 Arc::new(ScriptedSpeaker::default()),
                 Arc::new(ScriptedTalker {
                     heard: call_dir.join("call-heard.txt"),
-                    said: format!("{language}, {}", voice.as_str()),
+                    writer,
                 }),
             )
         }),
     ));
 }
 
-/// The call model in the e2e build: it hears what the e2e folder's `call-heard.txt`
-/// says (or a question about dinner), and answers naming the call's language and voice,
-/// with half a second of quiet for speech.
 struct ScriptedTalker {
     heard: PathBuf,
-    said: String,
+    writer: Arc<dyn pr3_llamacpp::voice::Writer>,
 }
 
 struct ScriptedReply(Mutex<(std::collections::VecDeque<pr3_speech::Said>, bool)>);
@@ -553,12 +582,20 @@ impl pr3_speech::Talker for ScriptedTalker {
         use pr3_speech::Said;
         let heard = std::fs::read_to_string(&self.heard)
             .unwrap_or_else(|_| "What should I cook tonight?".to_string());
-        let pieces = [
-            Said::Heard(heard.trim().to_string()),
-            Said::Text("Try a quick vegetable pasta. ".to_string()),
-            Said::Text(format!("Said in {}.", self.said)),
-            Said::Audio(vec![0.0; pr3_speech::SPOKEN_RATE / 2]),
-        ];
+        let mut pieces = vec![Said::Heard(heard.trim().to_string())];
+        self.writer
+            .write(
+                &[],
+                heard.trim(),
+                pr3_llamacpp::voice::Need::Answer,
+                &Arc::new(AtomicBool::new(false)),
+                &mut |text| {
+                    pieces.push(Said::Text(text.to_owned()));
+                    true
+                },
+            )
+            .expect("scripted voice turn");
+        pieces.push(Said::Audio(vec![0.0; pr3_speech::SPOKEN_RATE / 2]));
         Ok(Box::new(ScriptedReply(Mutex::new((pieces.into(), false)))))
     }
 }
