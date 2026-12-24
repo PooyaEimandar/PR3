@@ -6,8 +6,6 @@ PR3 is an open-source, privacy-first personal AI runtime that works **offline on
 
 <img src="pr3.gif" alt="PR3 on an Android call explaining AI to a five-year-old. The green waveform moves as PR3 speaks, then settles as it listens." width="320">
 
-*Android call excerpt. The clip starts partway through the thinking pause.*
-
 - **Local by default.** The model, speech recognition and voices run on your devices; a paired computer can lend a phone its larger model, and the phone answers on its own when it cannot reach it.
 - **The model proposes, PR3 decides.** Every model output is an untrusted proposal. Consequential actions go through a structured intent, a deterministic policy, your approval with Face ID, Touch ID or a fingerprint, a one-use capability and a hash-chained audit log.
 - **[Voice](doc/development.md#talking-with-pr3).** In the native app, hold the microphone and release to send one message. Choose Call for a hands-free conversation. Both use the current thread, model, memory, tools and search settings.
