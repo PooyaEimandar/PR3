@@ -6,6 +6,7 @@
 //! PR3_ASR_DIR names the folder with the two GGUFs (default model/qwen3-asr);
 //! PR3_TEST_GPU_LAYERS=0 runs on the CPU, as phones do.
 
+#![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_macros)] // a test (clippy.toml)
 
 use std::path::{Path, PathBuf};
@@ -65,7 +66,6 @@ fn samples(wav: &[u8]) -> Vec<f32> {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the speech model in model/qwen3-asr"]
 fn hears_english_and_arabic_and_nothing_in_silence() {
     let dir = folder();

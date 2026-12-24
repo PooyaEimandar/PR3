@@ -1,8 +1,14 @@
-name: Windows OpenSSL prerequisites
-description: Select native Windows Perl for the vendored OpenSSL build used by SQLCipher.
+name: Windows build prerequisites
+description: Keep Cargo checkouts short and select native Windows Perl for SQLCipher's vendored OpenSSL.
 runs:
   using: composite
   steps:
+    - name: Shorten Cargo checkout paths
+      shell: pwsh
+      run: |
+        # The longest file in the pinned llama.cpp submodule is 251 characters
+        # relative to CARGO_HOME. Cargo's libgit2 checkout must fit below MAX_PATH.
+        "CARGO_HOME=C:/c" >> $env:GITHUB_ENV
     - name: Select native Perl
       shell: pwsh
       run: |

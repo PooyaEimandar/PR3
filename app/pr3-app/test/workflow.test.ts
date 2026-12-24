@@ -265,7 +265,10 @@ test('Settings keeps the theme choice and History reopens the live thread', { ti
   await settings('theme');
   const stored = await browser().execute(() => localStorage.getItem('pr3.theme'));
   assert.equal(await browser().$(`#theme-picker input[value="${stored ?? 'system'}"]`).isSelected(), true);
-  for (const theme of ['white', 'dark']) {
+  // WebKit may retain White from a previous run, but each fixture starts
+  // with a fresh native folder. Clicking an already checked radio emits no change.
+  const choices = stored === 'white' ? ['dark', 'white', 'dark'] : ['white', 'dark'];
+  for (const theme of choices) {
     await click(`#theme-picker input[value="${theme}"] + span`);
     assert.equal(await browser().$('html').getAttribute('data-palette'), theme);
     await browser().waitUntil(async () => (await invoke('platform_info')).theme === theme);

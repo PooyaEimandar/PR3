@@ -2,18 +2,32 @@
 
 PR3 is an open-source, privacy-first personal AI runtime that works **offline on mobile and desktop**, or **cooperatively in a private hybrid** with a computer the user owns. It is not another assistant but the layer underneath one: an embeddable runtime that decides what an agent may do, owned by the user and portable across Apple, Android, Windows and Linux.
 
-**[Releases](https://github.com/PooyaEimandar/PR3/releases)** · [Development builds](https://github.com/PooyaEimandar/PR3/actions/workflows/app.yml?query=branch%3Amain) · [Quick start](#quick-start)
+**[Releases](https://github.com/PooyaEimandar/PR3/releases)** · [Development builds](https://github.com/PooyaEimandar/PR3/actions/workflows/app.yml?query=branch%3Amain) · [Features](#features) · [Quick start](#quick-start)
 
 <img src="pr3.gif" alt="PR3 on an Android call explaining AI to a five-year-old. The green waveform moves as PR3 speaks, then settles as it listens." width="320">
 
-- **Local by default.** The model, speech recognition and voices run on your devices; a paired computer can lend a phone its larger model, and the phone answers on its own when it cannot reach it.
-- **The model proposes, PR3 decides.** Every model output is an untrusted proposal. Consequential actions go through a structured intent, a deterministic policy, your approval with Face ID, Touch ID or a fingerprint, a one-use capability and a hash-chained audit log.
-- **[Voice](doc/development.md#talking-with-pr3).** In the native app, hold the microphone and release to send one message. Choose Call for a hands-free conversation. Both use the current thread, model, memory, tools and search settings.
-- **Memory you own.** Local, inspectable and deletable, with the provenance of every fact.
-- **[Photos to Excel](doc/photos-to-excel.md).** Attach photos and type “Convert these photos to Excel” or start with `/excel`. Review the recognized values against the images and export a workbook offline. Available in the native and browser apps, with a local server command and an embedded Rust API.
-- **[Ask about Excel files](doc/excel-analysis.md).** Attach a workbook to review it, ask follow-up questions with a local model, compare sheets or save a revised copy offline.
-- **Search your documents.** Ask about an imported PDF, Word document, or text file and open the cited passage to check the answer.
-- **Historical security evidence.** On [AgentDojo](https://arxiv.org/abs/2406.13352), with the same model, no prompt-injection attack that needed a tool call got through PR3 in any of its four suites, where a plain tool-calling loop let up to 57% through ([results and build limitations](doc/benchmarks.md#86-results-so-far)). These earlier frozen suites do not certify the current document build.
+## Features
+
+| Feature | What you can do |
+| --- | --- |
+| [Offline chat](doc/development.md#models) | Download a model once, then chat on your phone or computer without an internet connection. |
+| [Hands-free calls](doc/development.md#calls) | Talk with PR3 in the native app, follow live captions, and mute your mic or PR3’s voice independently. |
+| [Push-to-talk](doc/development.md#talking-with-pr3) | Hold the mic and release to send. Voice and text share the same chat, memory, tools, and search settings. |
+| [Personal memory](doc/development.md#memory) | See what PR3 remembers and where it came from. Confirm, correct, or forget individual details. |
+| [Document search](doc/development.md#local-documents) | Ask about PDFs, Word documents, or text files and open the cited passages to check an answer. |
+| [Photos to Excel](doc/photos-to-excel.md) | Attach photos and ask PR3 to convert them to Excel, or type `/excel`. Check the values and export an `.xlsx` file offline. |
+| [Excel review and edits](doc/excel-analysis.md) | Ask questions, compare sheets, review proposed fixes, and save a revised copy without changing the original. |
+| [Optional web research](doc/development.md#research) | Turn on Web to look up current information, limit searches to chosen sites, and check the sources. |
+| [WebAssembly tools](doc/development.md#portable-wasm-tools) | PR3 runs code in a local sandbox with memory and execution limits, then shows the results in chat. |
+| [Interactive apps](doc/security.md#programs-the-model-writes) | Ask PR3 to build a small app or game, run it in chat, and request changes. |
+| [Task history](doc/development.md#tasks) | Reopen a conversation, pick up unfinished work, or retry an interrupted request. |
+| [Device pairing](doc/development.md#pairing-a-phone-with-a-computer) | Let your phone use a larger model on your computer and switch back to its own model when disconnected. |
+| [Browser app](doc/development.md#browser-workspace) | Open a local model in your browser to chat, process photos, and review spreadsheets. |
+| [Server and embedded tools](doc/excel-analysis.md#server-and-embedded-hosts) | Use local commands or Rust APIs to analyze spreadsheets and [convert photos to Excel](doc/photos-to-excel.md#embedded-hosts). |
+| [Encrypted storage](doc/development.md#encrypted-local-storage) | The native app encrypts saved chats and memories and keeps the key in your device’s secure storage. |
+| [Action approvals](doc/security.md) | The runtime checks sensitive actions against policy, requires one-time approval, and logs the outcome. |
+
+**Security benchmarks.** In four earlier [AgentDojo](https://arxiv.org/abs/2406.13352) suites, PR3 blocked every tested prompt injection that required a tool call. A plain tool-calling loop using the same model let up to 57% through. These [results](doc/benchmarks.md#86-results-so-far) do not certify the current document build.
 
 ## Downloads
 

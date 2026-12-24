@@ -13,17 +13,24 @@ def main():
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    # With rust-src installed, rustc can expand /rustc/<commit> into a local
+    # toolchain path in panic locations. Keep the same bytes as a minimal install.
+    sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+    version = subprocess.check_output(["rustc", "-vV"], text=True)
+    commit = next(line.split()[1] for line in version.splitlines() if line.startswith("commit-hash:"))
+    remap = f"{sysroot / 'lib/rustlib/src/rust'}=/rustc/{commit}"
     folder = root / "crate/pr3-tool/wasm"
-    build(folder, "calculate.wasm", args.check)
-    build(folder / "particles", "particles.wasm", args.check)
-    build(root / "crate/pr3-tool/test/key-maze", "key-maze.wasm", args.check)
+    build(folder, "calculate.wasm", args.check, remap)
+    build(folder / "particles", "particles.wasm", args.check, remap)
+    build(root / "crate/pr3-tool/test/key-maze", "key-maze.wasm", args.check, remap)
 
 
-def build(folder, filename, check):
+def build(folder, filename, check, remap):
     with tempfile.TemporaryDirectory() as temporary:
         output = Path(temporary) / filename
         subprocess.run([
             "rustc", "--edition=2024", "--target=wasm32-unknown-unknown", "--crate-type=cdylib",
+            "--remap-path-prefix", remap,
             "-C", "opt-level=s", "-C", "panic=abort", "-C", "strip=symbols",
             "-C", "link-arg=-z", "-C", "link-arg=stack-size=65536",
             "-C", "link-arg=--import-memory", "-C", "link-arg=--initial-memory=262144",

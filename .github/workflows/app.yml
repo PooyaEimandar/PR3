@@ -383,8 +383,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Windows OpenSSL prerequisites
-        uses: ./.github/actions/windows-openssl
+      - name: Windows build prerequisites
+        uses: ./.github/actions/windows-build
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
@@ -397,12 +397,23 @@ jobs:
           stable="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$stable" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$stable" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
-        with:
-          tool: tauri-cli@2.12.3
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Tauri CLI
+        shell: pwsh
+        env:
+          ZIP: https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.12.3/cargo-tauri-x86_64-pc-windows-msvc.zip
+          SHA256: 563cb2aef280c393688cebaff1a9fd4a2f6df4fdb9be2c665ff3c798a4ffe7c2
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-tauri.zip'
+          $tools = Join-Path $env:RUNNER_TEMP 'tauri-cli'
+          curl.exe --proto '=https' --tlsv1.2 -fsSL --retry 3 -o $archive $env:ZIP
+          if ($LASTEXITCODE -ne 0) { throw 'Tauri CLI download failed' }
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:SHA256) { throw 'Tauri CLI checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $tools
+          $tools >> $env:GITHUB_PATH
+      - run: cargo tauri --version
       # The installer's version, 2026.300.15092, which Windows shows as 2026.300.15092.0.
       - name: Build
         working-directory: app/pr3-app

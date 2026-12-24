@@ -29,7 +29,7 @@ required-features = ["e2e"]
 
 [build-dependencies]
 cc = "1"
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.7.3", features = [] }
 
 [dependencies]
 pr3-workbook = {workspace = true, features = ["local-model"] }
@@ -51,7 +51,7 @@ pr3-hybrid = { path = "../../../crate/pr3-hybrid" }
 pr3-protocol = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
-tauri = { version = "2", features = [] }
+tauri = { version = "2.12.4", features = [] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 # All outbound HTTPS clients use the same ML-KEM-capable provider and Mozilla roots.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

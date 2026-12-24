@@ -1,6 +1,5 @@
-// Based on tauri 2.11.6 mobile/android/build.gradle.kts (MIT OR Apache-2.0).
-// The SDK's build script uses kotlinOptions, removed in Kotlin 2.3. Keep the
-// upstream sources, manifest, consumer rules and dependency versions together.
+// Based on tauri 2.12.4 mobile/android/build.gradle.kts (MIT OR Apache-2.0).
+// Keep the SDK's dependencies and consumer rules while targeting JVM 17.
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -25,14 +24,15 @@ val sources by tasks.registering(Sync::class) {
         }
     }
     filesMatching("app/tauri/plugin/Plugin.kt") {
-        // PR3's plugins implement the activity-aware lifecycle callbacks.
-        // Retire the two no-argument hooks along with their invocations.
+        // PR3's plugins use the activity-aware lifecycle callbacks. Drop only
+        // the deprecated overloads and the duplicate calls to them.
+        val legacyHooks = listOf("onPause", "onResume", "onStop", "onRestart", "onDestroy")
         filter { line: String ->
-            when (line.trim()) {
-                "open fun onDestroy() {}", "open fun onRestart() {}", "onDestroy()", "onRestart()" -> ""
-                else -> if (line.trim().startsWith("@Deprecated(\"use onDestroy(") ||
-                    line.trim().startsWith("@Deprecated(\"use onRestart(")) "" else line
-            }
+            val code = line.trim()
+            if (legacyHooks.any { hook ->
+                code == "$hook()" || code == "open fun $hook() {}" ||
+                    code.startsWith("@Deprecated(\"use $hook(")
+            }) "" else line
         }
     }
 }
@@ -42,7 +42,7 @@ android {
     compileSdk = 36
     defaultConfig {
         minSdk = 21
-        consumerProguardFiles(sdk.resolve("proguard-rules.pro"))
+        consumerProguardFiles(sdk.resolve("consumer-rules.pro"))
     }
     sourceSets["main"].apply {
         manifest.srcFile(sdk.resolve("src/main/AndroidManifest.xml"))
@@ -66,4 +66,7 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.6.0")
     implementation("com.google.android.material:material:1.7.0")
     implementation("com.fasterxml.jackson.core:jackson-databind:2.15.3")
+    implementation("com.fasterxml.jackson.datatype:jackson-datatype-json-org:2.15.3") {
+        exclude(group = "org.json", module = "json")
+    }
 }

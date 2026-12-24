@@ -7,6 +7,7 @@
 //! cargo test -p pr3-llamacpp --features voice --release --test voice -- --ignored --nocapture
 //! PR3_VOICE_DIR names the folder with the two GGUFs (default model/lfm3-omni).
 
+#![cfg(target_os = "macos")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_macros)] // a test (clippy.toml)
 
 use std::path::{Path, PathBuf};
@@ -173,7 +174,6 @@ fn turn(chat: &VoiceChat, audio: &[f32], stop_after: Option<usize>) -> Turn {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the call model in model/lfm3-omni"]
 fn a_call_hears_answers_aloud_remembers_and_stops() {
     let dir = folder();
@@ -236,7 +236,6 @@ fn a_call_hears_answers_aloud_remembers_and_stops() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the call model in model/lfm3-omni"]
 fn a_call_greets_first_and_goes_on_from_its_greeting() {
     let dir = folder();
@@ -283,7 +282,6 @@ fn a_call_greets_first_and_goes_on_from_its_greeting() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the call model in model/lfm3-omni"]
 fn muted_replies_keep_the_conversation_and_unmute_restores_speech() {
     let dir = folder();
@@ -353,7 +351,6 @@ impl Writer for Slow {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the call model in model/lfm3-omni"]
 fn a_slow_writer_gets_the_conversation_and_the_call_waits_quietly() {
     let dir = folder();
@@ -448,7 +445,6 @@ impl Writer for Waiting {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the call model in model/lfm3-omni"]
 fn interrupting_a_direct_writer_cancels_it_and_discards_late_speech() {
     let dir = folder();
@@ -512,7 +508,6 @@ impl Writer for Failing {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the call model in model/lfm3-omni"]
 fn when_the_writer_says_nothing_the_model_s_own_answer_is_said() {
     let dir = folder();
@@ -538,7 +533,6 @@ fn when_the_writer_says_nothing_the_model_s_own_answer_is_said() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the call model in model/lfm3-omni"]
 fn a_hosted_call_never_speaks_a_second_unverified_answer() {
     let dir = folder();
@@ -556,7 +550,6 @@ fn a_hosted_call_never_speaks_a_second_unverified_answer() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
 #[ignore = "needs the call model, speech pack and macOS voices"]
 fn calls_with_the_speech_pack_preserve_technical_terms() {
     let dir = folder();
