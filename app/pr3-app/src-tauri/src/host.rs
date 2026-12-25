@@ -1131,6 +1131,10 @@ impl Host {
         // Only speech recognition repairs and time-sensitive voice lookups
         // need special handling. Ordinary utterances take the full chat path.
         let spoken_language = speech.as_ref().map(SpokenTurn::language);
+        let previous_speech = speech.as_ref().and_then(SpokenTurn::previous_question);
+        let mut speech = speech;
+        let live = speech.as_mut().and_then(|turn| turn.live.take());
+        let mut spoken_advice = false;
         let mut controls = controls;
         let prepared = match (persisted, speech, controls.as_mut()) {
             (Err(e), _, _) => Err(e),
@@ -1138,7 +1142,8 @@ impl Host {
                 let repair = speech.repair_needed(&text);
                 let route = documents.is_none() && crate::memory::command(&text).is_none();
                 let answer = if repair || route {
-                    self.prepare_speech(session, &text, settings, speech).await
+                    self.prepare_speech(session, &text, settings, speech, &mut spoken_advice)
+                        .await
                 } else {
                     Ok(None)
                 };
@@ -1164,7 +1169,10 @@ impl Host {
                 session,
                 chat::TurnRouting {
                     utterance: &text,
+                    live,
                     spoken_language,
+                    previous_speech,
+                    spoken_advice,
                     controls,
                     documents,
                     research: false,
@@ -1231,6 +1239,7 @@ impl Host {
         text: &str,
         controls: &mut chat::ChatControls,
         speech: SpokenTurn,
+        spoken_advice: &mut bool,
     ) -> Result<Option<String>, HostError> {
         // Use the full research path for restricted sources, including a
         // restriction retained from an earlier message in this thread.
@@ -1260,13 +1269,14 @@ impl Host {
         let stop = self.tasks()?.cancellation(session).unwrap_or_default();
         let text = text.to_owned();
         let web = controls.web;
-        let (answer, allow_web) =
+        let (answer, route) =
             tauri::async_runtime::spawn_blocking(move || speech.prepare(&text, web, &stop))
                 .await
                 .map_err(|e| HostError::Host(e.to_string()))?
                 .map_err(HostError::Host)?;
         self.cancelled(session)?;
-        controls.web &= allow_web;
+        controls.web &= route == crate::voice_call::SpeechRoute::Web;
+        *spoken_advice = route == crate::voice_call::SpeechRoute::Advice;
         if answer.is_some() {
             // Restore this completed exchange from the task on the next turn.
             self.core()?.forget(session)?;
@@ -1459,7 +1469,17 @@ impl Host {
         } else {
             self.research_state(session)?.is_some() || pr3_tool::research::command(text).is_some()
         };
-        if documents.is_none() && !research_turn && self.research_state(session)?.is_none() {
+        // A live recommendation has its own recent caller context. Leave older
+        // task summaries to settle in the background instead of blocking speech.
+        let live_advice = routing.spoken_advice
+            && routing.live.is_some()
+            && self.backend().answers_on_device()
+            && !chat::requires_tools(text);
+        if !live_advice
+            && documents.is_none()
+            && !research_turn
+            && self.research_state(session)?.is_none()
+        {
             self.catch_up(session, &on_event, &stop).await?;
         }
         self.cancelled(session)?;
@@ -1526,7 +1546,14 @@ impl Host {
         } else {
             let tasks = self.tasks()?;
             let earlier = tasks.said(session);
-            if restoring || research_turn || chat::lookup_name(text).is_some() {
+            // Restored plain speech already contains these exchanges verbatim.
+            // Repeating them as memory notes can make a small model recap the
+            // call instead of answering. Still retrieve folded or missed turns.
+            let restored_speech = controls.as_ref().is_some_and(|c| c.spoken)
+                && earlier.len().saturating_sub(1) == remembered
+                && research.is_none();
+            if (restoring && !restored_speech) || research_turn || chat::lookup_name(text).is_some()
+            {
                 pr3_tool::memory::task_context(&earlier, text)
             } else if earlier.len().saturating_sub(1) > remembered {
                 // The current user message is persisted before entering the core.
@@ -1733,7 +1760,10 @@ impl Host {
     {
         let chat::TurnRouting {
             utterance,
+            mut live,
             spoken_language,
+            previous_speech,
+            spoken_advice,
             controls,
             research: mut research_turn,
             documents,
@@ -1798,6 +1828,8 @@ impl Host {
         };
         // Turn-local runtime state, never inferred from messages or source text.
         let mut identity_repair = false;
+        let mut spoken_report_rejected = false;
+        let spoken = controls.as_ref().is_some_and(|c| c.spoken);
         // A fact waits for the user's tap: remember is not offered again this turn, or a
         // small model repeats it until the runtime stops the turn without an answer.
         let mut memory_waiting = false;
@@ -1881,18 +1913,42 @@ impl Host {
                             )
                             .await?;
                     }
-                    if controls.as_ref().is_some_and(|c| c.spoken)
-                        && !research_turn
-                        && documents.is_none()
-                    {
+                    if spoken && !research_turn && documents.is_none() {
+                        // A cut-in can leave no plain exchange to restore. Supply
+                        // the missing user turn only to local reply generation,
+                        // after routing and outside the saved request or query.
+                        if discovery_call.is_none()
+                            && self.backend().answers_on_device()
+                            && let Some(previous) = previous_speech.as_ref()
+                            && let Some(last) =
+                                request.messages.iter().rposition(|m| m.role == Role::User)
+                            && !request.messages[last + 1..]
+                                .iter()
+                                .any(|m| m.role != Role::System)
+                            && request.messages[..last]
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == Role::User)
+                                .is_none_or(|m| m.conversational_text() != previous)
+                        {
+                            self.core()?.keep_notes_on_device(session);
+                            request
+                                .messages
+                                .insert(last, Message::new(Role::User, previous.clone(), now()));
+                        }
                         crate::voice_call::guide_reply(
                             &mut request,
                             utterance,
                             spoken_language.as_deref().unwrap_or("en"),
+                            spoken_advice,
                         );
                     }
                     let retrieval = if research_turn && research_answer.is_none() {
-                        let retrieval = self.research_context(&mut request, utterance)?;
+                        let retrieval = self.project_research(
+                            &mut request,
+                            utterance,
+                            spoken && search_route == Some(chat::SearchRoute::Web),
+                        )?;
                         if identity_repair {
                             research_context::restrict_identity_repair(&mut request)?;
                         }
@@ -1993,6 +2049,45 @@ impl Host {
                                 ..GenerationInfo::default()
                             },
                             ..Generation::default()
+                        }))
+                    } else if spoken_advice
+                        && !research_turn
+                        && !document_turn
+                        && !web
+                        && !chat::requires_tools(utterance)
+                        && self.backend().answers_on_device()
+                        && crate::llama::can_explain(&request)
+                        && let Some(live) = live.take()
+                    {
+                        // Only a fresh, tool-free answer may speak before the host
+                        // settles the turn. Keep private call context on device.
+                        self.core()?.keep_notes_on_device(session);
+                        offered_research_tools.clear();
+                        let compact = live.request(
+                            session,
+                            spoken_language.as_deref().unwrap_or("en"),
+                            utterance,
+                        );
+                        let tokens = live.tokens;
+                        let result = self
+                            .infer(
+                                compact,
+                                Arc::new(Mutex::new(move |event| {
+                                    if let TurnEvent::Token { text } = event
+                                        && !text.is_empty()
+                                    {
+                                        let _ = tokens.send(text);
+                                    }
+                                })),
+                            )
+                            .await?;
+                        Ok(result.and_then(|answer| {
+                            if answer.tool_calls.is_empty() {
+                                Ok(answer)
+                            } else {
+                                Err("The spoken explanation unexpectedly requested an action."
+                                    .into())
+                            }
                         }))
                     } else if research_turn
                         || document_turn
@@ -2353,6 +2448,14 @@ impl Host {
                         && output == pr3_tool::research::IDENTITY_RELATIONSHIP_ERROR;
                     if call.name == pr3_tool::research::ANSWER {
                         research_answer = success.then(|| output.clone());
+                        // Allow one repair in speech. Never present an invalid
+                        // report or keep a caller waiting for repeated retries.
+                        if spoken && !success {
+                            if spoken_report_rejected {
+                                research_answer = Some(pr3_tool::research::NO_ANSWER.into());
+                            }
+                            spoken_report_rejected = true;
+                        }
                     }
                     if matches!(
                         call.name.as_str(),
