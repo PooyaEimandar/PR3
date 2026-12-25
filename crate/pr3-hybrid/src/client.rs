@@ -21,9 +21,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest silence while the node generates: its first token can take a while on a
 /// long conversation, later ones come quickly.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
-/// How long a node may take to stop after Cancel before the phone hangs up: a node that
-/// ignores Cancel, or went away, does not hold the turn.
-const CANCEL_GRACE: Duration = Duration::from_secs(1);
+/// Bound the wait for Stop even if the node never sends another byte.
+const STOP_POLL: Duration = Duration::from_millis(100);
 /// The most text one answer may stream; a node that goes on past it is cut off.
 const MAX_ANSWER_BYTES: usize = 1 << 20;
 /// After the node cannot be reached, the phone answers itself without trying again for
@@ -360,56 +359,34 @@ impl NodeClient {
             return Err(HybridError::Cancelled);
         }
         channel.send(message)?;
-        let finished = AtomicBool::new(false);
-        let result = std::thread::scope(|scope| {
-            // Passes a cancellation on while this thread waits for the node, and hangs up
-            // if the node has not stopped within `CANCEL_GRACE`.
-            scope.spawn(|| {
-                while !finished.load(Ordering::Relaxed) {
-                    if cancelled() {
-                        let _ = channel.send(&ToNode::Cancel { id: ID });
-                        let deadline = Instant::now() + CANCEL_GRACE;
-                        while !finished.load(Ordering::Relaxed) && Instant::now() < deadline {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        if !finished.load(Ordering::Relaxed) {
-                            channel.close();
-                        }
-                        return;
+        channel.answers(STOP_POLL)?;
+        let mut streamed = 0usize;
+        let result = loop {
+            let message = channel.recv_until::<FromNode>(ANSWER_TIMEOUT, cancelled);
+            if cancelled() {
+                let _ = channel.send(&ToNode::Cancel { id: ID });
+                break Err(HybridError::Cancelled);
+            }
+            match message {
+                // The node is still at work, out of sight.
+                Ok(FromNode::Token { id: ID, text }) if text.is_empty() => {}
+                Ok(FromNode::Token { id: ID, text }) => {
+                    streamed = streamed.saturating_add(text.len());
+                    if streamed > MAX_ANSWER_BYTES {
+                        break Err(HybridError::Protocol(
+                            "the node's answer is too long".to_string(),
+                        ));
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    on_token(&text);
                 }
-            });
-            let mut streamed = 0usize;
-            let result = loop {
-                match channel.recv::<FromNode>() {
-                    // The node is still at work, out of sight.
-                    Ok(FromNode::Token { id: ID, text }) if text.is_empty() => {}
-                    Ok(FromNode::Token { id: ID, text }) => {
-                        streamed = streamed.saturating_add(text.len());
-                        if streamed > MAX_ANSWER_BYTES {
-                            break Err(HybridError::Protocol(
-                                "the node's answer is too long".to_string(),
-                            ));
-                        }
-                        on_token(&text);
-                    }
-                    Ok(FromNode::Done { id: ID, generated }) => break Ok(generated),
-                    Ok(FromNode::Failed { .. }) if cancelled() => {
-                        break Err(HybridError::Cancelled);
-                    }
-                    Ok(FromNode::Failed { id: ID, reason }) => {
-                        break Err(HybridError::NodeFailed(reason));
-                    }
-                    Ok(_) => break Err(HybridError::Protocol("unexpected message".to_string())),
-                    // Hung up after a Stop the node did not act on.
-                    Err(_) if cancelled() => break Err(HybridError::Cancelled),
-                    Err(e) => break Err(HybridError::Unreachable(e)),
+                Ok(FromNode::Done { id: ID, generated }) => break Ok(generated),
+                Ok(FromNode::Failed { id: ID, reason }) => {
+                    break Err(HybridError::NodeFailed(reason));
                 }
-            };
-            finished.store(true, Ordering::Relaxed);
-            result
-        });
+                Ok(_) => break Err(HybridError::Protocol("unexpected message".to_string())),
+                Err(e) => break Err(HybridError::Unreachable(e)),
+            }
+        };
         channel.close();
         result
     }

@@ -42,7 +42,9 @@
         <button type="button" data-tab="devices" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8V5H3v12h9m-3 0v3m-3 0h6"/><rect x="15" y="10" width="6" height="11" rx="1.5"/></svg>Devices <span aria-hidden="true">›</span></button>
         <button type="button" data-tab="web" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>Web <span aria-hidden="true">›</span></button>
         <button type="button" data-tab="storage" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0"/></svg>Storage <span aria-hidden="true">›</span></button>
+        <button type="button" data-tab="licences" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l5 5v13H6zM14 3v6h5M9 12h7m-7 4h5"/></svg>Licences <span aria-hidden="true">›</span></button>
       </div>
+      <div id="licences" class="pane" hidden><h2>Licences</h2></div>
       <div id="theme" class="pane" hidden>
         <fieldset id="theme-picker">
           <legend>Theme</legend>
@@ -87,11 +89,9 @@
         </div>
         <progress id="calls-progress" hidden></progress>
         <p id="calls-error" class="error-text" hidden></p>
-        <p class="meta">LFM3-Omni · <button type="button" id="calls-licence" class="link">LFM Open License v1.0</button></p>
         <details class="settings-help">
           <summary>How voice works</summary>
           <p>Hold the mic and release to send. Use Call for hands-free chat. Both share your model, memory, tools and Web setting.</p>
-          <p>Liquid AI restricts commercial use by companies with annual revenue of US$10 million or more, including affiliates.</p>
         </details>
       </section>
         <label id="voice-language" class="field" hidden>
@@ -167,15 +167,6 @@
         <div class="choices">
           <button type="submit" value="cancel" class="secondary" autofocus>Cancel</button>
           <button id="remove-item-action" type="submit" value="remove" class="danger">Remove</button>
-        </div>
-      </form>
-    </dialog>
-    <dialog id="licence-dialog" class="confirm-dialog licence-dialog" aria-labelledby="licence-title">
-      <form method="dialog">
-        <h2 id="licence-title">LFM Open License v1.0</h2>
-        <pre id="licence-text" tabindex="0"></pre>
-        <div class="choices">
-          <button type="submit" value="close" autofocus>Close</button>
         </div>
       </form>
     </dialog>

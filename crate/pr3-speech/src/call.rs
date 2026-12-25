@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::pack::Gate;
+use crate::pack::{Gate, MAX_GAIN, TAIL, level_speech, silent};
 use crate::{Microphone, SAMPLE_RATE, SpeechError};
 
 /// PR3's voice in a call: 24 kHz mono.
@@ -276,6 +276,9 @@ struct Turns<'a> {
     lead: VecDeque<f32>,
     /// The turn's audio not yet passed on.
     heard: Vec<f32>,
+    /// Silence beyond the word ending, restored if the user resumes.
+    trailing: Vec<f32>,
+    gain: f32,
     phase: Phase,
     output_muted: bool,
     /// Until when the microphone is ignored.
@@ -302,6 +305,8 @@ impl<'a> Turns<'a> {
             window: VecDeque::with_capacity(WINDOW),
             lead: VecDeque::with_capacity(LEAD),
             heard: Vec::new(),
+            trailing: Vec::new(),
+            gain: MAX_GAIN,
             phase: Phase::Listening,
             output_muted: false,
             deaf_until: Instant::now(),
@@ -350,9 +355,7 @@ impl<'a> Turns<'a> {
             }
             let whole = frames.len() * FRAME;
             pending.drain(..whole);
-            if !self.heard.is_empty() {
-                self.talker.hear(std::mem::take(&mut self.heard))?;
-            }
+            self.send_audio()?;
             self.follow_answer()?;
         }
         Ok(())
@@ -383,11 +386,17 @@ impl<'a> Turns<'a> {
                 length,
                 pause,
             } => {
-                self.heard.extend_from_slice(frame);
+                if !voiced && *quiet >= TAIL && silent(frame) {
+                    self.trailing.extend_from_slice(frame);
+                } else {
+                    self.heard.append(&mut self.trailing);
+                    self.heard.extend_from_slice(frame);
+                }
                 *length += frame.len();
                 *quiet = if voiced { 0 } else { *quiet + frame.len() };
                 if *quiet >= *pause || *length >= LONGEST_TURN {
-                    self.talker.hear(std::mem::take(&mut self.heard))?;
+                    self.trailing.clear();
+                    self.send_audio()?;
                     let reply = self.talker.answer()?;
                     self.phase = Phase::Answering {
                         reply,
@@ -411,6 +420,14 @@ impl<'a> Turns<'a> {
         Ok(())
     }
 
+    fn send_audio(&mut self) -> Result<(), SpeechError> {
+        if self.heard.is_empty() {
+            return Ok(());
+        }
+        self.gain = level_speech(&mut self.heard, self.gain);
+        self.talker.hear(std::mem::take(&mut self.heard))
+    }
+
     fn keep_lead(&mut self, frame: &[f32]) {
         self.lead.extend(frame);
         let extra = self.lead.len().saturating_sub(LEAD);
@@ -419,6 +436,7 @@ impl<'a> Turns<'a> {
 
     /// The user started talking: their turn opens with what came just before.
     fn open_turn(&mut self, pause: usize) {
+        self.gain = MAX_GAIN;
         self.heard = self.lead.drain(..).collect();
         let length = self.heard.len();
         self.phase = Phase::Turn {
@@ -768,10 +786,10 @@ mod tests {
                 CallEvent::Listening,
             ]
         );
-        // The whole second of speech, with the lead before it and the pause after.
+        // Keep the lead and the whole word ending, not the entire decision pause.
         let heard = model.heard.lock().unwrap()[0];
-        assert!(heard >= SAMPLE_RATE + PAUSE, "{heard}");
-        assert!(heard <= SAMPLE_RATE + PAUSE + LEAD + FRAME * 4, "{heard}");
+        assert!(heard >= SAMPLE_RATE + TAIL, "{heard}");
+        assert!(heard <= SAMPLE_RATE + TAIL + LEAD, "{heard}");
         assert_eq!(speaker.played.lock().unwrap().len(), 2400);
     }
 
@@ -805,7 +823,7 @@ mod tests {
         drop(call);
         let heard = model.heard.lock().unwrap();
         assert_eq!(heard.len(), 1);
-        assert!(heard[0] >= SAMPLE_RATE * 224 / 100 + PAUSE, "{heard:?}");
+        assert!(heard[0] >= SAMPLE_RATE * 224 / 100 + TAIL, "{heard:?}");
     }
 
     #[test]
@@ -895,10 +913,7 @@ mod tests {
         assert_eq!(*speaker.stops.lock().unwrap(), 1);
         let heard = model.heard.lock().unwrap().clone();
         assert_eq!(heard.len(), 2, "{heard:?}");
-        assert!(
-            heard[1] >= SAMPLE_RATE * 26 / 10 + AFTER_CUT_IN,
-            "{heard:?}"
-        );
+        assert!(heard[1] >= SAMPLE_RATE * 26 / 10 + TAIL, "{heard:?}");
         drop(call);
     }
 

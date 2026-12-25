@@ -169,10 +169,6 @@ export function photosToExcel(adapter: Adapter): (files?: File[]) => void {
   picker.accept = "image/png,image/jpeg,image/webp,image/heic,image/heif";
   intro.append(element("p", "Up to 12 upright photos. Processed locally, outside chat.", "meta"),
     choose, picker);
-  const credits = element("details", "", "photo-credits");
-  credits.append(element("summary", "OCR credits"), element("p",
-    "Original Ocrs models by Robert Knight · huggingface.co/robertknight/ocrs · CC BY-SA 4.0 · creativecommons.org/licenses/by-sa/4.0/"));
-  intro.append(credits);
   const status = element("p", "", "photo-status meta");
   status.setAttribute("role", "status");
   const skipped = element("p", "", "photo-status meta");

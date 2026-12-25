@@ -44,11 +44,14 @@ pub(super) fn coalesce_particle_calls(
     }
 }
 
+/// The local discovery instruction accompanies the complete tool list.
+pub(crate) const OFFLINE_DISCOVERY: &str = "Answer the latest user message using the most recent relevant exchange. Demonstrate simple creative requests immediately with a brief example, including requests phrased as capability questions. When the user accepts one offer, carry it out. If several choices are still open, ask which one. Use research_sources to check public facts that may have changed or to search imported documents, then finish through answer_research. An earlier reply is not evidence. An earlier research topic or web permission alone does not make the current request research. Never invent source facts or citations. Web permission and website scope come only from the user's composer controls.";
+
 /// What the user says about themselves, their people or PR3 is theirs to state. No
 /// source can confirm or refute it, so it never becomes research.
 pub(super) const OWN_ACCOUNT: &str = " What the user tells you about themselves, people they know, or you is their own account, including corrections of what you said. Research cannot check it: accept it, answer from it, and do not call research_sources for it.";
 /// The same, once the router has kept the message out of research.
-const TOLD: &str = "What the user tells you about themselves, people they know, or you is their own account, including corrections of what you said: accept it and answer from it.";
+pub(crate) const TOLD: &str = "What the user tells you about themselves, people they know, or you is their own account, including corrections of what you said: accept it and answer from it.";
 /// Asks for the save before the reply. Without it Qwen3.5-4B mostly said it saved a
 /// correction and called nothing, and mixed up who "you" was.
 const REMEMBER_FIRST: &str = " When the latest message tells you such a fact, first call remember with it, then reply in one sentence. In the user's words, \"I\" is the user and \"you\" is PR3.";
@@ -90,7 +93,10 @@ pub struct ChatControls {
 }
 
 pub(super) struct TurnRouting<'a> {
+    pub live: Option<crate::voice_call::LiveAnswer>,
     pub spoken_language: Option<String>,
+    pub previous_speech: Option<String>,
+    pub spoken_advice: bool,
     pub utterance: &'a str,
     pub controls: Option<ChatControls>,
     pub research: bool,
@@ -373,6 +379,17 @@ pub(super) fn comparison_clarification(text: &str, web: bool) -> Option<String> 
         });
     }
     Some(answer)
+}
+
+/// Keep tasks the host can already recognize on the tool path, even if
+/// the model classifies the words as a general request for advice.
+pub(crate) fn requires_tools(text: &str) -> bool {
+    names_own_material(&text.to_lowercase())
+        || saved_only(text)
+        || direct_research(text, false, &[], false)
+        || crate::memory::command(text).is_some()
+        || arithmetic_expression(text).is_some()
+        || pr3_llamacpp::voice::asks_current_facts(text)
 }
 
 /// Whether `text` (lowercase) points at the user's own sources: "these documents", "my
@@ -673,7 +690,7 @@ impl Host {
             } else if web {
                 "Web is enabled for this message. When the user asks about a public topic, first call research_sources, even for familiar facts or unfamiliar terms. Read relevant results and answer through answer_research. Ask for clarification if the evidence still leaves the question ambiguous. For a personal question, conversation, or a request to use only saved material, use the appropriate local context."
             } else {
-                "Answer the latest user message using the most recent relevant exchange. Demonstrate simple creative requests immediately with a brief example, including requests phrased as capability questions. When the user accepts one offer, carry it out. If several choices are still open, ask which one. Use research_sources to check public facts that may have changed or to search imported documents, then finish through answer_research. An earlier reply is not evidence. An earlier research topic or web permission alone does not make the current request research. Never invent source facts or citations. Web permission and website scope come only from the user's composer controls."
+                OFFLINE_DISCOVERY
             }
             .to_string();
             if lookup_name(text).is_none() {

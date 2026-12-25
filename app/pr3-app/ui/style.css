@@ -1021,8 +1021,10 @@ body.ios::before {
 #call { display: grid; place-items: center; padding: 0; width: 40px; height: 40px; background: transparent; color: var(--muted); user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 #call svg { width: 20px; height: 20px; fill: currentColor; }
 
-/* A text-like button inside a sentence, such as "Read the licence". */
-button.link { padding: 0; background: transparent; color: var(--accent); font-weight: 600; text-decoration: underline; }
+#licences .item { width: 100%; align-items: flex-start; text-align: left; overflow-wrap: anywhere; }
+#licences button.item { background: transparent; color: var(--text); }
+#licences button.item:hover { background: var(--hover); }
+#licences button .meta { color: var(--accent); }
 .licence-dialog { width: min(640px, calc(100vw - 32px)); }
 .licence-dialog pre { max-height: min(60vh, 520px); overflow: auto; margin: 0 0 14px; white-space: pre-wrap; font-size: 12px; color: var(--muted); }
 
@@ -1146,7 +1148,6 @@ button.link { padding: 0; background: transparent; color: var(--accent); font-we
 .photo-heading { border-bottom: 1px solid var(--line); padding-bottom: 6px; }
 .photo-intro { margin: 26px auto 10px; max-width: 390px; text-align: center; }
 .photo-intro button { margin-top: 12px; min-height: 44px; }
-.photo-credits { margin-top: 18px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .photo-source { font-size: 14px; font-variant-numeric: tabular-nums; }
 #photos canvas { display: block; width: 100%; height: clamp(76px, 17vh, 150px);
   object-fit: contain; background: var(--bg); border-radius: 10px; }

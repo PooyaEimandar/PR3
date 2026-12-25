@@ -389,14 +389,23 @@ impl<'m> Session<'m> {
         // Process only what the context has not seen.
         let reused = self.reuse(&prompt.tokens);
         let to = prompt.tokens.len();
-        self.fill(
+        // A hang-up can arrive while the engine is still reading a lengthy
+        // prompt. Poll the same cancellation channel before each mobile batch.
+        let filled = self.fill(
             &mut batch,
             &prompt,
             reused..to,
             !tools.is_empty(),
-            n_ctx,
-            &mut || true,
+            if cfg!(target_os = "android") {
+                128
+            } else {
+                n_ctx
+            },
+            &mut || !stop.load(Ordering::Relaxed) && (!cfg!(target_os = "android") || on_text("")),
         )?;
+        if filled != to {
+            return Err(EngineError::Stopped);
+        }
         let evidence = prompt.evidence;
         let report_grammar = prompt.report_grammar;
         let grammar = grammar.or(report_grammar.as_deref());

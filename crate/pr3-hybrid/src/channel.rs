@@ -7,6 +7,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use pr3_protocol::{MAX_MESSAGE_BYTES, decode, encode};
 use serde::Serialize;
@@ -49,6 +50,34 @@ pub(crate) fn read_frame(mut reader: impl Read) -> io::Result<Vec<u8>> {
 
 fn invalid(why: impl ToString) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why.to_string())
+}
+
+/// Poll for Stop at the byte stream boundary. Retrying a whole frame after a
+/// timeout would discard a partial length, ciphertext or multi-frame message.
+struct Interruptible<R, F> {
+    reader: R,
+    cancelled: F,
+    idle: Duration,
+}
+
+impl<R: Read, F: Fn() -> bool> Read for Interruptible<R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let started = Instant::now();
+        loop {
+            if (self.cancelled)() {
+                // read_exact automatically retries ErrorKind::Interrupted.
+                return Err(io::Error::other("request cancelled"));
+            }
+            match self.reader.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) && started.elapsed() < self.idle => {}
+                result => return result,
+            }
+        }
+    }
 }
 
 /// An authenticated, encrypted connection. `send` and `recv` may run on different
@@ -100,9 +129,32 @@ impl Channel {
     /// The next message. Anything that fails to decrypt, arrives out of order or grows
     /// past the size limit ends the channel with an error.
     pub(crate) fn recv<T: DeserializeOwned>(&self) -> io::Result<T> {
+        self.recv_from(&self.stream)
+    }
+
+    /// Use the actual receive handle. On Windows shutdown from another
+    /// thread need not wake a pending blocking read.
+    pub(crate) fn answers(&self, interval: Duration) -> io::Result<()> {
+        self.stream.set_read_timeout(Some(interval))?;
+        self.stream.set_write_timeout(Some(interval))
+    }
+
+    pub(crate) fn recv_until<T: DeserializeOwned>(
+        &self,
+        idle: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<T> {
+        self.recv_from(Interruptible {
+            reader: &self.stream,
+            cancelled,
+            idle,
+        })
+    }
+
+    fn recv_from<T: DeserializeOwned>(&self, mut reader: impl Read) -> io::Result<T> {
         let mut message = Vec::new();
         loop {
-            let sealed = read_frame(&self.stream)?;
+            let sealed = read_frame(&mut reader)?;
             let mut plain = vec![0u8; sealed.len()];
             let n = self
                 .noise
@@ -125,8 +177,41 @@ impl Channel {
         }
     }
 
-    /// Ends the connection; a `recv` blocked on another thread returns an error.
+    /// Ends the connection.
     pub(crate) fn close(&self) {
         let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_frame_survives_both_kinds_of_socket_timeout() {
+        let bytes = [0, 0, 0, 3, 1, 2, 3];
+        let mut pieces = bytes.into_iter().flat_map(|byte| {
+            [
+                Err(io::ErrorKind::TimedOut.into()),
+                Err(io::ErrorKind::WouldBlock.into()),
+                Ok(byte),
+            ]
+        });
+        struct Split<I>(I);
+        impl<I: Iterator<Item = io::Result<u8>>> Read for Split<I> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let Some(next) = self.0.next() else {
+                    return Ok(0);
+                };
+                buf[0] = next?;
+                Ok(1)
+            }
+        }
+        let reader = Interruptible {
+            reader: Split(&mut pieces),
+            cancelled: || false,
+            idle: Duration::from_secs(1),
+        };
+        assert_eq!(read_frame(reader).unwrap(), [1, 2, 3]);
     }
 }

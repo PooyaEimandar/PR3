@@ -10,6 +10,7 @@ use crate::host::{Backend, Generation};
 use crate::shaping::{Mode, chat, shape};
 
 mod effort;
+pub(crate) use effort::can_explain;
 
 pub struct LlamaBackend {
     engine: Engine,
@@ -151,12 +152,30 @@ impl Backend for LlamaBackend {
         } else {
             effort::Choice::default()
         };
+        if choice.direct {
+            // Keep the host-provided voice instructions, memory and conversation.
+            // Omit the discovery schemas and their routing hints for a plain
+            // explanation. A tool continuation never takes this path.
+            shaped.tools.clear();
+            shaped.mode = Mode::Settings(pr3_llamacpp::AnswerSettings {
+                max_new_tokens: Some(crate::voice_call::MAX_TOKENS),
+                ..Default::default()
+            });
+            shaped.messages.retain(|message| {
+                message.role != pr3_llamacpp::ChatRole::System
+                    || message.content.starts_with(crate::voice_call::SPOKEN_GUIDE)
+            });
+        }
         let out = if choice.reason {
             effort::focus(&mut shaped.messages);
             self.engine.answer_with_reasoning(
                 &shaped.messages,
                 &shaped.tools,
-                effort::MAX_THINKING,
+                if effort::spoken(request) {
+                    effort::SPOKEN_THINKING
+                } else {
+                    effort::MAX_THINKING
+                },
                 on_token,
             )
         } else {
@@ -169,6 +188,9 @@ impl Backend for LlamaBackend {
             )
         }
         .map_err(|e| e.to_string())?;
+        if choice.direct && !out.tool_calls.is_empty() {
+            return Err("The spoken explanation unexpectedly requested an action.".into());
+        }
         let mut generation = self.generation(out);
         generation.info.prompt_tokens = generation
             .info

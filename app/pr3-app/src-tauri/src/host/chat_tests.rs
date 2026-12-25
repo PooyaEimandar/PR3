@@ -231,6 +231,9 @@ fn chat(host: &Host, text: &str, controls: ChatControls) -> (String, Vec<TurnEve
     let reply = actions
         .into_iter()
         .find_map(|a| {
+            if let Action::Failed { reason, .. } = &a {
+                panic!("chat failed: {reason}");
+            }
             if let Action::Reply { content, .. } = a {
                 Some(content)
             } else {
@@ -790,6 +793,116 @@ fn retry_web_control_can_revoke_but_cannot_upgrade_permission() {
 }
 
 #[test]
+fn automatic_spoken_lookup_reads_evidence_before_reporting_and_limits_repair() {
+    const QUESTION: &str = "How does a turbine work?";
+    const FACT: &str = "A turbine converts fluid energy into rotational motion.";
+    struct Turbine(bool);
+    impl pr3_tool::research::SearchWeb for Turbine {
+        fn search(&self, topic: &str) -> Result<Vec<pr3_tool::research::SearchHit>, String> {
+            assert_eq!(topic, QUESTION);
+            Ok((1..=4)
+                .map(|i| pr3_tool::research::SearchHit {
+                    url: format!("https://example.org/turbine/{i}"),
+                    title: "Turbines".into(),
+                    snippet: "Incorrect preview.".into(),
+                    published: None,
+                })
+                .collect())
+        }
+    }
+    impl pr3_tool::web::Fetch for Turbine {
+        fn fetch(&self, url: &str) -> Result<pr3_tool::web::Fetched, String> {
+            assert_eq!(url, "https://example.org/turbine/1");
+            Ok(pr3_tool::web::Fetched {
+                url: url.into(),
+                media_type: "text/plain".into(),
+                body: FACT.as_bytes().into(),
+            })
+        }
+    }
+    impl Backend for Turbine {
+        fn label(&self) -> String {
+            "Turbine".into()
+        }
+        fn supports_search_routing(&self) -> bool {
+            true
+        }
+        fn generate(
+            &self,
+            r: &InferenceRequest,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<Generation, String> {
+            if r.id == chat::ROUTE_REQUEST {
+                return Ok(Generation {
+                    content: "Intent: public knowledge".into(),
+                    ..Generation::default()
+                });
+            }
+            assert_eq!(r.tools.len(), 1);
+            assert_eq!(r.tools[0].name, ANSWER);
+            let saved = r
+                .messages
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(research_context::SAVED_EVIDENCE))
+                .unwrap();
+            let packet: Value = serde_json::from_str(&saved.content).unwrap();
+            let excerpt = &packet["sources"][0];
+            assert_eq!(excerpt["text"], FACT);
+            // Two different invalid quotations exercise the repair budget.
+            // An identical retry is already refused by the core's loop guard.
+            let quote = if self.0 {
+                FACT
+            } else if r
+                .messages
+                .iter()
+                .any(|m| m.role == Role::Tool && m.content.contains(ANSWER))
+            {
+                "Another invented claim."
+            } else {
+                "Incorrect preview."
+            };
+            Ok(Generation {
+                tool_calls: vec![ProposedToolCall {
+                    name: ANSWER.into(),
+                    arguments: json!({"findings":[{"citations":[{"source":excerpt["source"],"quote":quote}]}],"gaps":""}).to_string(),
+                }], ..Generation::default()
+            })
+        }
+    }
+    for valid in [true, false] {
+        let db = library();
+        let model = Arc::new(Turbine(valid));
+        let host = Host::new(
+            model.clone(),
+            pr3_tool::research::tools(db.clone(), Some(model.clone()), Some(model)),
+        )
+        .unwrap()
+        .with_tasks(db, 30)
+        .unwrap();
+        let (reply, events) = chat(
+            &host,
+            QUESTION,
+            ChatControls {
+                web: true,
+                spoken: true,
+                ..Default::default()
+            },
+        );
+        let count = |tool| {
+            events
+                .iter()
+                .filter(|e| matches!(e,TurnEvent::Tool{name,..} if name==tool))
+                .count()
+        };
+        assert_eq!(count(READ), 1, "{reply}");
+        assert_eq!(count(ANSWER), if valid { 1 } else { 2 }, "{reply}");
+        assert!(!reply.contains("Incorrect preview."));
+        assert!(!reply.contains("Another invented claim."));
+        assert_eq!(reply.contains(FACT), valid, "{reply}");
+    }
+}
+
+#[test]
 fn online_full_name_lookup_spends_one_model_round_on_a_single_matching_page() {
     struct Profile {
         question: &'static str,
@@ -1059,6 +1172,115 @@ fn persian_web_followup_searches_the_named_person_and_cites_a_web_page() {
     assert!(reply.contains("گویش") && !reply.contains("Gemini"));
     let (reply, _) = chat(&h, "اینترنت را جستجو کن", ChatControls::default());
     assert!(reply.contains("Web") && !reply.contains("regulatory"));
+}
+
+#[test]
+fn live_advice_uses_interrupted_question_and_skips_stale_task_context() {
+    struct LiveModel;
+    impl Backend for LiveModel {
+        fn label(&self) -> String {
+            "call".into()
+        }
+
+        fn generate(
+            &self,
+            req: &InferenceRequest,
+            emit: &mut dyn FnMut(&str),
+        ) -> Result<Generation, String> {
+            assert_eq!(req.id, crate::voice_call::REQUEST);
+            assert!(req.tools.is_empty());
+            assert_eq!(req.messages.len(), 2);
+            let question = &req.messages[1].content;
+            assert!(question.contains("Which material for the roof?"));
+            assert!(question.ends_with("It needs to be waterproof."));
+            assert!(!question.contains("straw") && !question.contains("cardboard"));
+            emit("Try ");
+            emit("slate.");
+            Ok(Generation {
+                content: "Try slate.".into(),
+                ..Default::default()
+            })
+        }
+    }
+    let host = crate::compose_host(Arc::new(LiveModel), Some(library()), None, 30, None).unwrap();
+    let utterance = "It needs to be waterproof.";
+    let session = {
+        let mut tasks = host.tasks().unwrap();
+        let (id, _) = tasks.begin("I want straw.", now());
+        tasks.end(id, Ok("I will remember straw.".into()), now());
+        tasks.begin(utterance, now()).0
+    };
+    let (tokens, chunks) = std::sync::mpsc::sync_channel(4);
+    let question = "Which material for the roof?".to_owned();
+    let live =
+        crate::voice_call::LiveAnswer::new(&[(question.clone(), "Use cardboard.".into())], tokens);
+    let routing = chat::TurnRouting {
+        live: Some(live),
+        spoken_language: Some("en".into()),
+        previous_speech: Some(question),
+        utterance,
+        spoken_advice: true,
+        controls: Some(ChatControls {
+            spoken: true,
+            ..Default::default()
+        }),
+        research: false,
+        documents: None,
+    };
+    let actions = tauri::async_runtime::block_on(host.turn(session, routing, 0, |_| {})).unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Reply {content, ..} if content == "Try slate."))
+    );
+    assert_eq!(chunks.into_iter().collect::<Vec<_>>(), ["Try ", "slate."]);
+}
+
+#[test]
+#[ignore = "needs the mobile GGUF in model/"]
+fn phone_model_applies_spoken_constraints_to_the_previous_question() {
+    let config = crate::config::Config::built_in().unwrap();
+    let path = crate::llama::repo_models().join(&config.models[&config.model.mobile].file);
+    let model = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+    let h = crate::compose_host(Arc::new(model), Some(library()), None, 30, None).unwrap();
+    {
+        let mut tasks = h.tasks().unwrap();
+        let (id, _) = tasks.begin(
+            "What stack should I use for creating a neural network game engine?",
+            now(),
+        );
+        tasks.end(
+            id,
+            Ok("Start with PyTorch for flexible tensor operations.".into()),
+            now(),
+        );
+    }
+    let (answer, events) = chat(
+        &h,
+        "Wait, I want to use C++.",
+        ChatControls {
+            spoken: true,
+            ..Default::default()
+        },
+    );
+    eprintln!("Revised answer: {answer}");
+    let answer = answer.to_lowercase();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, TurnEvent::Tool { name, .. } if name == "remember"))
+    );
+    assert!(
+        answer.contains("c++")
+            && ["torch", "neural", "inference", "onnx", "engine", "tensor"]
+                .iter()
+                .any(|s| answer.contains(s)),
+        "{answer}"
+    );
+    assert!(
+        !answer.contains("remember") && !answer.contains("my record"),
+        "{answer}"
+    );
 }
 
 #[test]

@@ -207,6 +207,35 @@ impl Recognizer for PackRecognizer {
     }
 }
 
+/// Keep soft consonants after the last detected word. Only discard the rest
+/// of a pause if it stays below even the quiet-room speech threshold.
+pub(crate) const TAIL: usize = SAMPLE_RATE / 5;
+const QUIET_ROOM: f32 = 0.001;
+
+fn rms(frame: &[f32]) -> f32 {
+    (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt()
+}
+
+pub(crate) fn silent(frame: &[f32]) -> bool {
+    rms(frame) <= QUIET_ROOM
+}
+
+/// Raise low microphone levels only after speech has been detected. Keep
+/// headroom for a change of distance. Never amplify the detection signal.
+pub(crate) fn level_speech(samples: &mut [f32], ceiling: f32) -> f32 {
+    let peak = samples.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+    let gain = (0.25 / peak.max(QUIET_ROOM)).clamp(1.0, ceiling);
+    if gain > 1.0 {
+        for sample in samples {
+            *sample *= gain;
+        }
+    }
+    gain
+}
+
+/// Limit quiet microphone gain to 24 dB.
+pub(crate) const MAX_GAIN: f32 = 16.0;
+
 /// Tells speech from quiet by loudness against the room's own noise, which it follows
 /// down at once and up slowly.
 pub(crate) struct Gate {
@@ -231,12 +260,11 @@ impl Gate {
     /// call microphone can hear speech as quietly as -58 dBFS. During playback
     /// use the stricter threshold so residual echo cannot interrupt a reply.
     pub(crate) fn call_voiced(&mut self, frame: &[f32], playing: bool) -> bool {
-        let quietest = if playing { Self::QUIETEST } else { 0.001 };
+        let quietest = if playing { Self::QUIETEST } else { QUIET_ROOM };
         if frame.is_empty() {
             return false;
         }
-        let power = frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32;
-        let loudness = power.sqrt();
+        let loudness = rms(frame);
         self.floor = if loudness < self.floor {
             loudness.max(1e-4)
         } else {
@@ -280,11 +308,24 @@ impl Stretch {
         self.voiced_samples >= SAMPLE_RATE / 10
     }
 
-    fn finish(self, transcribe: &Transcribe, done: &mut String) -> Result<(), SpeechError> {
+    fn recognition_len(&self) -> usize {
+        let after = self.audio.len() - self.quiet.min(self.audio.len());
+        let keep = (after + TAIL).min(self.audio.len());
+        if self.audio[keep..].chunks(FRAME).all(silent) {
+            keep
+        } else {
+            self.audio.len()
+        }
+    }
+
+    fn finish(mut self, transcribe: &Transcribe, done: &mut String) -> Result<(), SpeechError> {
         if self.has_speech() {
-            let text = if self.transcribed == self.audio.len() {
+            let len = self.recognition_len();
+            let text = if self.transcribed >= len {
                 self.partial
             } else {
+                self.audio.truncate(len);
+                level_speech(&mut self.audio, MAX_GAIN);
                 transcribe(self.audio)?
             };
             *done = joined(done, text.trim());
@@ -354,8 +395,10 @@ fn listen(
             && Instant::now() >= next_partial
         {
             let started = Instant::now();
-            stretch.partial = transcribe(stretch.audio.clone())?.trim().to_string();
-            stretch.transcribed = stretch.audio.len();
+            let mut preview = stretch.audio[..stretch.recognition_len()].to_vec();
+            stretch.transcribed = preview.len();
+            level_speech(&mut preview, MAX_GAIN);
+            stretch.partial = transcribe(preview)?.trim().to_string();
             next_partial = Instant::now() + started.elapsed();
         }
         if capture.command.load(Ordering::SeqCst) != RUN {
@@ -591,6 +634,36 @@ mod tests {
         preview.finish(&measuring(&calls), &mut text).unwrap();
         assert_eq!(text, "already heard");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_padded_preview_only_needs_repeating_if_there_is_more_signal() {
+        let mut stretch = Stretch::default();
+        stretch.push(&tone(0.8), true);
+        stretch.push(&quiet(0.2), false);
+        stretch.transcribed = stretch.audio.len();
+        stretch.partial = "complete".into();
+        stretch.push(&quiet(0.4), false);
+        assert_eq!(stretch.recognition_len(), stretch.transcribed);
+        let mut other = Stretch::default();
+        other.push(&tone(0.8), true);
+        other.push(&quiet(0.4), false);
+        other.push(&tone(0.02), false);
+        assert_eq!(other.recognition_len(), other.audio.len());
+        let mut text = String::new();
+        let transcribe: Transcribe = Arc::new(|_| panic!("duplicate inference"));
+        stretch.finish(&transcribe, &mut text).unwrap();
+        assert_eq!(text, "complete");
+    }
+
+    #[test]
+    fn quiet_speech_gets_bounded_gain_that_falls_when_the_speaker_moves_closer() {
+        let mut soft = [0.003, -0.004];
+        let gain = level_speech(&mut soft, MAX_GAIN);
+        assert!(soft[0] > 0.003 && soft[1] < -0.004 && gain <= MAX_GAIN);
+        let mut loud = [0.8, -0.95];
+        assert_eq!(level_speech(&mut loud, gain), 1.);
+        assert_eq!(loud, [0.8, -0.95]);
     }
 
     #[test]

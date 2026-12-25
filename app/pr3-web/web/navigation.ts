@@ -1,4 +1,6 @@
 import { byId } from "./elements.ts";
+import { renderLicences } from "./licences.ts";
+renderLicences(byId("licences"), "browser");
 const settings = byId("settings");
 const history = byId("tasks");
 const log = byId("log");

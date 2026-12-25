@@ -465,7 +465,10 @@ impl Loaded {
             }
         }
         let gap = best.0 - second.0;
-        Ok((best.1, (gap <= 1.0).then_some((second.1, gap))))
+        Ok((
+            best.1,
+            (gap <= crate::audio::CLOSE_MARGIN).then_some((second.1, gap)),
+        ))
     }
 
     /// One frame of speech from `hidden`, the state after the last one.

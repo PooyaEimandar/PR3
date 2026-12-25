@@ -25,10 +25,20 @@ pub(super) fn restrict_identity_repair(request: &mut InferenceRequest) -> Result
 }
 
 impl Host {
+    #[cfg(test)]
     pub(super) fn research_context(
         &self,
         request: &mut InferenceRequest,
         query: &str,
+    ) -> Result<Option<ProposedToolCall>, HostError> {
+        self.project_research(request, query, false)
+    }
+
+    pub(super) fn project_research(
+        &self,
+        request: &mut InferenceRequest,
+        query: &str,
+        spoken_lookup: bool,
     ) -> Result<Option<ProposedToolCall>, HostError> {
         let Some(last_user) = request.messages.iter().rposition(|m| m.role == Role::User) else {
             return Ok(None);
@@ -169,6 +179,18 @@ impl Host {
         let name = pr3_tool::research::lookup_name(question);
         let lookup = name.as_deref().filter(|_| web && scope.problem().is_none());
         let release = pr3_tool::research::release_question(question);
+        // Automatic conversational lookups can start with the provider's
+        // top eligible page. Preserve broader evidence selection for scoped
+        // questions, explicit research, identities and comparisons.
+        let brief = spoken_lookup
+            && web
+            && subject.is_none()
+            && name.is_none()
+            && !release
+            && scope.problem().is_none()
+            && scope.hosts().is_empty()
+            && !pr3_memory::retrieval::comparison_request(question)
+            && !chat::requires_tools(question);
         if !final_round
             && scope.problem().is_none()
             && run
@@ -244,7 +266,7 @@ impl Host {
         let report_round = final_round
             || lookup_read
             || (two_rounds_left && !sources.is_empty() && missing.is_empty());
-        if lookup_read && !final_round {
+        if (lookup_read || (brief && !sources.is_empty() && missing.is_empty())) && !final_round {
             request.tools.retain(|tool| tool.name == ANSWER);
         } else if report_round && !final_round {
             request.tools.retain(|tool| tool.name == ANSWER);
@@ -261,10 +283,17 @@ impl Host {
                     parameters[pr3_llamacpp::REQUIRED_READ_SCHEMA_KEY] = json!(true);
                     tool.parameters = parameters.to_string();
                 }
-                if discovery
-                    && lookup.is_some()
-                    && !named_candidates.is_empty()
-                    && let [source] = missing.as_slice()
+                if brief
+                    && discovery
+                    && let Some(source) = missing.first()
+                {
+                    return Ok(required_retrieval(request, READ, json!({"source": source})));
+                }
+                // A single explicitly requested link leaves no selection
+                // for the model. It still passes through the normal read tool.
+                if let [source] = missing.as_slice()
+                    && ((!discovery && pr3_tool::web::links(query).len() == 1)
+                        || (discovery && lookup.is_some() && !named_candidates.is_empty()))
                 {
                     return Ok(required_retrieval(request, READ, json!({"source": source})));
                 }
@@ -502,9 +531,10 @@ impl Host {
             .filter(|m| m.role == Role::User && m.content != query)
             .map(|m| m.content.as_str())
             .unwrap_or_default();
-        for count in (1..=4).rev() {
+        let (bytes, limit) = if brief { (650, 2) } else { (1200, 4) };
+        for count in (1..=limit).rev() {
             if let Some(content) =
-                pr3_llamacpp::saved_evidence_view(&packet, question, fallback, 1200, count)
+                pr3_llamacpp::saved_evidence_view(&packet, question, fallback, bytes, count)
                 && content.len() <= Config::default().max_tool_output_bytes
             {
                 let mut message = Message::new(Role::Tool, content, now());
@@ -1436,8 +1466,21 @@ mod tests {
             tools: specs.clone(),
             messages: vec![Message::new(Role::User, query.into(), Timestamp(1))],
         };
+        let mut single = request();
+        let link = "Quote https://public.example/b";
+        single.messages[0].content = link.into();
+        let read = host.research_context(&mut single, link).unwrap().unwrap();
+        assert_eq!(read.name, READ);
+        assert_eq!(
+            serde_json::from_str::<Value>(&read.arguments).unwrap(),
+            json!({"source":pr3_memory_sqlite::research::candidate_reference(1, &id)})
+        );
         let mut pending = request();
-        host.research_context(&mut pending, query).unwrap();
+        assert!(
+            host.research_context(&mut pending, query)
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             pending
                 .tools

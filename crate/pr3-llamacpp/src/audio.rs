@@ -72,6 +72,10 @@ const CONTEXT: u32 = 1024;
 /// more than anyone speaks, so a model stuck repeating itself stops.
 const TOKENS_PER_SECOND: usize = 10;
 
+pub(crate) fn transcript_budget(samples: usize) -> usize {
+    16 + TOKENS_PER_SECOND * samples.div_ceil(SAMPLE_RATE as usize)
+}
+
 /// What one stretch of audio said.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Transcript {
@@ -95,7 +99,7 @@ impl Alternatives {
             let text = token.strip_prefix(' ').or(first.then_some(token))?;
             (text.chars().count() >= 3 && text.chars().all(char::is_alphabetic)).then_some(text)
         }
-        if (0.0..=1.0).contains(&gap)
+        if (0.0..=CLOSE_MARGIN).contains(&gap)
             && let (Some(a), Some(b)) = (word(piece, offset == 0), word(second, offset == 0))
             && a.to_lowercase() != b.to_lowercase()
         {
@@ -122,7 +126,38 @@ impl Alternatives {
     }
 }
 
-type Readings = (Transcript, Option<String>);
+/// Uncertainty is measured at the decoder, before any chat model sees the
+/// text. A one-logit margin means the leading piece is at most e times as
+/// likely as the alternative. This is a relative score, not a probability
+/// that the word is correct.
+pub(crate) const CLOSE_MARGIN: f32 = 1.0;
+
+pub(crate) enum Alternative {
+    Word(String),
+    /// Byte positions in the trimmed transcript where a different decoding
+    /// was plausible but splicing in the next token could corrupt a word.
+    Recheck(Vec<usize>),
+}
+
+type Readings = (Transcript, Option<Alternative>);
+
+pub(crate) fn term(text: &str) -> &str {
+    text.trim_end_matches(['.', ',', '?', '!', '،', '؟', '。', '！', '？'])
+}
+
+/// Ignore differences in casing, spaces and sentence punctuation. A token
+/// can be part of a UTF-8 character, so defer those decisions to a full read.
+fn meaningful_choice(first: &[u8], second: &[u8]) -> bool {
+    let normalize = |bytes: &[u8]| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .map(|s| term(s.trim()).to_lowercase())
+    };
+    match (normalize(first), normalize(second)) {
+        (Some(a), Some(b)) => a != b,
+        _ => first != second,
+    }
+}
 
 struct Job {
     alternatives: bool,
@@ -321,28 +356,30 @@ fn transcribe(
     let start = chunks
         .eval_chunks(mtmd, context, 0, 0, CONTEXT as i32, true)
         .map_err(|e| failed(&e))?;
-    let seconds = samples.len().div_ceil(SAMPLE_RATE as usize);
-    let most = (16 + TOKENS_PER_SECOND * seconds).min(CONTEXT as usize - prompt_tokens);
+    let most = transcript_budget(samples.len()).min(CONTEXT as usize - prompt_tokens);
     let vocab = model.vocab();
     let mut sampler = LlamaSampler::greedy();
     let mut batch = LlamaBatch::new(1, 1);
     let mut said = Vec::new();
     let mut candidates = Alternatives::default();
+    let mut uncertain = Vec::new();
     let mut text_start = None;
     let mut last = -1;
     for position in (start..).take(most) {
         let token = sampler.sample(context, last);
-        if vocab.is_eog(token) {
-            break;
-        }
-        let piece = vocab.token_to_piece(token, true, None);
-        if let Some(start) = text_start
-            && (said.len() == start || piece.starts_with(b" "))
-        {
+        let piece = if vocab.is_eog(token) {
+            Vec::new()
+        } else {
+            vocab.token_to_piece(token, true, None)
+        };
+        // A gap can occur inside a word or when deciding whether to stop.
+        // Inspect only the transcript, never the language marker or a
+        // dictation job that did not request alternatives.
+        if let Some(start) = text_start {
             let logits = context.logits_ith(last);
             let best = logits[token.0 as usize];
             let mut runner = None;
-            let mut score = best - 1.0;
+            let mut score = best - CLOSE_MARGIN;
             for (id, &value) in (0_i32..).zip(logits) {
                 if value > score && id != token.0 {
                     score = value;
@@ -350,13 +387,21 @@ fn transcribe(
                 }
             }
             if let Some(other) = runner {
-                candidates.consider(
-                    said.len() - start,
-                    &piece,
-                    &vocab.token_to_piece(other, true, None),
-                    best - score,
-                );
+                let second = if vocab.is_eog(other) {
+                    Vec::new()
+                } else {
+                    vocab.token_to_piece(other, true, None)
+                };
+                if meaningful_choice(&piece, &second) {
+                    let at = said.len() - start;
+                    uncertain
+                        .push(at + piece.iter().take_while(|b| b.is_ascii_whitespace()).count());
+                    candidates.consider(at, &piece, &second, best - score);
+                }
             }
+        }
+        if vocab.is_eog(token) {
+            break;
         }
         said.extend_from_slice(&piece);
         if alternatives && text_start.is_none() {
@@ -375,8 +420,17 @@ fn transcribe(
     }
     let other = text_start
         .and_then(|at| std::str::from_utf8(&said[at..]).ok())
-        .and_then(|raw| candidates.reading(raw))
-        .map(|text| text.trim().to_owned());
+        .and_then(|raw| {
+            if let Some(other) = candidates.reading(raw) {
+                return Some(Alternative::Word(other.trim().to_owned()));
+            }
+            let leading = raw.len() - raw.trim_start().len();
+            let len = term(raw.trim()).len();
+            for offset in &mut uncertain {
+                *offset = offset.saturating_sub(leading).min(len);
+            }
+            (!uncertain.is_empty()).then_some(Alternative::Recheck(uncertain))
+        });
     Ok((parse(&String::from_utf8_lossy(&said)), other))
 }
 
@@ -402,6 +456,29 @@ pub(crate) fn parse(said: &str) -> Transcript {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn acoustically_close_pieces_must_differ_in_meaningful_text() {
+        for (first, second) in [
+            (" Green", "green"),
+            ("?", "."),
+            ("!", ""),
+            (" ", ""),
+            ("é.", "É"),
+        ] {
+            assert!(!meaningful_choice(first.as_bytes(), second.as_bytes()));
+        }
+        for (first, second) in [
+            (".", "++"),
+            ("", "ing"),
+            ("ly", "ling"),
+            (" ports", " sports"),
+            ("茶", "車"),
+        ] {
+            assert!(meaningful_choice(first.as_bytes(), second.as_bytes()));
+        }
+        assert!(meaningful_choice(&[0xc3], &[0xe0]));
+    }
+
     #[test]
     fn only_close_complete_recognizer_words_can_change() {
         let mut candidates = super::Alternatives::default();

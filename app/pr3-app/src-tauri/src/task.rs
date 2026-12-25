@@ -303,6 +303,8 @@ enum Ending {
 pub struct Tasks {
     /// Held until a voice call has finished saving its final exchange.
     voice_call: Weak<()>,
+    /// Identifies a cancelled call turn that is still saving its result.
+    voice_turn: Weak<AtomicBool>,
     /// Oldest first.
     tasks: Vec<Task>,
     /// The task the conversation is on; a message continues it within `FOLLOW_UP_MS`.
@@ -1388,6 +1390,7 @@ impl Tasks {
         let (id, opened) = self.begin(text, at);
         // Interruption and hang-up reach the exact running turn, including
         // model generation, tool execution and pending approvals.
+        self.voice_turn = Arc::downgrade(&stop);
         if let Some(task) = self.get_mut(id) {
             task.cancel = stop;
         }
@@ -1395,7 +1398,19 @@ impl Tasks {
     }
 
     pub(crate) fn hold_call_thread(&mut self) -> Result<Arc<()>, String> {
-        self.idle()?;
+        // The writer can outlive its audio thread. Allow the next call to
+        // connect while that exact cancelled turn unwinds. begin_call_turn
+        // still requires full idle, and call writers serialize across calls.
+        let mut running = self.tasks.iter().filter(|task| task.running);
+        let draining = self.voice_call.strong_count() == 0
+            && running.next().is_some_and(|task| {
+                task.cancel.load(Ordering::Acquire)
+                    && self.voice_turn.ptr_eq(&Arc::downgrade(&task.cancel))
+            })
+            && running.next().is_none();
+        if !draining {
+            self.idle()?;
+        }
         let call = Arc::new(());
         self.voice_call = Arc::downgrade(&call);
         Ok(call)
@@ -2760,6 +2775,46 @@ mod tests {
         let (next, opened) = say(&mut tasks, "something else", at(2), "ok");
         assert_ne!(next, first);
         assert_eq!(opened.unwrap().previous, None);
+    }
+
+    #[test]
+    fn a_new_call_can_connect_while_the_last_cancelled_writer_finishes() {
+        let mut tasks = Tasks::default();
+        let first = tasks.hold_call_thread().unwrap();
+        let old = Arc::downgrade(&first);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (id, _) = tasks
+            .begin_call_turn(&old, stop.clone(), "Question", at(1))
+            .unwrap();
+        drop(first);
+        assert!(tasks.hold_call_thread().is_err());
+        stop.store(true, Ordering::Release);
+        let next = tasks.hold_call_thread().unwrap();
+        assert!(tasks.hold_call_thread().is_err());
+        let new = Arc::downgrade(&next);
+        assert!(
+            tasks
+                .begin_call_turn(&new, Arc::default(), "Too soon", at(2))
+                .is_err()
+        );
+        tasks.end(id, Err(STOPPED.into()), at(3));
+        assert!(
+            tasks
+                .begin_call_turn(&old, Arc::default(), "Late", at(4))
+                .is_err()
+        );
+        assert_eq!(
+            tasks
+                .begin_call_turn(&new, Arc::default(), "Again", at(5))
+                .unwrap()
+                .0,
+            id
+        );
+        tasks.end(id, Ok("Done".into()), at(6));
+        drop(next);
+        let (typed, _) = tasks.begin("Typed", at(7));
+        tasks.stop(typed).unwrap();
+        assert!(tasks.hold_call_thread().is_err());
     }
 
     #[test]

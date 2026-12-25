@@ -2,6 +2,7 @@
 // mirror what its commands send (src-tauri/src).
 import { isWorkbook, workbookQueue, type WorkbookAnswer } from "./workbook.ts";
 import { composerDraft } from "./composer.ts";
+import { renderLicences } from "./licences.ts";
 import { photosToExcel, photoQueue, photoCommand, isPhoto, type Grid } from "./photos.ts";
 import { announcer } from "./announce.ts";
 import { researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
@@ -461,7 +462,12 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
   const researchStep = researchSteps[t.name];
   if (researchStep) {
     // The checker's message is for the model, which repairs its step; traces keep it.
-    let text = t.success ? researchStep : "A research step didn't pass PR3's checks.";
+    const failed = {
+      research_sources: "Couldn't complete the source search.",
+      read_research_source: "Couldn't read this source.",
+      answer_research: "Couldn't verify the answer against the sources.",
+    };
+    let text = t.success ? researchStep : failed[t.name as keyof typeof failed];
     if (t.name === "research_sources" && t.success) {
       try {
         const result = JSON.parse(t.output);
@@ -2350,19 +2356,6 @@ callLanguage.addEventListener("change", () => remember("pr3.callLanguage", callL
 callVoice.addEventListener("change", () => remember("pr3.callVoice", callVoice.value));
 followFiles("call-model", () => callStatus, (p) => { callStatus = { ...callStatus!, ...p }; }, () => renderCalls(), () => void refreshCalls());
 
-const licenceDialog = find("#licence-dialog", HTMLDialogElement);
-find("#calls-licence", HTMLButtonElement).addEventListener("click", async () => {
-  const text = find("#licence-text", HTMLPreElement);
-  if (!text.textContent) {
-    try {
-      text.textContent = await (await fetch("lfm-open-license.txt")).text();
-    } catch (err) {
-      text.textContent = `The licence could not be shown: ${String(err)}`;
-    }
-  }
-  licenceDialog.showModal();
-});
-
 // The call screen, and the call under way.
 const callScreen = find("#call-screen", HTMLElement);
 const callTime = find("#call-time", HTMLParagraphElement);
@@ -3271,7 +3264,7 @@ for (const option of themes) option.addEventListener("change", () => {
   applyTheme();
   syncNativeTheme();
 });
-const TABS = ["theme", "models", "voice", "memory", "devices", "documents", "web", "storage"] as const;
+const TABS = ["theme", "models", "voice", "memory", "devices", "documents", "web", "storage", "licences"] as const;
 type Tab = (typeof TABS)[number];
 const isTab = (name: string | null | undefined): name is Tab => TABS.some((t) => t === name);
 const panes: Record<Tab, HTMLElement> = {
@@ -3283,7 +3276,9 @@ const panes: Record<Tab, HTMLElement> = {
   web: webPane,
   documents: documentsPane,
   storage: find("#storage", HTMLElement),
+  licences: find("#licences", HTMLElement),
 };
+renderLicences(panes.licences, "native");
 let tab: Tab | null = null;
 
 function showing(name: Tab): boolean {

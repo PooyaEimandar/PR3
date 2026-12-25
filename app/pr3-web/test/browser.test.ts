@@ -91,6 +91,20 @@ async function openModels(page: Page) {
     await page.getByRole("button", { name: "Models", exact: true }).click();
 }
 
+test("Licences opens bundled texts and photo credits inside Settings", async t => {
+    const page = await open(t);
+    await page.locator("#settings-button").click();
+    await page.locator("[data-tab=licences]").click();
+    assert.match(await page.locator("#licences").innerText(), /Robert Knight.*CC BY-SA 4.0/s);
+    for (const [name, expected] of [["PR3", "Grant of Copyright License"], ["wllama", "Permission is hereby granted"]] as const) {
+        await page.locator("#licences button").filter({ hasText: name }).click();
+        await page.locator("#licence-dialog pre").filter({ hasText: expected }).waitFor();
+        await page.locator("#licence-dialog button").click();
+    }
+    await page.locator("#settings-back").click();
+    assert.ok(await page.locator("#settings-home").isVisible());
+});
+
 test("chat drafts grow, scroll at the limit, shrink and respect mobile Return", async t => {
     const page = await browser.newPage({ viewport: { width: 360, height: 450 }, hasTouch: true });
     t.after(() => page.close());

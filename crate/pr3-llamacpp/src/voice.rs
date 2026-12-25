@@ -794,6 +794,84 @@ const QUIETEST_TURN: usize = HEARD_RATE as usize / 10;
 const FRAME: usize = HEARD_RATE as usize / 50;
 const SPEECH_LEVEL: f32 = 0.001;
 
+/// Align independent transcripts around one disputed term. Preserve the
+/// primary transcript's formatting. Reject insertions, deletions and
+/// unrelated rewrites. A term may have been split into two spoken words.
+pub fn reading_change<'a>(
+    heard: &str,
+    other: &'a str,
+) -> Option<(std::ops::Range<usize>, &'a str)> {
+    fn terms(text: &str) -> Vec<std::ops::Range<usize>> {
+        let mut next = 0;
+        text.split_whitespace()
+            .map(|raw| {
+                let tail = &text[next..];
+                let start = text.len() - tail.trim_start().len();
+                next = start + raw.len();
+                let word = crate::audio::term(raw);
+                start..start + word.len()
+            })
+            .collect()
+    }
+    let a = terms(heard);
+    let b = terms(other);
+    let same = |(left, right): &(&std::ops::Range<usize>, &std::ops::Range<usize>)| {
+        heard[(*left).clone()].to_lowercase() == other[(*right).clone()].to_lowercase()
+    };
+    let start = a.iter().zip(&b).take_while(same).count();
+    let end = a[start..]
+        .iter()
+        .rev()
+        .zip(b[start..].iter().rev())
+        .take_while(same)
+        .count();
+    let a = &a[start..a.len() - end];
+    let b = &b[start..b.len() - end];
+    if !matches!((a.len(), b.len()), (1, 1) | (1, 2) | (2, 1)) {
+        return None;
+    }
+    let range = a.first()?.start..a.last()?.end;
+    let second = &other[b.first()?.start..b.last()?.end];
+    let first = &heard[range.clone()];
+    if !first.chars().any(char::is_alphabetic) || !second.chars().any(char::is_alphabetic) {
+        return None;
+    }
+    // A word split must not add an instruction or drop a qualification.
+    if a.len() != b.len() && plain(first) != plain(second) {
+        return None;
+    }
+    Some((range, second))
+}
+
+/// A runner-up token alone is weak evidence. Only ask the chat model to
+/// arbitrate when a separate reading of the audio backs the same alternative.
+/// Keep identifiers and symbols intact when comparing the recognizers.
+fn corroborated(candidate: &str, second: &str) -> bool {
+    candidate
+        .split_whitespace()
+        .map(crate::audio::term)
+        .map(str::to_lowercase)
+        .eq(second
+            .split_whitespace()
+            .map(crate::audio::term)
+            .map(str::to_lowercase))
+}
+
+/// Replaying the audio is useful only if the recognizers actually disagree
+/// where the pack was unsure. Never copy a change elsewhere in the sentence.
+fn rechecked(heard: &str, second: &str, uncertain: &[usize]) -> Option<String> {
+    let (range, replacement) = reading_change(heard, second)?;
+    if !uncertain
+        .iter()
+        .any(|at| (range.start..=range.end).contains(at))
+    {
+        return None;
+    }
+    let mut result = heard.to_owned();
+    result.replace_range(range, replacement);
+    Some(result)
+}
+
 /// The samples of `audio` in frames loud enough to be speech.
 fn voiced(audio: &[f32]) -> usize {
     audio
@@ -841,6 +919,8 @@ struct Conversation {
     /// Seconds of speech a character of text made, as last measured: how long a
     /// sentence will be, before its speech is made.
     spoken_per_char: Option<f64>,
+    /// Wall time includes prompt processing and delivery overhead.
+    last_speech_rate: Option<f64>,
 }
 
 fn run(
@@ -919,6 +999,7 @@ fn run(
         exchanges: Vec::new(),
         facts_last: false,
         spoken_per_char: None,
+        last_speech_rate: None,
     };
     let speed = talk.warm_up();
     talk.recognizer = config.recognizer;
@@ -969,7 +1050,7 @@ impl Conversation {
     fn warm_up(&mut self) -> f64 {
         let stop = AtomicBool::new(false);
         let _ = self.hear(&[0.0; HEARD_RATE as usize / 2]);
-        let _ = self.transcribe();
+        let _ = self.transcribe(&stop);
         let opening = format!("{BEGIN}{USER}Hi{END}{ASSISTANT}");
         if !self.hosted && self.write(ffi::TALK, 0, &opening, true).is_ok() {
             let _ = self.llama.pick_text();
@@ -1109,7 +1190,7 @@ impl Conversation {
 
     /// What the user said in the turn just heard, as text; the turn's sequence is
     /// emptied.
-    fn transcribe(&mut self) -> Result<(String, Option<String>), EngineError> {
+    fn transcribe(&mut self, stop: &AtomicBool) -> Result<(String, Option<String>), EngineError> {
         if !self.recording.is_empty() {
             let audio = std::mem::take(&mut self.recording);
             if let Some(recognizer) = &self.recognizer
@@ -1117,11 +1198,53 @@ impl Conversation {
                     recognizer.readings(audio.clone(), self.writer.is_some())
                 && transcript.text.chars().any(char::is_alphanumeric)
             {
-                return Ok((transcript.text, other));
+                use crate::audio::Alternative;
+                let alternative = match other {
+                    Some(Alternative::Word(word)) => self
+                        .second_reading(&audio, stop)
+                        .filter(|second| corroborated(&word, second))
+                        .map(|_| word),
+                    Some(Alternative::Recheck(positions)) => self
+                        .second_reading(&audio, stop)
+                        .and_then(|second| rechecked(&transcript.text, &second, &positions)),
+                    None => None,
+                };
+                return Ok((transcript.text, alternative));
             }
             // An empty result or a model error shouldn't swallow a question.
             self.stream_audio(&audio)?;
         }
+        self.transcribe_stream(None)
+    }
+
+    fn second_reading(&mut self, audio: &[f32], stop: &AtomicBool) -> Option<String> {
+        // Never replay an entire long turn in a single uninterruptible decode.
+        let result = audio
+            .chunks(HEARD_RATE as usize)
+            .try_for_each(|chunk| {
+                if stop.load(Ordering::Acquire) {
+                    return Err(EngineError::Stopped);
+                }
+                self.stream_audio(chunk)
+            })
+            .and_then(|()| {
+                self.transcribe_stream(Some((stop, crate::audio::transcript_budget(audio.len()))))
+            });
+        match result {
+            Ok((second, _)) => Some(second),
+            Err(_) => {
+                // A failed verification must never poison the next turn.
+                self.turn = None;
+                self.llama.clear(ffi::HEARING);
+                None
+            }
+        }
+    }
+
+    fn transcribe_stream(
+        &mut self,
+        replay: Option<(&AtomicBool, usize)>,
+    ) -> Result<(String, Option<String>), EngineError> {
         let Some((stream, _)) = self.turn.as_mut() else {
             return Ok((String::new(), None));
         };
@@ -1133,13 +1256,18 @@ impl Conversation {
         at += self.write(ffi::HEARING, at, &format!("{END}{ASSISTANT}"), true)?;
         let mut candidates = crate::audio::Alternatives::default();
         let mut heard = Vec::new();
-        for _ in 0..LONGEST_HEARD {
+        for index in 0..LONGEST_HEARD {
+            if replay.is_some_and(|(stop, limit)| index >= limit || stop.load(Ordering::Acquire)) {
+                heard.clear();
+                break;
+            }
             let (token, other) = self.llama.pick_reading().map_err(failed)?;
             if self.llama.ends(token) {
                 break;
             }
             let piece = self.llama.piece(token);
-            if self.writer.is_some()
+            if replay.is_none()
+                && self.writer.is_some()
                 && let Some((id, gap)) = other
             {
                 candidates.consider(heard.len(), &piece, &self.llama.piece(id), gap);
@@ -1170,7 +1298,7 @@ impl Conversation {
             self.llama.clear(ffi::HEARING);
             (String::new(), None)
         } else {
-            self.transcribe()?
+            self.transcribe(stop)?
         };
         self.voiced = 0;
         let mut clarify = false;
@@ -1509,6 +1637,7 @@ impl Conversation {
         // ([`ahead_enough`]): played as it was made, slower than real time, a phone's
         // speaker ran dry mid-word and clicked.
         let expected = chars as f64 * self.spoken_per_char.unwrap_or(SPOKEN_PER_CHAR);
+        let speech_start = Instant::now();
         let mut first_packet = None;
         let mut held: Vec<Vec<f32>> = Vec::new();
         let mut flowing = false;
@@ -1550,13 +1679,19 @@ impl Conversation {
                     // costs. Measure only the rate of subsequent PCM production.
                     let (started, first) =
                         *first_packet.get_or_insert_with(|| (Instant::now(), seconds));
-                    if seconds > first
-                        && ahead_enough(
+                    if (seconds == first
+                        && first_ready(
+                            self.last_speech_rate,
                             seconds,
-                            seconds - first,
-                            started.elapsed().as_secs_f64(),
-                            expected,
-                        )
+                            speech_start.elapsed().as_secs_f64(),
+                        ))
+                        || (seconds > first
+                            && ahead_enough(
+                                seconds,
+                                seconds - first,
+                                started.elapsed().as_secs_f64(),
+                                expected,
+                            ))
                     {
                         flowing = true;
                         held.drain(..).for_each(&mut *out);
@@ -1567,6 +1702,11 @@ impl Conversation {
                 break;
             }
         }
+        self.last_speech_rate = if said && made > 0 {
+            Some(made as f64 / f64::from(SPOKEN_RATE) / speech_start.elapsed().as_secs_f64())
+        } else {
+            None
+        };
         if said {
             held.drain(..).for_each(&mut *out);
             let per_char = made as f64 / f64::from(SPOKEN_RATE) / chars as f64;
@@ -1589,6 +1729,15 @@ const SPOKEN_PER_CHAR: f64 = 0.07;
 const LEAST_AHEAD: f64 = 0.1;
 /// How much longer than expected a sentence is taken to be, to spare.
 const LONGER: f64 = 1.25;
+
+/// Avoid waiting for a second packet only if both the preceding phrase
+/// and this one (including startup) beat playback with a safety margin.
+/// Recheck after every phrase so a busy or throttled phone still buffers.
+fn first_ready(previous: Option<f64>, seconds: f64, took: f64) -> bool {
+    seconds >= LEAST_AHEAD
+        && previous.is_some_and(|rate| rate >= LONGER)
+        && seconds >= took * LONGER
+}
 
 /// Whether `made` seconds buffered, with `produced` made in `took` seconds, are enough to
 /// start playing it, when it is `expected` seconds long: at the pace so far, the rest is
@@ -1682,7 +1831,7 @@ struct Sentences {
 /// A first clause this long, in words, is said on its own.
 const FIRST_CLAUSE: usize = 5;
 /// Bound how long both the writer and the speech model spend on the first audio.
-const FIRST_PHRASE: usize = 12;
+const FIRST_PHRASE: usize = 10;
 /// Past this many words a sentence is cut at the next space.
 const LONGEST_SENTENCE: usize = 30;
 
@@ -1783,6 +1932,75 @@ fn speakable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_independent_support_for_the_same_word_needs_a_model_vote() {
+        assert!(corroborated("Use the large box.", "Use the LARGE box!"));
+        assert!(corroborated("No, use Rust.", "no use  rust"));
+        for second in [
+            "Use the first box.",
+            "Use the large bin.",
+            "Use the box.",
+            "",
+        ] {
+            assert!(!corroborated("Use the large box.", second));
+        }
+        assert!(!corroborated("Try X++.", "Try X."));
+        assert!(!corroborated("Version 1.2", "Version 12"));
+    }
+
+    #[test]
+    fn independent_readings_can_only_dispute_the_low_confidence_term() {
+        for (first, again, weak, expected) in [
+            (
+                "Wait, I want to use C.",
+                "wait I want to use C++",
+                "C",
+                "Wait, I want to use C++.",
+            ),
+            ("Try Rust here.", "Try Trust here", "Ru", "Try Trust here."),
+            (
+                "Which café opens?",
+                "Which cafés opens",
+                "café",
+                "Which cafés opens?",
+            ),
+            (
+                "Use a part here.",
+                "Use apart here",
+                "a part",
+                "Use apart here.",
+            ),
+            (
+                "Which tool works?",
+                "Which tool work",
+                "tool work",
+                "Which tool work?",
+            ),
+        ] {
+            let at = first.find(weak).unwrap() + weak.len();
+            assert_eq!(rechecked(first, again, &[at]).as_deref(), Some(expected));
+        }
+        for second in [
+            "Use this option",
+            "Use THIS option!",
+            "Choose this option",
+            "Use the other option",
+            "Use this",
+            "Use this other option",
+            "Use this option now",
+        ] {
+            assert_eq!(
+                rechecked("Use this option.", second, &[11]),
+                None,
+                "{second}"
+            );
+        }
+        assert_eq!(
+            rechecked("Use this option.", "Use this function.", &[2]),
+            None
+        );
+    }
 
     #[test]
     fn every_spoken_language_has_one_tag_and_one_name() {
@@ -1901,6 +2119,15 @@ mod tests {
             "Weather today?"
         );
         assert_eq!(search_words(None, "Bitcoin?"), "Bitcoin?");
+    }
+
+    #[test]
+    fn the_first_packet_requires_both_recent_and_current_headroom() {
+        assert!(!first_ready(None, 0.16, 0.05));
+        assert!(!first_ready(Some(0.9), 0.16, 0.05));
+        assert!(!first_ready(Some(2.0), 0.16, 0.16));
+        assert!(!first_ready(Some(2.0), 0.04, 0.01));
+        assert!(first_ready(Some(2.0), 0.16, 0.07));
     }
 
     #[test]
