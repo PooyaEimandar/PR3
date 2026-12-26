@@ -28,6 +28,7 @@ Decisions and proposals:
 - [RFC-001](rfc/001-console-cognition-tiers.md): console cognition tiers (deferred).
 - [RFC-002](rfc/002-reading-web-pages.md): reading web pages the user links (first version built).
 - [RFC-003](rfc/003-research-findings.md): reusing research findings across tasks (built, for review).
+- [RFC-004](rfc/004-abilities.md): abilities the user adds to PR3: Programming, then Gaming, then Animation (proposed).
 - [Lineage](lineage.md): what PR3 kept, changed and dropped from an earlier plan for a pure AI OS.
 
 ## Section numbers

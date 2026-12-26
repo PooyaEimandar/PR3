@@ -231,6 +231,8 @@ struct Task {
     running: bool,
     cancel: Arc<AtomicBool>,
     save_failed: Cell<bool>,
+    /// The latest reply reached the model's length limit, so it stops part-way.
+    cut: bool,
     /// The consequential call a confirmation card waits on.
     waiting: Option<WaitingCall>,
     /// How its last turn ended.
@@ -400,6 +402,7 @@ impl Tasks {
                 running: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 save_failed: Cell::new(false),
+                cut: false,
                 waiting,
                 ending,
                 chat: chat
@@ -469,6 +472,7 @@ impl Tasks {
                     running: false,
                     cancel: Arc::new(AtomicBool::new(false)),
                     save_failed: Cell::new(false),
+                    cut: false,
                     waiting: None,
                     ending: Ending::Answered,
                     chat: Vec::new(),
@@ -497,6 +501,7 @@ impl Tasks {
             task.running = true;
             task.cancel = Arc::new(AtomicBool::new(false));
             task.save_failed.set(false);
+            task.cut = false;
             // A call left waiting by an earlier launch gives way to the new message.
             task.waiting = None;
             task.updated_at = now;
@@ -583,6 +588,7 @@ impl Tasks {
         task.running = true;
         task.cancel = Arc::new(AtomicBool::new(false));
         task.save_failed.set(false);
+        task.cut = false;
         Ok(call)
     }
 
@@ -633,6 +639,7 @@ impl Tasks {
             task.running = true;
             task.cancel = Arc::new(AtomicBool::new(false));
             task.save_failed.set(false);
+            task.cut = false;
             task.waiting = None;
             task.updated_at = now;
         }
@@ -939,7 +946,15 @@ impl Tasks {
         Some(TurnEvent::Result {
             text: self.result_line(id)?,
             response_ms: self.get(id).and_then(|task| response_ms(&task.chat)),
+            cut: self.get(id).is_some_and(|task| task.cut),
         })
+    }
+
+    /// The reply this turn is about to give stops at the model's length limit.
+    pub(crate) fn cut(&mut self, id: SessionId) {
+        if let Some(task) = self.get_mut(id) {
+            task.cut = true;
+        }
     }
 
     pub(crate) fn persistence_result(&self, id: SessionId) -> Result<(), String> {
@@ -1023,6 +1038,7 @@ impl Tasks {
             running: false,
             cancel: Arc::new(AtomicBool::new(false)),
             save_failed: Cell::new(false),
+            cut: std::mem::take(&mut from.cut),
             waiting: None,
             ending,
             chat,

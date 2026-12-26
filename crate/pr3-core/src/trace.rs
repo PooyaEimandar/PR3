@@ -75,6 +75,7 @@ enum Kind {
         calls: (usize, usize),
         prompt_tokens: u32,
         completion_tokens: u32,
+        truncated: bool,
     },
     GenerateFailed {
         model: Span,
@@ -112,6 +113,17 @@ impl Step {
             Kind::ToolCall { .. } => StepType::ToolCall,
             Kind::Respond { .. } => StepType::Respond,
         }
+    }
+}
+
+/// Why a generation ended, in the words model servers use.
+fn finish_reason(calls: (usize, usize), truncated: bool) -> &'static str {
+    if calls.0 != calls.1 {
+        "tool_calls"
+    } else if truncated {
+        "length"
+    } else {
+        "stop"
     }
 }
 
@@ -239,6 +251,7 @@ impl TraceBuilder {
             calls: (first, self.calls.len()),
             prompt_tokens: info.prompt_tokens,
             completion_tokens: info.completion_tokens,
+            truncated: info.truncated,
         };
         self.push(since, at, kind);
     }
@@ -274,6 +287,20 @@ impl TraceBuilder {
             result,
         };
         self.push(since, at, kind);
+    }
+
+    /// Follows two results of the last round that changed places in the history.
+    pub(crate) fn swap_results(&mut self, a: u64, b: u64) {
+        for step in self.steps.iter_mut().rev() {
+            let Kind::ToolCall { result, .. } = &mut step.kind else {
+                break;
+            };
+            if *result == a {
+                *result = b;
+            } else if *result == b {
+                *result = a;
+            }
+        }
     }
 
     /// Ends the trace; `result` is recorded cut to `result_max` bytes.
@@ -418,6 +445,7 @@ impl<'c> TraceView<'c> {
                     calls,
                     prompt_tokens,
                     completion_tokens,
+                    truncated,
                     ..
                 },
                 true,
@@ -427,11 +455,8 @@ impl<'c> TraceView<'c> {
                 push_u64(out, u64::from(completion_tokens));
                 out.push_str(",\"content\":");
                 push_json_str(out, s(content));
-                out.push_str(if calls.0 == calls.1 {
-                    ",\"finish_reason\":\"stop\""
-                } else {
-                    ",\"finish_reason\":\"tool_calls\""
-                });
+                out.push_str(",\"finish_reason\":");
+                push_json_str(out, finish_reason(calls, truncated));
                 out.push_str(",\"prompt_tokens\":");
                 push_u64(out, u64::from(prompt_tokens));
                 out.push_str(",\"tokens\":");
@@ -604,20 +629,16 @@ impl Serialize for Io<'_> {
                     calls,
                     prompt_tokens,
                     completion_tokens,
+                    truncated,
                     ..
                 },
                 true,
             ) => {
                 let total = u64::from(prompt_tokens) + u64::from(completion_tokens);
-                let finish_reason = if calls.0 == calls.1 {
-                    "stop"
-                } else {
-                    "tool_calls"
-                };
                 let mut m = s.serialize_map(Some(7))?;
                 m.serialize_entry("completion_tokens", &completion_tokens)?;
                 m.serialize_entry("content", t.s(content))?;
-                m.serialize_entry("finish_reason", finish_reason)?;
+                m.serialize_entry("finish_reason", finish_reason(calls, truncated))?;
                 m.serialize_entry("prompt_tokens", &prompt_tokens)?;
                 m.serialize_entry("tokens", &total)?;
                 m.serialize_entry("tool_calls", &Calls(t, calls))?;

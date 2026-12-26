@@ -95,7 +95,7 @@ CaMeL is a research system. PR3's contribution is to make the propose/dispose sp
 
 - structured intents with runtime-stamped envelopes, so the same core runs in apps, games, browsers and embedded hosts ([Sec. 4.2](architecture.md#42-rust-workspace-host-api-c-abi-and-protocol-client), [Sec. 4.6](architecture.md#46-structured-intent-and-execution-sequence));
 - approvals bound to the user's own devices - phone-side confirmation and vault-signed, one-use capabilities ([Sec. 6.3](deployment.md#63-private-hybrid-mobile--desktop), [Sec. 7.2](security.md#72-required-controls));
-- planned Kani checks for the policy core and a formal model of the handoff protocol ([Sec. 12](quality-gates.md#12-build-cicd--quality-gates));
+- Verus proofs of the approval and sync rules, with planned Kani checks around them and a formal model of the handoff protocol ([Sec. 12](quality-gates.md#12-build-cicd--quality-gates));
 - evaluation on the same suite, AgentDojo, so results compare directly with CaMeL's published numbers ([Sec. 8.1](benchmarks.md#81-equal-conditions-openjarvis-comparison)).
 
 ## 3. Guiding Engineering Principles

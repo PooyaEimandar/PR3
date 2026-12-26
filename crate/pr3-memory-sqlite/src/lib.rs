@@ -15,6 +15,7 @@ pub mod continuity;
 pub mod document_folders;
 pub mod documents;
 pub mod encryption;
+mod merge;
 pub mod research;
 mod task;
 

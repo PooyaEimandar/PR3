@@ -4,9 +4,9 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pr3_core::{GenerationInfo, InferenceRequest, ProposedToolCall};
-use pr3_llamacpp::{ChatOutput, Engine, EngineConfig, EngineError};
+use pr3_llamacpp::{ChatOutput, DeepWork, Engine, EngineConfig, EngineError, Progress};
 
-use crate::host::{Backend, Generation};
+use crate::host::{Backend, Generation, Phase};
 use crate::shaping::{Mode, chat, shape};
 
 mod effort;
@@ -14,6 +14,8 @@ pub(crate) use effort::can_explain;
 
 pub struct LlamaBackend {
     engine: Engine,
+    /// How deep work is answered, for a model that offers it.
+    deep: Option<DeepWork>,
     #[cfg(feature = "research-audit")]
     prompt_evidence: std::sync::Mutex<Vec<serde_json::Value>>,
     /// Dropped after `engine` (fields drop in order), whose drop frees the model, so
@@ -29,6 +31,15 @@ impl LlamaBackend {
     /// Drops `guard` only once the model's memory is free, after the engine.
     pub fn freeing(mut self, guard: impl Send + Sync + 'static) -> Self {
         self.freed = Some(Box::new(guard));
+        self
+    }
+
+    /// Offers deep work in a window of `n_ctx` tokens (`deep_context` in config/pr3.toml).
+    pub fn with_deep_work(mut self, n_ctx: Option<u32>) -> Self {
+        self.deep = n_ctx.map(|n_ctx| DeepWork {
+            n_ctx,
+            ..DeepWork::default()
+        });
         self
     }
 
@@ -78,6 +89,7 @@ impl LlamaBackend {
         };
         Ok(Self {
             engine: Engine::load(path, config)?,
+            deep: None,
             #[cfg(feature = "research-audit")]
             prompt_evidence: std::sync::Mutex::new(Vec::new()),
             freed: None,
@@ -203,6 +215,58 @@ impl Backend for LlamaBackend {
         Ok(generation)
     }
 
+    fn offers_deep_work(&self) -> bool {
+        self.deep.is_some()
+    }
+
+    /// Without the complexity check: the user has said that this one may take its time.
+    fn generate_deep(
+        &self,
+        request: &InferenceRequest,
+        on_token: &mut dyn FnMut(&str),
+        on_progress: &mut dyn FnMut(Phase, u32, Option<u32>),
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Generation, String> {
+        use std::sync::atomic::Ordering;
+        let shaped = shape(request);
+        let Some(deep) = self
+            .deep
+            .filter(|_| !matches!(shaped.mode, Mode::Grammar(_)))
+        else {
+            return self.generate_on_device(request, on_token, cancel);
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err(crate::task::STOPPED.into());
+        }
+        let out = self.engine.answer_deep(
+            &shaped.messages,
+            &shaped.tools,
+            &deep,
+            &mut |text| {
+                if !text.is_empty() && !cancel.load(Ordering::Acquire) {
+                    on_token(text);
+                }
+                !cancel.load(Ordering::Acquire)
+            },
+            &mut |progress| match progress {
+                Progress::Reading { tokens, of } => on_progress(Phase::Reading, tokens, Some(of)),
+                Progress::Thinking { tokens, of } => {
+                    on_progress(Phase::Thinking, tokens, Some(of));
+                }
+                Progress::Writing { tokens } => on_progress(Phase::Writing, tokens, None),
+            },
+        );
+        if cancel.load(Ordering::Acquire) {
+            return Err(crate::task::STOPPED.into());
+        }
+        out.map(|out| self.generation(out))
+            .map_err(|e| e.to_string())
+    }
+
+    fn end_deep_work(&self) {
+        self.engine.rest();
+    }
+
     fn read_ahead(&self, request: &InferenceRequest, opening: &str) -> Box<dyn FnOnce() + Send> {
         let (messages, tools) = chat(request);
         let reading = self.engine.read_ahead(&messages, &tools, opening);
@@ -239,6 +303,7 @@ impl LlamaBackend {
                 engine: "llama.cpp".to_string(),
                 prompt_tokens: out.prompt_tokens,
                 completion_tokens: out.completion_tokens,
+                truncated: out.truncated,
             },
         }
     }
@@ -314,6 +379,7 @@ mod tests {
                 | TurnEvent::Started { .. }
                 | TurnEvent::NewTask
                 | TurnEvent::Progress { .. }
+                | TurnEvent::Step { .. }
                 | TurnEvent::Program { .. }
                 | TurnEvent::Summary { .. } => None,
             })
@@ -364,6 +430,98 @@ mod tests {
             tested > 0,
             "no selected model in {}",
             repo_models().display()
+        );
+    }
+
+    /// Deep work through the host with a real model: more tool rounds than an ordinary
+    /// turn has, its steps shown, and Stop taking effect while it reads, thinks and
+    /// writes. PR3_DEEP_MODEL=qwen3.5-2b picks another model of config/pr3.toml.
+    /// Opt-in because it needs the model:
+    /// cargo test -p pr3-app --lib real_model_works_deep -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs the selected model in model/"]
+    fn real_model_works_deep() {
+        use crate::host::Phase;
+        use crate::host::chat::ChatControls;
+        let config = Config::built_in().unwrap();
+        let id = std::env::var("PR3_DEEP_MODEL").unwrap_or(config.model.desktop.clone());
+        let model = test_backend(&repo_models().join(&config.models[&id].file))
+            .with_deep_work(config.models[&id].deep_context.or(Some(16_384)));
+        let store = pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap();
+        let host = Host::new(Arc::new(model), pr3_tool::builtin())
+            .unwrap()
+            .with_tasks(Arc::new(Mutex::new(store)), 30)
+            .unwrap();
+        let host = Arc::new(host);
+        let ask = |text: String, stop_in: Option<Phase>| {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let (sink, control) = (Arc::clone(&events), Arc::clone(&host));
+            let mut task = 0;
+            let stopped = Arc::new(Mutex::new(None));
+            let asked_to = Arc::clone(&stopped);
+            let controls = ChatControls {
+                deep: true,
+                ..ChatControls::default()
+            };
+            let result =
+                tauri::async_runtime::block_on(host.send_chat(text, controls, 0, move |e| {
+                    match &e {
+                        TurnEvent::Started { task: id } => task = *id,
+                        TurnEvent::Step { phase, .. } if Some(*phase) == stop_in => {
+                            let mut stopped = asked_to.lock().unwrap();
+                            if stopped.is_none() {
+                                *stopped = Some(std::time::Instant::now());
+                                control.stop_task(pr3_core::SessionId(task)).unwrap();
+                            }
+                        }
+                        _ => {}
+                    }
+                    sink.lock().unwrap().push(e);
+                }));
+            let waited = stopped.lock().unwrap().map(|at| at.elapsed());
+            let events = events.lock().unwrap().clone();
+            (result, events, waited)
+        };
+
+        let page: String = (1..=600)
+            .map(|n| format!("Shelf {n} holds {} jars. ", n * 7 % 90))
+            .collect();
+        for phase in [Phase::Reading, Phase::Thinking, Phase::Writing] {
+            let text = format!("{page}\nWrite a long story about shelf 11.");
+            let (result, _, waited) = ask(text, Some(phase));
+            let waited = waited.expect("the phase came");
+            eprintln!("{id}: stopped while {phase:?} after {waited:.2?}");
+            assert!(
+                !matches!(result.as_deref(), Ok([Action::Reply { .. }])),
+                "{result:?}"
+            );
+            assert!(waited.as_secs() < 5, "{phase:?}: {waited:?}");
+        }
+
+        let (result, events, _) = ask(
+            "Use the calculator for one multiplication at a time, each on the result of the \
+             one before: start with 3, then multiply by 7, by 11, by 13, by 17, by 19 and by \
+             23. What do you get?"
+                .into(),
+            None,
+        );
+        let steps = events.iter().filter_map(|e| match e {
+            TurnEvent::Step { step, .. } => Some(*step),
+            _ => None,
+        });
+        let steps = steps.max().unwrap_or(0);
+        eprintln!("{id}: {steps} steps, {result:?}");
+        let Ok([Action::Reply { content, .. }]) = result.as_deref() else {
+            panic!("{result:?}");
+        };
+        assert!(
+            content.replace([',', ' '], "").contains("22309287"),
+            "{content}"
+        );
+        assert!(
+            steps >= 2,
+            "it used the calculator: {:?}",
+            tool_names(&events)
         );
     }
 

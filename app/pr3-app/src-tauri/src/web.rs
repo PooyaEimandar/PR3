@@ -304,8 +304,8 @@ impl Resolver for PublicOnly {
 }
 
 /// Whether `ip` is on the public internet: not loopback, private, shared, link-local
-/// (with the cloud metadata address), unique-local, multicast, reserved or for
-/// documentation, in IPv4 or in the IPv6 forms that carry an IPv4 address.
+/// (with the cloud metadata address), site-local, unique-local, multicast, reserved or
+/// for documentation, in IPv4 or in the IPv6 forms that carry an IPv4 address.
 fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => public_v4(v4),
@@ -352,6 +352,10 @@ fn public_v6(ip: Ipv6Addr) -> bool {
         || ip.is_multicast()
         || (s[0] & 0xfe00) == 0xfc00
         || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        // 64:ff9b:1::/48 is a network's own NAT64: where it puts the IPv4 address, and
+        // so whether that one is private, is up to the network.
+        || s[..3] == [0x64, 0xff9b, 1]
         || (s[0] == 0x2001 && s[1] == 0x0db8)
         || s[..6] == [0, 0, 0, 0, 0, 0])
 }
@@ -406,6 +410,9 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:192.168.1.1",
             "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+            "64:ff9b:1:a00:0:100::",
+            "fec0::1",
             "2002:c0a8:101::1",
             "::127.0.0.1",
         ] {

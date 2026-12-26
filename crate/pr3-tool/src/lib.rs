@@ -109,6 +109,7 @@ impl Tool for Calculator {
                 .to_string(),
             parameters: r#"{"type":"object","properties":{"expression":{"type":"string","description":"Arithmetic using + - * / % ^ and parentheses, e.g. 12*(3+4)"}},"required":["expression"]}"#.to_string(),
             requires_confirmation: false,
+            read_only: true,
             untrusted_output: false,
             required_capabilities: Vec::new(),
         }
@@ -152,6 +153,7 @@ impl Tool for ParticleSimulation {
             description: "Show an interactive particle simulation in chat. On success PR3 displays the returned scene with Play and Full screen controls. The seed selects three fixed orbital vortices. Set play to true only when asked to animate. The guest supplies starting conditions only. It does not compute forces, collisions or elapsed outcomes.".into(),
             parameters: r#"{"type":"object","properties":{"seed":{"type":"integer","description":"Scene seed from 0 to 65535 (default 42)"},"play":{"type":"boolean","description":"Start playback in the live chat card when requested"}}}"#.into(),
             requires_confirmation: false,
+            read_only: false,
             untrusted_output: false,
             required_capabilities: Vec::new(),
         }
@@ -174,6 +176,7 @@ impl Tool for Clock {
                 .to_string(),
             parameters: r#"{"type":"object","properties":{}}"#.to_string(),
             requires_confirmation: false,
+            read_only: true,
             untrusted_output: false,
             required_capabilities: Vec::new(),
         }

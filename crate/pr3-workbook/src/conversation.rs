@@ -340,6 +340,10 @@ impl Prompt {
         if !supported(&output.text, &self.evidence) {
             return Err("A workbook reference in the local reply could not be verified.".into());
         }
-        Ok(output.text.trim().into())
+        let mut reply = output.text.trim().to_owned();
+        if output.truncated {
+            reply.push('…');
+        }
+        Ok(reply)
     }
 }

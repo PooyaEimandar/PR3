@@ -1,5 +1,6 @@
 //! The policy decision (docs Sec. 4.6 steps 3–4, Sec. 9.1): deterministic rules over a
-//! validated intent and limits the user sets. A model never decides.
+//! validated intent and limits the user sets. A model never decides. The rules
+//! themselves are in [`super::rule`], where Verus proves them.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -7,6 +8,7 @@ use alloc::string::{String, ToString};
 use serde::{Deserialize, Serialize};
 
 use super::intent::Intent;
+use super::rule::{self, Facts, Ruling};
 
 /// Limits the user configures; never inferred from conversation (Sec. 9.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,33 +61,30 @@ pub struct Context {
 }
 
 pub fn decide(intent: &Intent, limits: &Limits, context: Context) -> Decision {
-    if !limits.enabled {
-        return Decision::Deny("consequential actions are switched off".to_string());
-    }
-    // One question at a time, so the user is never asked to approve in a hurry.
-    if context.awaiting_approval {
-        return Decision::Deny("another action is waiting for the user's approval".to_string());
-    }
-    if context.actions_last_day >= limits.max_per_day {
-        return Decision::Deny(format!(
+    let Intent::SendMail(mail) = intent;
+    let ruling = rule::rule_on(Facts {
+        enabled: limits.enabled,
+        awaiting_approval: context.awaiting_approval,
+        actions_last_day: context.actions_last_day,
+        max_per_day: limits.max_per_day,
+        recipients: mail.to.len(),
+        max_recipients: limits.max_recipients,
+    });
+    match ruling {
+        Ruling::SwitchedOff => Decision::Deny("consequential actions are switched off".to_string()),
+        Ruling::AnotherWaits => {
+            Decision::Deny("another action is waiting for the user's approval".to_string())
+        }
+        Ruling::DayIsFull => Decision::Deny(format!(
             "the limit of {} actions a day is reached",
             limits.max_per_day
-        ));
-    }
-    match intent {
-        Intent::SendMail(mail) => {
-            if mail.to.len() > limits.max_recipients {
-                return Decision::Deny(format!(
-                    "at most {} recipients per email",
-                    limits.max_recipients
-                ));
-            }
-            Decision::Confirm(if mail.to.len() > 1 {
-                Risk::High
-            } else {
-                Risk::Low
-            })
-        }
+        )),
+        Ruling::TooManyRecipients => Decision::Deny(format!(
+            "at most {} recipients per email",
+            limits.max_recipients
+        )),
+        Ruling::Ask { high_risk: true } => Decision::Confirm(Risk::High),
+        Ruling::Ask { high_risk: false } => Decision::Confirm(Risk::Low),
     }
 }
 

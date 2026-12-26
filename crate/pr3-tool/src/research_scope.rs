@@ -1,6 +1,7 @@
 //! Website scope comes only from the persisted, user-submitted research topic.
 //! Titles, snippets, model arguments and page instructions cannot change it.
 mod domains;
+mod official;
 use domains::{host_within, intersect_hosts, parse_hosts};
 use pr3_memory_sqlite::research::Evidence;
 use url::Url;
@@ -57,13 +58,7 @@ impl SourceScope {
                     problem: Some(problem),
                 },
             }
-        } else if lower
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|w| w == "official")
-            && lower
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|w| matches!(w, "only" | "exclusively"))
-        {
+        } else if official::sources_only(&lower) {
             Self { web_only:false, hosts: vec![], problem: Some("To limit research to official sources, choose their websites in the research dialog, or start a new task ending with Sources only: example.org. PR3 cannot verify official status from a search result's title or snippet.".into()) }
         } else {
             Self::default()
@@ -150,8 +145,17 @@ mod tests {
         ] {
             assert!(!scope.allows_url(url), "{url}");
         }
+        // The mark that ends the user's sentence is not part of the domain.
+        for value in ["example.org.", "example.net, example.org. ", "example.org!"] {
+            let scope = SourceScope::from_topic(&format!("Sources only: {value}"));
+            assert!(scope.allows_url("https://example.org/a"), "{value}");
+            assert!(!scope.allows_url("https://example.org./"), "{value}");
+        }
         for value in [
             "",
+            ".",
+            "example.org..",
+            "example.org., example.net",
             "*.example.org",
             "https://example.org",
             "127.0.0.1",
@@ -173,6 +177,16 @@ mod tests {
         assert!(!scope.allows_url("https://official.example.org/"));
         assert!(!SourceScope::from_topic("Compare plans").restricted());
         assert!(!SourceScope::from_topic("Compare only unofficial plans").restricted());
+    }
+    #[test]
+    fn a_question_about_something_official_leaves_the_chat_unrestricted() {
+        let scope = SourceScope::from_user(
+            "What is the only official language of Brazil?",
+            ["Who is the mayor of Lisbon?"],
+        );
+        assert!(!scope.restricted());
+        assert!(scope.allows_url("https://example.org/"));
+        assert!(scope.allows_documents());
     }
     #[test]
     fn saved_corrections_narrow_scope_and_cannot_widen_it_after_restart() {

@@ -1,6 +1,7 @@
 # Quality gates for every change (docs Sec. 12): the workspace built and tested on
 # macOS, Linux and Windows, the app's TypeScript type-checked, formatting, lints, the
-# no_std builds of the core crates, known-vulnerability checks, fuzzing and Miri.
+# no_std builds of the core crates, known-vulnerability checks, fuzzing, Miri and the
+# Verus proofs.
 # The app itself, for every platform, is built by app.yml.
 # Real-model tests need multi-gigabyte models and stay manual (cargo test -- --ignored).
 name: CI
@@ -45,6 +46,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Windows build prerequisites
         if: runner.os == 'Windows'
         uses: ./.github/actions/windows-build
@@ -131,6 +134,8 @@ jobs:
         working-directory: app/pr3-app
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
@@ -153,9 +158,11 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.22.2
       - run: cargo audit --deny warnings
 
   workflows:
@@ -164,6 +171,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24"
@@ -196,6 +205,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
@@ -215,6 +226,14 @@ jobs:
         run: python -m unittest discover -s bench/personal -p 'test_*.py'
       - name: Offline development suite inventory and failure accounting
         run: python -m unittest discover -s bench/offline -p 'test_*.py'
+      - name: Hard task suite checks and comparison
+        run: python -m unittest discover -s bench/hard -p 'test_*.py'
+      - name: Repair suite checks
+        run: python -m unittest discover -s bench/repair -p 'test_*.py'
+
+  verus:
+    # The approval and sync rules hold for every input. About a minute.
+    uses: ./.github/workflows/verus.yml
 
   miri:
     # Undefined behaviour in the core and the code it calls (docs Sec. 12), on the
@@ -225,6 +244,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Pinned nightly with Miri
         run: |
           nightly="$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml)"
@@ -242,13 +263,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Pinned nightly
         run: |
           nightly="$(sed -n 's/^channel = "\(.*\)"/\1/p' fuzz/rust-toolchain.toml)"
           rustup toolchain install "$nightly" --profile minimal
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
-          tool: cargo-fuzz
+          tool: cargo-fuzz@0.13.2
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fuzz

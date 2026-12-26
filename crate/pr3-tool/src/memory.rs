@@ -71,6 +71,7 @@ impl Tool for Remember {
                 .to_string(),
             parameters: r#"{"type":"object","properties":{"fact":{"type":"string","description":"One short sentence that stands on its own"},"about":{"type":"string","description":"Whose information it is: \"user\" (the default), \"PR3\" for facts about you, or the other person's name"},"days":{"type":"integer","description":"Only for a passing state, such as being tired today: how many days it stays true. Omit for lasting facts."}},"required":["fact"]}"#.to_string(),
             requires_confirmation: false,
+            read_only: false,
             untrusted_output: false,
             required_capabilities: Vec::new(),
         }
@@ -163,6 +164,7 @@ impl Tool for Recall {
                 .to_string(),
             parameters: r#"{"type":"object","properties":{"query":{"type":"string","description":"What to look for, such as \"name\" or \"favourite food\""}},"required":["query"]}"#.to_string(),
             requires_confirmation: false,
+            read_only: true,
             untrusted_output: false,
             required_capabilities: Vec::new(),
         }

@@ -349,16 +349,25 @@ impl SqliteMemory {
 
     /// Every stored task with its chat, oldest first.
     pub fn tasks(&self) -> Result<Vec<StoredTask>, MemoryError> {
+        self.load_tasks(None)
+    }
+
+    /// One stored task with its chat, without reading the others.
+    pub(crate) fn task(&self, id: i64) -> Result<Option<StoredTask>, MemoryError> {
+        Ok(self.load_tasks(Some(id))?.pop())
+    }
+
+    fn load_tasks(&self, only: Option<i64>) -> Result<Vec<StoredTask>, MemoryError> {
         let mut records = self
             .conn
             .prepare(
                 "SELECT id, title, parent, state, reason, waiting_tool, waiting_arguments,
                      waiting_until, updated_at, summary, summarized, inherited, resume_after_move
-                 FROM tasks ORDER BY id",
+                 FROM tasks WHERE ?1 IS NULL OR id = ?1 ORDER BY id",
             )
             .map_err(error)?;
         let records = records
-            .query_map([], |r| {
+            .query_map([only], |r| {
                 let steps = usize::try_from(r.get::<_, i64>(10)?).unwrap_or(0);
                 let summary = r
                     .get::<_, Option<String>>(9)?

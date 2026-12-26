@@ -15,6 +15,7 @@
 mod answer;
 mod evidence;
 mod fit;
+mod outline;
 mod output;
 mod prompt;
 mod report_grammar;
@@ -90,6 +91,8 @@ pub struct ChatOutput {
     /// Prompt tokens an earlier call had already processed, so this one skipped them.
     pub reused_tokens: u32,
     pub completion_tokens: u32,
+    /// The answer reached its length limit before the model ended it.
+    pub truncated: bool,
     /// Actual generations, including the separate answer pass after tool use.
     pub inference_passes: u32,
     /// First-pass cache accounting, separate from the aggregate cost above. For a
@@ -125,6 +128,10 @@ pub enum EngineError {
         n_ctx: u32,
     },
     Decode(String),
+    /// Not enough free memory for deep work's larger window.
+    NoRoom {
+        n_ctx: u32,
+    },
     /// The engine was stopped, for example because the app is quitting.
     Stopped,
 }
@@ -143,6 +150,11 @@ impl std::fmt::Display for EngineError {
                 "message too long for the model ({prompt_tokens} tokens; context is {n_ctx})"
             ),
             Self::Decode(e) => write!(f, "model failed while generating: {e}"),
+            Self::NoRoom { n_ctx } => write!(
+                f,
+                "not enough free memory for deep work ({n_ctx} tokens of context); close \
+                 other apps, or turn Deep work off"
+            ),
             Self::Stopped => write!(f, "the model was stopped"),
         }
     }

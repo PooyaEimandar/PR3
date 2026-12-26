@@ -223,8 +223,10 @@ fn serve(
                 } else {
                     chunk.to_vec()
                 };
-                let finish = if last {
+                let finish = if last && ids.last() == Some(&IM_END) {
                     json!({"type": "stop", "matched": IM_END})
+                } else if last {
+                    json!({"type": "length", "length": ids.len()})
                 } else {
                     Value::Null
                 };
@@ -377,6 +379,25 @@ fn a_special_or_unknown_token_ends_the_answer_and_never_reaches_it() {
         assert_eq!(out.text, "Yes.", "{stop}");
         assert_eq!(out.completion_tokens, 4);
         assert_eq!(out.reused_tokens, 3);
+    }
+}
+
+#[test]
+fn an_answer_that_reaches_the_length_limit_is_marked_as_cut() {
+    let unfinished = Reply::Stream {
+        ids: bytes("First, heat the"),
+        cumulative: false,
+        per_chunk: 4,
+        every: Duration::ZERO,
+        delay: Duration::ZERO,
+    };
+    let fake = Fake::start(vec![unfinished, says("Done.")]);
+    let node = generator(&fake);
+    for (text, truncated) in [("First, heat the", true), ("Done.", false)] {
+        let out = node
+            .answer(&question("How do I bake?"), &mut |_| true)
+            .unwrap();
+        assert_eq!((out.text.as_str(), out.truncated), (text, truncated));
     }
 }
 

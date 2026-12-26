@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use pr3_core::{InferenceRequest, ProposedToolCall, Role};
 use tauri::Manager;
 
-use crate::host::{Backend, Generation};
+use crate::host::{Backend, Generation, Phase};
 
 /// Test-only delivery barrier: reproduce a Stop click before the webview knows
 /// which turn is running, without changing command results or cancellation logic.
@@ -384,6 +384,60 @@ impl Backend for ScriptedModel {
             });
         }
         self.generate(request, token)
+    }
+
+    fn offers_deep_work(&self) -> bool {
+        true
+    }
+
+    /// "Dig deep" thinks until the runner lets it go on, calculates, then answers. Any
+    /// other message is answered as without deep work.
+    fn generate_deep(
+        &self,
+        request: &InferenceRequest,
+        token: &mut dyn FnMut(&str),
+        on_progress: &mut dyn FnMut(Phase, u32, Option<u32>),
+        cancel: &AtomicBool,
+    ) -> Result<Generation, String> {
+        let asked = request.messages.iter().rposition(|m| m.role == Role::User);
+        let turn = request.messages.get(asked.unwrap_or(0)..).unwrap_or(&[]);
+        if turn
+            .first()
+            .is_none_or(|m| m.content.rsplit("\n\n").next() != Some("Dig deep"))
+        {
+            return self.generate_on_device(request, token, cancel);
+        }
+        if turn.iter().any(|m| m.role == Role::Tool) {
+            on_progress(Phase::Writing, 16, None);
+            let content = "Dug it out: 42.";
+            token(content);
+            return Ok(Generation {
+                content: content.into(),
+                ..Generation::default()
+            });
+        }
+        let go_on = std::env::var_os("PR3_E2E_DIR")
+            .map(|dir| PathBuf::from(dir).join("deep-go-on"))
+            .ok_or("no fixture folder")?;
+        on_progress(Phase::Reading, 512, Some(2048));
+        // Bounded even if the runner never lets it go on.
+        for n in 1..500 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(crate::task::STOPPED.into());
+            }
+            if go_on.exists() {
+                return Ok(Generation {
+                    tool_calls: vec![ProposedToolCall {
+                        name: "calculate".into(),
+                        arguments: r#"{"expression":"6*7"}"#.into(),
+                    }],
+                    ..Generation::default()
+                });
+            }
+            on_progress(Phase::Thinking, n * 16, Some(8192));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("The test expected Stop or a go-ahead before the deadline".into())
     }
 
     fn generate_memory_review(

@@ -107,6 +107,12 @@ fn platform_info(app: tauri::AppHandle) -> Option<PlatformInfo> {
     })
 }
 
+/// Whether the model in use offers deep work, so the composer shows its switch.
+#[tauri::command]
+fn deep_work_offered(host: tauri::State<'_, Host>) -> bool {
+    host.offers_deep_work()
+}
+
 /// Runs one user turn through the core. Async, so Tauri runs it off the main thread;
 /// tokens and tool activity stream through `on_event` while the turn runs. The UI
 /// passes the device's UTC offset so tools can tell local time without a tz database.
@@ -611,6 +617,7 @@ pub fn run() {
             research::set_research_provider,
             research::set_research_key,
             platform_info,
+            deep_work_offered,
             save_theme,
             send_message,
             program_checked,

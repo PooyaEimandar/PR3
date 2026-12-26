@@ -129,6 +129,7 @@ impl ServerGenerator {
             n_ctx: limits.context,
             max_new_tokens: limits.answer,
             thinking: limits.thinking,
+            outline: false,
         };
         let mut failed = None;
         let fitted =
@@ -182,7 +183,10 @@ impl ServerGenerator {
         let mut answer = String::new();
         let mut completion_tokens = 0u32;
         let finish = if max_new_tokens == 0 {
-            Finish::default()
+            Finish {
+                truncated: true,
+                ..Finish::default()
+            }
         } else {
             self.sglang
                 .generate(&request, &mut |ids| {
@@ -217,6 +221,7 @@ impl ServerGenerator {
             prompt_tokens,
             reused_tokens: reused,
             completion_tokens,
+            truncated: finish.truncated,
             inference_passes: 1,
             first_pass_prompt_tokens: prompt_tokens,
             first_pass_reused_tokens: reused,
@@ -273,6 +278,7 @@ impl Generator for ServerGenerator {
                 engine: ENGINE.to_string(),
                 prompt_tokens: out.prompt_tokens,
                 completion_tokens: out.completion_tokens,
+                truncated: out.truncated,
             },
         })
     }

@@ -57,6 +57,7 @@ export async function runTurn(core: BrowserCore, text: string, model: ChatModel 
     let routePending = !!search;
     let authorizedSearch = false, searched = false, searchError = "";
     let evidence;
+    let truncated = false;
     try {
         while (actions.length) {
             signal.throwIfAborted();
@@ -88,6 +89,7 @@ export async function runTurn(core: BrowserCore, text: string, model: ChatModel 
                         evidence = undefined;
                     }
                     if (searched && answer.tool_calls.length) throw Error("The model did not return a source-based answer.");
+                    truncated = !!answer.info.truncated && !answer.tool_calls.length;
                     input = { type: "model_output", request: action.id, ...answer };
                 } catch (error) {
                     signal.throwIfAborted();
@@ -131,6 +133,7 @@ export async function runTurn(core: BrowserCore, text: string, model: ChatModel 
                 actions.push(...step({ type: "tool_outcome", call_id: action.id, success, output, sources }));
             } else if (action.type === "reply" || action.type === "failed" || action.type === "trace") {
                 show(action);
+                if (action.type === "reply" && truncated) show({ type: "cut" });
             }
         }
     } catch (error) {

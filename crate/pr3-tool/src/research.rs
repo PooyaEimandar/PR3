@@ -1328,6 +1328,7 @@ impl Tool for ResearchTool {
             description: description.into(),
             parameters: parameters.to_string(),
             requires_confirmation: false,
+            read_only: true,
             untrusted_output: true,
             required_capabilities: vec![],
         }

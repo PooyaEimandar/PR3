@@ -112,7 +112,7 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
   private var nextReply = 0L
   /** Bumped when speech stops, so speech asked for before then is dropped. */
   private var voiceGeneration = 0
-  private var ttsReady: Boolean? = null
+  private var ttsReady = false
   private val waitingForTts = mutableListOf<(TextToSpeech?) -> Unit>()
   /** How often to look for an on-device voice, half a second apart. */
   private val voiceTries = 6
@@ -506,23 +506,25 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
     Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
       SpeechRecognizer.isOnDeviceRecognitionAvailable(activity)
 
-  /** Runs `use` once TextToSpeech has started, with null if it cannot. */
+  /** Runs `use` once TextToSpeech has started, with null if it cannot; the next use tries again. */
   private fun withTts(use: (TextToSpeech?) -> Unit) {
-    when (ttsReady) {
-      true -> use(tts)
-      false -> use(null)
-      null -> {
-        waitingForTts.add(use)
-        if (tts == null) {
-          tts = TextToSpeech(activity) { status ->
-            main.post {
-              ttsReady = status == TextToSpeech.SUCCESS
-              val ready = if (ttsReady == true) tts else null
-              waitingForTts.forEach { it(ready) }
-              waitingForTts.clear()
-            }
-          }
+    if (ttsReady) {
+      use(tts)
+      return
+    }
+    waitingForTts.add(use)
+    if (tts != null) return
+    tts = TextToSpeech(activity) { status ->
+      main.post {
+        ttsReady = status == TextToSpeech.SUCCESS
+        if (!ttsReady) {
+          tts?.shutdown()
+          tts = null
         }
+        // A use may ask again at once, so the list is emptied before any runs.
+        val waiting = waitingForTts.toList()
+        waitingForTts.clear()
+        waiting.forEach { it(tts) }
       }
     }
   }

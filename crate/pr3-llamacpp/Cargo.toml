@@ -61,6 +61,10 @@ name = "kv_reuse"
 path = "test/kv_reuse.rs"
 
 [[test]]
+name = "deep_work"
+path = "test/deep_work.rs"
+
+[[test]]
 name = "qwen_tools"
 path = "test/qwen_tools.rs"
 

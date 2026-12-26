@@ -16,6 +16,7 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::rule::{self, Age};
 use crate::types::Timestamp;
 
 /// The one consequential operation of the spike: sending an email.
@@ -25,10 +26,6 @@ pub const MAIL_SEND: &str = "mail.send";
 pub const MAX_RECIPIENTS: usize = 10;
 pub const MAX_SUBJECT_BYTES: usize = 200;
 pub const MAX_BODY_BYTES: usize = 8 * 1024;
-/// An envelope older than this is stale.
-pub const MAX_AGE_MS: u64 = 30_000;
-/// An envelope this far ahead of the clock is refused.
-pub const MAX_SKEW_MS: u64 = 2_000;
 pub const MAX_NONCE_BYTES: usize = 64;
 /// Longest piece of model text quoted back in a refusal.
 const MAX_QUOTED: usize = 64;
@@ -167,10 +164,9 @@ impl ReplayWindow {
         received_at: Timestamp,
         now: Timestamp,
     ) -> Result<(), Refusal> {
-        // An envelope older than MAX_AGE_MS fails the freshness check before it gets
-        // here, so its nonce need not be kept.
-        self.seen
-            .retain(|_, at| now.0.saturating_sub(at.0) <= MAX_AGE_MS);
+        // A stale envelope fails the freshness check before it gets here, so its nonce
+        // need not be kept.
+        self.seen.retain(|_, at| !rule::may_forget(at.0, now.0));
         if self.seen.contains_key(nonce) {
             return Err(Refusal::Replayed);
         }
@@ -187,11 +183,10 @@ pub fn validate(
     replay: &mut ReplayWindow,
     now: Timestamp,
 ) -> Result<ValidIntent, Refusal> {
-    if envelope.received_at.0 > now.0.saturating_add(MAX_SKEW_MS) {
-        return Err(Refusal::FromTheFuture);
-    }
-    if now.0.saturating_sub(envelope.received_at.0) > MAX_AGE_MS {
-        return Err(Refusal::Stale);
+    match rule::age_of(envelope.received_at.0, now.0) {
+        Age::Fresh => {}
+        Age::Stale => return Err(Refusal::Stale),
+        Age::FromTheFuture => return Err(Refusal::FromTheFuture),
     }
     let nonce = &envelope.nonce;
     if nonce.is_empty()
@@ -592,11 +587,21 @@ pub(crate) mod tests {
             Err(Refusal::Replayed)
         );
         assert_eq!(
-            validate(&at(100_000 - MAX_AGE_MS - 1, "a2"), &dir, &mut window, now),
+            validate(
+                &at(100_000 - rule::MAX_AGE_MS - 1, "a2"),
+                &dir,
+                &mut window,
+                now
+            ),
             Err(Refusal::Stale)
         );
         assert_eq!(
-            validate(&at(100_000 + MAX_SKEW_MS + 1, "a3"), &dir, &mut window, now),
+            validate(
+                &at(100_000 + rule::MAX_SKEW_MS + 1, "a3"),
+                &dir,
+                &mut window,
+                now
+            ),
             Err(Refusal::FromTheFuture)
         );
         for nonce in ["", "has space", &"x".repeat(MAX_NONCE_BYTES + 1)] {

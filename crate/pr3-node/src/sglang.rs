@@ -43,6 +43,8 @@ pub struct Finish {
     pub cached_tokens: u32,
     /// The caller stopped it. If generation was active we requested an abort.
     pub stopped: bool,
+    /// It reached `max_new_tokens` before the model ended it.
+    pub truncated: bool,
 }
 
 /// Whether streamed `output_ids` repeat what came before (older SGLang) or only add to
@@ -210,6 +212,7 @@ impl Sglang {
                         return Ok(Finish {
                             cached_tokens,
                             stopped: true,
+                            truncated: false,
                         });
                     }
                     continue;
@@ -229,6 +232,7 @@ impl Sglang {
                     return Ok(Finish {
                         cached_tokens,
                         stopped: false,
+                        truncated: false,
                     });
                 }
                 Event::Failed(e) => return Err(e),
@@ -271,6 +275,7 @@ impl Sglang {
                     return Ok(Finish {
                         cached_tokens,
                         stopped: !finished,
+                        truncated: false,
                     });
                 }
             }
@@ -278,6 +283,7 @@ impl Sglang {
                 return Ok(Finish {
                     cached_tokens,
                     stopped: false,
+                    truncated: finish["type"] == "length",
                 });
             }
         }

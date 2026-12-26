@@ -18,6 +18,7 @@ members = [
     "app/pr3-web",
     "bench/agentdojo/bridge",
     "bench/documents",
+    "bench/hard/bridge",
 ]
 exclude = ["vendor/*"]
 
@@ -37,8 +38,12 @@ expect_used = "deny"
 disallowed_macros = "deny"
 
 [workspace.lints.rust]
-# cargo-fuzz builds with `--cfg fuzzing`, which exposes `fuzzing` for fuzz/.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+# cargo-fuzz builds with `--cfg fuzzing`, which exposes `fuzzing` for fuzz/. Verus sets
+# `verus_keep_ghost`, which exposes the rules it proves (script/verus.sh).
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(fuzzing)",
+    "cfg(verus_keep_ghost)",
+] }
 
 [workspace.dependencies]
 pr3-workbook = { path = "crate/pr3-workbook" }

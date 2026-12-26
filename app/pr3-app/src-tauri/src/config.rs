@@ -150,6 +150,10 @@ pub struct ModelEntry {
     pub size: u64,
     #[serde(default)]
     pub shards: Vec<Shard>,
+    /// The context window, in tokens, of deep work on a computer (docs RFC-004). Only a
+    /// model measured with it has one; without it PR3 does not offer deep work.
+    #[serde(default)]
+    pub deep_context: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -9,15 +9,21 @@ const REPLY = 256;
 const INSTRUCTIONS = "You are PR3. Answer concisely. Use the calculator for arithmetic. Sharing is preview-only.";
 const tooLong = () => Error("This message is too long for the model’s context window. Shorten it and try again.");
 
+const cut = (response: ChatCompletionResponse) => response.choices[0]?.finish_reason === "length";
+
 function chatTools(specs: ToolSpec[]): ChatCompletionTool[] {
     return specs.map(spec => ({ type: "function", function: {
         name: spec.name, description: spec.description, parameters: JSON.parse(spec.parameters),
     } }));
 }
 
+export async function requireModelFile(file: File) {
+    if (await file.slice(0, 4).text() !== "GGUF") throw Error("Choose a GGUF model file.");
+}
+
 // The model is a browser File. Both engine variants are served with the page.
 export async function openModel(file: File, digest: string | null): Promise<LocalModel> {
-    if (await file.slice(0, 4).text() !== "GGUF") throw Error("Choose a GGUF model file.");
+    await requireModelFile(file);
     const asset = (name: string) => new URL("./inference/" + name, import.meta.url).href;
     const engine = new Wllama({ default: asset("wllama.wasm") }, { suppressNativeLog: true });
     engine.setCompat({ wasm: asset("compat.wasm") });
@@ -28,7 +34,8 @@ export async function openModel(file: File, digest: string | null): Promise<Loca
         throw error;
     }
     const info = (response: ChatCompletionResponse) => ({ model: file.name, engine: "wllama",
-        prompt_tokens: response.usage.prompt_tokens, completion_tokens: response.usage.completion_tokens });
+        prompt_tokens: response.usage.prompt_tokens, completion_tokens: response.usage.completion_tokens,
+        truncated: cut(response) });
     // Reserve reply space and room for the model's chat-template delimiters.
     async function fits(messages: ChatCompletionMessage[], tools: ChatCompletionTool[]) {
         const tokens = await engine.tokenize(JSON.stringify({ messages, tools }));
@@ -62,7 +69,7 @@ export async function openModel(file: File, digest: string | null): Promise<Loca
                     if (!workbook_reply_supported(reply.content, JSON.stringify(evidence))) {
                         throw Error("Unverified workbook reference.");
                     }
-                    return reply.content.trim();
+                    return reply.content.trim() + (cut(response) ? "…" : "");
                 }
                 evidence.pop();
             }
@@ -170,7 +177,8 @@ export async function openModel(file: File, digest: string | null): Promise<Loca
                 throw Error("The model returned an empty response. Try a shorter question or another chat model.");
             }
             return {
-                content: answer.content ?? "",
+                // The mark stays in the chat, so a cut answer never reads as a finished one.
+                content: (answer.content ?? "") + (cut(response) && !answer.tool_calls?.length ? "…" : ""),
                 tool_calls: (answer.tool_calls ?? []).map(call => call.function),
                 info: info(response),
             };

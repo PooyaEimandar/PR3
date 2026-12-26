@@ -47,6 +47,8 @@ const clearChat = byId("clear", HTMLButtonElement);
 const attachFile = byId("attach-file", HTMLButtonElement);
 let core: BrowserCore;
 let model: LocalModel | null = null;
+// The open model's file, to go back to when another will not load.
+let modelSource: { file: File; sha: string | null } | null = null;
 let turn: AbortController | null = null;
 let busy = true;
 const libraryControls = modelLibrary(loadModel, () => !busy, () => model?.digest);
@@ -140,6 +142,9 @@ function show(action: View) {
             break;
         case "reply":
             entry("reply", "PR3", action.content);
+            break;
+        case "cut":
+            entry("tool", "Length limit", "This answer reached the length limit. Say “continue” for the rest.");
             break;
         case "failed":
             entry("error", "Turn ended", action.reason);
@@ -256,18 +261,32 @@ async function loadModel(file: File, sha: string | null = null) {
     controls();
     byId("model-status").textContent = "Loading " + file.name + "…";
     try {
-        const { openModel } = await import("./model.ts");
-        if (model) { await model.close(); model = null; }
-        model = await openModel(file, sha);
+        const { openModel, requireModelFile } = await import("./model.ts");
+        await requireModelFile(file);
+        // Two models rarely fit in a tab, so the open one makes room first.
+        const previous = modelSource;
+        if (model) { await model.close(); model = null; modelSource = null; }
+        try {
+            model = await openModel(file, sha);
+            modelSource = { file, sha };
+        } catch (error) {
+            if (previous) {
+                byId("model-status").textContent = "Going back to " + previous.file.name + "…";
+                model = await openModel(previous.file, previous.sha).catch(() => null);
+                modelSource = model && previous;
+            }
+            throw error;
+        }
         rememberModel(sha);
         byId("mode").textContent = model.name;
         byId("model-help").textContent = "Runs on this device.";
         byId("model-status").textContent = "Model ready";
     } catch (error) {
-        rememberModel(null);
+        if (!model) rememberModel(null);
         byId("mode").textContent = model?.name ?? "No model loaded";
         if (!model) byId("model-help").textContent = "Download a model or open a GGUF file.";
-        byId("model-status").textContent = "Model load failed. " + messageOf(error);
+        byId("model-status").textContent = "Model load failed. " + messageOf(error)
+            + (model ? " Still using " + model.name + "." : "");
     } finally {
         picker.value = "";
         busy = false;
@@ -284,6 +303,7 @@ unload.addEventListener("click", async () => {
         byId("model-status").textContent = messageOf(error);
     } finally {
         model = null;
+        modelSource = null;
         rememberModel(null);
         byId("mode").textContent = "No model loaded";
         byId("model-help").textContent = "Download a model or open a GGUF file.";

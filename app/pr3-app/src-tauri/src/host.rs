@@ -31,6 +31,9 @@ use serde_json::{Map, Value};
 /// Upper bound on host/core round trips per user turn; a backstop, not the normal exit.
 /// The core's own limits (tool rounds, loop guard) end a turn long before this.
 const MAX_ROUND_TRIPS: usize = 64;
+/// The same for deep work, whose turns have far more tool calls, some of them approved one
+/// at a time.
+const MAX_DEEP_ROUND_TRIPS: usize = 512;
 
 /// Longer messages are not looked up in memory: a long paste is not a question about
 /// the user, and the lookup runs before the core checks the message's size.
@@ -156,6 +159,28 @@ pub trait Backend: Send + Sync {
         None
     }
 
+    /// Whether this backend can take the time and memory deep work needs (docs RFC-004):
+    /// a computer's own model that was measured with it. Never a phone's.
+    fn offers_deep_work(&self) -> bool {
+        false
+    }
+
+    /// Like `generate_on_device`, as one step of deep work, telling `on_progress` how far
+    /// it is. After the last step [`end_deep_work`](Self::end_deep_work) gives back what
+    /// it holds.
+    fn generate_deep(
+        &self,
+        request: &InferenceRequest,
+        on_token: &mut dyn FnMut(&str),
+        _on_progress: &mut dyn FnMut(Phase, u32, Option<u32>),
+        cancel: &AtomicBool,
+    ) -> Result<Generation, String> {
+        self.generate_on_device(request, on_token, cancel)
+    }
+
+    /// Frees the memory deep work took. Returns at once.
+    fn end_deep_work(&self) {}
+
     /// Starts reading `request`, the conversation a session's next turn adds its message
     /// to, and `opening`, how that message begins if that is known already (empty
     /// otherwise), so that turn reads little more than the rest of its message, and
@@ -167,6 +192,15 @@ pub trait Backend: Send + Sync {
 
     /// Ends a generation in progress soon, for shutting down.
     fn stop(&self) {}
+}
+
+/// What the model is doing in a step of deep work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Reading,
+    Thinking,
+    Writing,
 }
 
 /// Live events for the UI while a turn runs.
@@ -182,12 +216,25 @@ pub enum TurnEvent {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         response_ms: Option<u64>,
+        /// The reply stops at the model's length limit: offer to go on.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        cut: bool,
     },
     Token {
         text: String,
     },
     Progress {
         text: String,
+    },
+    /// Deep work goes on: which step of the turn this is, what the model is doing in it
+    /// and how many tokens in, of how many at most where that is known. Comes a few times
+    /// a second. Not kept in the task.
+    Step {
+        step: u32,
+        phase: Phase,
+        tokens: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        of: Option<u32>,
     },
     /// A program the turn just wrote, to try where it will run before the turn keeps it:
     /// answer with `program_checked`, giving the first error it hit before it got going,
@@ -769,6 +816,46 @@ impl Host {
         Ok(())
     }
 
+    /// Removes the old folder copies no kept chat or research cites, which otherwise fill
+    /// the library, and returns how many went. Does nothing while PR3 answers, since that
+    /// turn may be about to cite one; the next scan tries again.
+    pub(crate) fn prune_documents(
+        &self,
+        library: &pr3_tool::documents::Library,
+    ) -> Result<usize, String> {
+        let old = {
+            let Ok(_settling) = self.settling.try_lock() else {
+                return Ok(0);
+            };
+            let tasks = self.tasks().map_err(|e| e.to_string())?;
+            if tasks.idle().is_err() {
+                return Ok(0);
+            }
+            let mut old = library
+                .lock()
+                .map_err(|_| "Document library is unavailable")?
+                .archived_documents()
+                .map_err(|e| e.to_string())?;
+            if !old.is_empty() {
+                let cited = tasks.cited_documents();
+                old.retain(|id| !cited.contains(id));
+            }
+            old
+        };
+        // Searches leave archived copies out, so no turn that starts now can find one.
+        let mut removed = 0;
+        for id in old {
+            removed += usize::from(
+                library
+                    .lock()
+                    .map_err(|_| "Document library is unavailable")?
+                    .remove_archived_document(id)
+                    .map_err(|e| e.to_string())?,
+            );
+        }
+        Ok(removed)
+    }
+
     /// Asks again for the call a task was waiting on when the app last closed. The
     /// trusted path takes it as a new request, with a new confirmation card streamed
     /// through `on_event`, and the task ends with what came of it; no model runs.
@@ -936,7 +1023,13 @@ impl Host {
     where
         F: FnMut(TurnEvent) + Send + 'static,
     {
-        if text.len() > Config::default().max_input_bytes {
+        let deep = controls.as_ref().is_some_and(|c| c.deep && !c.spoken);
+        let limits = if deep && self.offers_deep_work() {
+            Config::deep_work()
+        } else {
+            Config::default()
+        };
+        if text.len() > limits.max_input_bytes {
             return Err(HostError::Host("Message is too long".into()));
         }
         self.erase_expired_tasks();
@@ -963,6 +1056,11 @@ impl Host {
             on_event,
         )
         .await
+    }
+
+    /// Whether the user can ask for deep work now ([`Backend::offers_deep_work`]).
+    pub fn offers_deep_work(&self) -> bool {
+        self.backend().offers_deep_work()
     }
 
     pub(crate) fn task_running(&self, id: SessionId) -> Result<bool, String> {
@@ -1176,6 +1274,7 @@ impl Host {
                     controls,
                     documents,
                     research: false,
+                    deep: None,
                 },
                 utc_offset_minutes,
                 recorded,
@@ -1571,6 +1670,13 @@ impl Host {
         if research_turn && let Some(run) = research {
             notes.push(format!("Research topic: {}. Web permission: {}. The topic fixes web search scope, not the answer to a follow-up. Reuse the supplied saved evidence; retrieve only missing evidence. Call answer_research in THIS turn. Prior reports are not validation. Saved snapshots are not live checks.",run.topic,run.web));
         }
+        // Research and document answers are checked against their sources, within limits
+        // of their own; speech cannot wait for minutes. Everything else may go deep.
+        let deep = (controls.as_ref().is_some_and(|c| c.deep && !c.spoken)
+            && !research_turn
+            && documents.is_none())
+        .then(|| DeepTurn::begin(self, session))
+        .flatten();
         // If the core refuses the message, no turn was started.
         let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
         let queue = self.step(view::Input::Utterance {
@@ -1585,6 +1691,7 @@ impl Host {
         // Not held while the turn runs: a confirmation card can wait for minutes.
         drop(settled);
         routing.research = research_turn;
+        routing.deep = deep;
         self.finish_turn(session, queue, utc_offset_minutes, routing, on_event)
             .await
     }
@@ -1767,6 +1874,7 @@ impl Host {
             controls,
             research: mut research_turn,
             documents,
+            mut deep,
         } = routing;
         let web = controls.as_ref().is_some_and(|c| c.allows_web(utterance));
         let direct_tool_turn = matches!(queue.as_slice(), [Action::CallTool(_)]);
@@ -1854,7 +1962,12 @@ impl Host {
         let mut offered_research_tools = std::collections::BTreeSet::new();
         let mut search_route = None;
         let mut offered_source_refs: Option<Vec<String>> = None;
-        for _ in 0..MAX_ROUND_TRIPS {
+        let round_trips = if deep.is_some() {
+            MAX_DEEP_ROUND_TRIPS
+        } else {
+            MAX_ROUND_TRIPS
+        };
+        for _ in 0..round_trips {
             if queue.is_empty() {
                 break;
             }
@@ -2096,11 +2209,15 @@ impl Host {
                                 || t.name == pr3_tool::research::SEARCH
                         })
                     {
-                        self.infer(request, Arc::new(Mutex::new(|_| {}))).await
+                        // Held back until its checks pass; deep work still shows its steps.
+                        self.infer_step(request, steps_only(&on_event), deep.as_mut())
+                            .await
                     } else {
-                        self.infer(request, Arc::clone(&on_event)).await
+                        self.infer_step(request, Arc::clone(&on_event), deep.as_mut())
+                            .await
                     };
                     self.cancelled(session)?;
+                    let most = self.core()?.limits(session).max_input_bytes;
                     generated_text.push(match &generated {
                         Ok(Ok(g)) => {
                             let mut bytes = 0;
@@ -2109,7 +2226,7 @@ impl Host {
                                     .chars()
                                     .take_while(|c| {
                                         bytes += c.len_utf8();
-                                        bytes <= Config::default().max_input_bytes
+                                        bytes <= most
                                     })
                                     .collect(),
                             )
@@ -2138,7 +2255,14 @@ impl Host {
                                             retry.tools.retain(|t| {
                                                 t.name != pr3_tool::ParticleSimulation::NAME
                                             });
-                                            match self.infer(retry, Arc::clone(&on_event)).await? {
+                                            match self
+                                                .infer_step(
+                                                    retry,
+                                                    Arc::clone(&on_event),
+                                                    deep.as_mut(),
+                                                )
+                                                .await?
+                                            {
                                                 Ok(next) => g = next,
                                                 Err(_) => g.tool_calls.clear(),
                                             }
@@ -2167,7 +2291,10 @@ impl Host {
                                         .retain(|t| !pr3_tool::research::is_tool(&t.name));
                                     // Conversation either way: a failed retry drops the
                                     // research call rather than running it.
-                                    match self.infer(retry, Arc::clone(&on_event)).await? {
+                                    match self
+                                        .infer_step(retry, Arc::clone(&on_event), deep.as_mut())
+                                        .await?
+                                    {
                                         Ok(next) => g = next,
                                         Err(_) => g
                                             .tool_calls
@@ -2196,6 +2323,8 @@ impl Host {
                                     search_route != Some(chat::SearchRoute::Saved),
                                 )?;
                                 research_turn = true;
+                                // From here on with research's own few rounds.
+                                deep = None;
                             }
                             if !research_turn
                                 && !document_turn
@@ -2205,6 +2334,7 @@ impl Host {
                                 chat::coalesce_particle_calls(&mut g, &rendered_particles);
                             }
                             if g.tool_calls.is_empty() {
+                                let written = g.content.clone();
                                 if research_turn || chat::cites(&g.content, "research") {
                                     g.content = match &research_answer {
                                         Some(report) => report.clone(),
@@ -2225,10 +2355,16 @@ impl Host {
                                             _ => pr3_tool::documents::NO_ANSWER.into(),
                                         });
                                 }
+                                let mut tasks = self.tasks()?;
                                 if let Some(content) =
-                                    self.tasks()?.completion(session, utterance, &g.content)
+                                    tasks.completion(session, utterance, &g.content)
                                 {
                                     g.content = content;
+                                } else if g.info.truncated && g.content == written {
+                                    // The mark stays with the saved reply, so an answer
+                                    // that was cut never reads as a finished one later.
+                                    g.content.push('…');
+                                    tasks.cut(session);
                                 }
                             } else {
                                 // A proposal is not a completion; do not keep claims
@@ -2324,7 +2460,7 @@ impl Host {
                                 text: "Writing the program…".into(),
                             });
                         }
-                        self.write_canvas(session, &call.arguments, &on_event)
+                        self.write_canvas(session, &call.arguments, &on_event, deep.as_mut())
                             .await?
                     } else {
                         self.run_tool(&call, ctx, research_turn, documents.as_ref())
@@ -2813,6 +2949,23 @@ impl Host {
     where
         F: FnMut(TurnEvent) + Send + 'static,
     {
+        self.infer_step(request, on_event, None).await
+    }
+
+    /// `infer`, as the next step of deep work if the turn is `deep`.
+    async fn infer_step<F>(
+        &self,
+        request: InferenceRequest,
+        on_event: Arc<Mutex<F>>,
+        deep: Option<&mut DeepTurn<'_>>,
+    ) -> Result<Result<Generation, String>, HostError>
+    where
+        F: FnMut(TurnEvent) + Send + 'static,
+    {
+        let step = deep.map(|deep| {
+            deep.steps += 1;
+            deep.steps
+        });
         let backend = self.backend();
         // Completion prose is held until tool calls and recorded effects are known.
         // Read-only configurations keep their normal token streaming.
@@ -2833,7 +2986,19 @@ impl Host {
                     });
                 }
             };
-            if private {
+            if let Some(step) = step {
+                let mut on_progress = |phase, tokens, of| {
+                    if let Ok(mut emit) = on_event.lock() {
+                        emit(TurnEvent::Step {
+                            step,
+                            phase,
+                            tokens,
+                            of,
+                        });
+                    }
+                };
+                backend.generate_deep(&request, &mut on_token, &mut on_progress, &cancel)
+            } else if private {
                 backend.generate_on_device(&request, &mut on_token, &cancel)
             } else {
                 backend.generate_cancellable(&request, &mut on_token, &cancel)
@@ -2841,6 +3006,59 @@ impl Host {
         })
         .await
         .map_err(|e| HostError::Host(format!("inference worker failed: {e}")))
+    }
+}
+
+/// Passes on how far deep work is, and none of the text.
+fn steps_only<F>(on_event: &Arc<Mutex<F>>) -> Arc<Mutex<impl FnMut(TurnEvent) + Send + 'static>>
+where
+    F: FnMut(TurnEvent) + Send + 'static,
+{
+    let on_event = Arc::clone(on_event);
+    Arc::new(Mutex::new(move |event| {
+        if matches!(event, TurnEvent::Step { .. })
+            && let Ok(mut emit) = on_event.lock()
+        {
+            emit(event);
+        }
+    }))
+}
+
+/// Deep work for one turn: the session's raised limits and the backend's larger window,
+/// both given back when the turn ends, however it ends.
+pub(crate) struct DeepTurn<'a> {
+    host: &'a Host,
+    session: SessionId,
+    backend: Arc<dyn Backend>,
+    /// Model steps begun so far.
+    steps: u32,
+}
+
+impl<'a> DeepTurn<'a> {
+    /// `None` if the model in use offers no deep work: the turn then runs as usual.
+    fn begin(host: &'a Host, session: SessionId) -> Option<Self> {
+        let backend = host.backend();
+        if !backend.offers_deep_work() {
+            return None;
+        }
+        host.core()
+            .ok()?
+            .set_limits(session, Some(Config::deep_work()));
+        Some(Self {
+            host,
+            session,
+            backend,
+            steps: 0,
+        })
+    }
+}
+
+impl Drop for DeepTurn<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut core) = self.host.core() {
+            core.set_limits(self.session, None);
+        }
+        self.backend.end_deep_work();
     }
 }
 
@@ -3029,6 +3247,69 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_cut_at_the_length_limit_says_so_and_keeps_its_mark() {
+        /// Reaches the limit on the first answer only.
+        struct Long(AtomicBool);
+        impl Backend for Long {
+            fn label(&self) -> String {
+                "long".into()
+            }
+            fn generate(
+                &self,
+                _: &InferenceRequest,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<Generation, String> {
+                let truncated = !self.0.swap(true, Ordering::SeqCst);
+                Ok(Generation {
+                    content: if truncated {
+                        "First, heat the"
+                    } else {
+                        "oven."
+                    }
+                    .into(),
+                    info: GenerationInfo {
+                        truncated,
+                        ..GenerationInfo::default()
+                    },
+                    ..Generation::default()
+                })
+            }
+        }
+        let host = host(Long(AtomicBool::new(false)));
+        let traces = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&traces);
+        host.set_trace_sink(Arc::new(move |trace: &Trace| {
+            sink.lock().unwrap().push(trace.clone());
+        }));
+        for (text, answer, expected, reason) in [
+            ("How do I bake bread?", "First, heat the…", true, "length"),
+            ("Continue", "oven.", false, "stop"),
+        ] {
+            let (result, events) = run(&host, text);
+            assert_eq!(reply(&result.unwrap()), answer);
+            let cut = events.iter().find_map(|e| match e {
+                TurnEvent::Result { cut, .. } => Some(*cut),
+                _ => None,
+            });
+            assert_eq!(cut, Some(expected), "{text}");
+            let task = host.current_task().unwrap().unwrap();
+            assert!(matches!(
+                &task.chat.last().unwrap().entry,
+                task::Entry::Reply { text } if text == answer
+            ));
+            let traces = traces.lock().unwrap();
+            let step = traces
+                .last()
+                .unwrap()
+                .steps
+                .iter()
+                .find(|s| s.step_type == StepType::Generate)
+                .unwrap();
+            assert_eq!(step.output["finish_reason"], reason);
+        }
+    }
+
+    #[test]
     fn stopping_inference_discards_its_late_tool_calls_and_retry_is_a_fresh_attempt() {
         struct LateProposal(AtomicBool);
         impl Backend for LateProposal {
@@ -3160,6 +3441,7 @@ mod tests {
                 | TurnEvent::TaskOpened(_)
                 | TurnEvent::NewTask
                 | TurnEvent::Progress { .. }
+                | TurnEvent::Step { .. }
                 | TurnEvent::Program { .. }
                 | TurnEvent::Summary { .. } => "",
             })
@@ -4195,7 +4477,7 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, TurnEvent::Token { .. } | TurnEvent::Approval { .. }))
         );
-        assert!(events.iter().any(|e| matches!(e, TurnEvent::Result { text, response_ms: Some(_) } if text == "1 memory note saved")));
+        assert!(events.iter().any(|e| matches!(e, TurnEvent::Result { text, response_ms: Some(_), .. } if text == "1 memory note saved")));
         let saved = store.lock().unwrap().recent(10, now()).unwrap();
         assert_eq!(saved[0].text, "the meeting is at 14:30.");
         assert_eq!(saved[0].status, Status::Confirmed);
@@ -4210,6 +4492,7 @@ mod tests {
             assert!(events.contains(&TurnEvent::Result {
                 text: "1 memory save failed".into(),
                 response_ms: None,
+                cut: false,
             }));
         }
         assert_eq!(store.lock().unwrap().recent(10, now()).unwrap().len(), 1);
@@ -4560,6 +4843,7 @@ mod tests {
                 description: "Always crashes.".to_string(),
                 parameters: r#"{"type":"object","properties":{}}"#.to_string(),
                 requires_confirmation: false,
+                read_only: false,
                 untrusted_output: false,
                 required_capabilities: Vec::new(),
             }
@@ -4635,6 +4919,9 @@ mod tests {
         assert_eq!(host.backend_label(), MockBackend::default().label());
     }
 }
+
+#[cfg(test)]
+mod deep_tests;
 
 #[cfg(test)]
 mod document_tests;

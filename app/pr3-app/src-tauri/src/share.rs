@@ -48,10 +48,26 @@ pub async fn files(
 #[cfg(desktop)]
 fn save_beside(chosen: &std::path::Path, files: &[PathBuf]) -> Result<String, String> {
     let mut names = Vec::new();
+    // "Trip v1.2" has no extension of ours: its ".2" is part of the name.
+    let ours = |file: &PathBuf| match (file.extension(), chosen.extension()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    };
+    let stem = if files.iter().any(ours) {
+        chosen.file_stem()
+    } else {
+        chosen.file_name()
+    };
+    let stem = stem.unwrap_or_default();
     for file in files {
         let target = match file.extension() {
-            Some(extension) => chosen.with_extension(extension),
-            None => chosen.to_path_buf(),
+            Some(extension) if !ours(file) => {
+                let mut name = stem.to_os_string();
+                name.push(".");
+                name.push(extension);
+                chosen.with_file_name(name)
+            }
+            _ => chosen.to_path_buf(),
         };
         let failed = |e: std::io::Error| format!("{}: {e}", target.display());
         let target = if target == chosen {
@@ -295,6 +311,19 @@ mod tests {
         let kept = std::fs::read_to_string(dir.join("Lisbon notes.json")).unwrap();
         let json = std::fs::read_to_string(dir.join("Lisbon notes 2.json")).unwrap();
         assert_eq!((kept.as_str(), json.as_str()), ("mine", "json"));
+
+        // A dot in the name the user chose is not an extension.
+        for chosen in ["Trip v1.2", "Trip v1.3.md"] {
+            save_beside(&dir.join(chosen), &files).unwrap();
+        }
+        for saved in [
+            "Trip v1.2.md",
+            "Trip v1.2.json",
+            "Trip v1.3.md",
+            "Trip v1.3.json",
+        ] {
+            assert!(dir.join(saved).is_file(), "{saved}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

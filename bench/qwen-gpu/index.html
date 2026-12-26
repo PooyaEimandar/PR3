@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PR3 · Qwen4 GPU comparison</title>
+<style>
+:root{color-scheme:dark;--c:#9ef4cf;--r:#ffc08a;--muted:#a0aebd;--line:#304152}
+*{box-sizing:border-box}body{margin:0;background:#0c121a;color:#f1f6f9;font:16px/1.5 system-ui,sans-serif}main{max-width:1040px;margin:4vh auto;padding:24px}header,.row{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}h1{font-size:clamp(28px,4vw,43px);letter-spacing:-.045em;margin:8px 0}h2{font-size:20px;margin:0 0 6px}p{color:var(--muted);margin:.4em 0 1.2em}button{background:var(--c);color:#0d241e;border:none;font:600 15px system-ui;border-radius:7px;padding:12px 20px;cursor:pointer}button:disabled{opacity:.55}small,.eyebrow{color:var(--muted);font-size:13px}.eyebrow{letter-spacing:.12em;font-weight:600;color:var(--c)}.status{margin:2px 0 18px;padding:12px 16px;border-left:3px solid var(--c);background:#14252b;color:#e3fff4}.error{border-color:var(--r);background:#2e221d;color:var(--r)}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}th,td{text-align:right;border-bottom:1px solid var(--line);padding:10px 8px}th:first-child,td:first-child{text-align:left;color:#c0cbd7}th:nth-child(2){color:#99c9ff}th:nth-child(3){color:var(--c)}th:nth-child(4){color:var(--r)}td:not(:first-child){width:20%}.notes{margin:15px 0 25px;font-size:14px}details{border-top:1px solid var(--line);padding:12px 0}summary{font-weight:600;cursor:pointer}pre{font:13px/1.55 ui-monospace,monospace;padding:16px;background:#111d29;white-space:pre-wrap;overflow-wrap:anywhere;color:#d3e6fa;border-radius:6px}code{color:#deedfd}.pill{border:1px solid var(--line);padding:5px 10px;border-radius:6px;font:13px ui-monospace,monospace}#device{margin:0;color:#b5cad9;font:14px ui-monospace,monospace}footer{margin-top:20px;color:var(--muted);font-size:13px}@media(max-width:550px){main{padding:14px}table{font-size:14px}th,td{padding:8px 3px}}
+</style>
+<main>
+<header><span class="eyebrow">PR3 &nbsp; / &nbsp; GPU EXPERIMENT</span><span class="pill">Qwen4-35B-A3B · Q4_K_M</span></header>
+<div class="row"><h1>C, C++ and Rust on WebGPU</h1><button id="go">Run again</button></div>
+<p>All three WebAssembly modules launch a WGSL kernel for <code>z[i] = 2 × x[i] + y[i]</code>. Each workgroup has 256 threads.</p>
+<div class="status" id="status" aria-live="polite">Preparing the benchmark…</div>
+<div id="device"></div>
+<div style="overflow-x:auto"><table style="min-width:560px"><thead><tr><th>Generated code</th><th>C17</th><th>C++20</th><th>Rust 2021</th></tr></thead>
+<tbody id="results"></tbody></table></div>
+<p class="notes" id="method">All three host programs use the same JavaScript WebGPU runtime. Timings exclude compilation, data preparation and readback.</p>
+<h2>Local verification</h2>
+<p class="notes">Naga 30.0.2 compiled all three revised kernels to identical 1,160-byte SPIR-V binaries. Vulkan SwiftShader, a CPU implementation, returned all 9,114,883 expected values in each language. Only the live browser test above measures WebGPU.</p>
+<h2>Dispatch arithmetic</h2>
+<p class="notes">All three compiled modules passed the launch-count check at every length from 0 through 8,000,000. The calculation <code>(n + 255) / 256</code> wraps to zero at 4,294,967,041 in these modules. That length is outside the requested range. Z3 verified that returning early at zero, then using <code>1 + (n - 1) / 256</code>, gives the correct count for any unsigned 32-bit length. This proof covers arithmetic only. Actual launches must respect device limits.</p>
+<h2>Source and prompts</h2>
+<p class="notes">The first shaders failed validation. All three received the same instruction to declare the three buffer bindings. This benchmark runs the revised programs. The launch function is provided by the shared WebGPU runtime.</p>
+<section id="sources"></section>
+<footer>Runs locally with embedded WebAssembly. No network access or model download required. The code generation counts come from one local generation and one correction per language with greedy decoding.</footer>
+</main>
+<script>
+"use strict";
+const variants=[
+  {
+    "lang": "C",
+    "src": "static const unsigned char shader_src[] =\n    \"@group(0) @binding(0) var<storage,read> x : array<f32>;\\n\"\n    \"@group(0) @binding(1) var<storage,read> y : array<f32>;\\n\"\n    \"@group(0) @binding(2) var<storage,read_write> z : array<f32>;\\n\"\n    \"@compute @workgroup_size(256)\\n\"\n    \"fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\\n\"\n    \"  let i = gid.x;\\n\"\n    \"  if (i >= arrayLength(&x)) { return; }\\n\"\n    \"  z[i] = 2.0 * x[i] + y[i];\\n\"\n    \"}\\n\";\n\nextern void launch(const char* shader, unsigned byte_len, unsigned groups);\n\nvoid run(unsigned n) {\n    if (n == 0u) return;\n    unsigned groups = (n + 255u) / 256u;\n    launch((const char*)shader_src, sizeof(shader_src) - 1u, groups);\n}",
+    "first": "static const unsigned char shader_src[] =\n    \"var<storage,read> x : array<f32>;\\n\"\n    \"var<storage,read> y : array<f32>;\\n\"\n    \"var<storage,read_write> z : array<f32>;\\n\"\n    \"@compute @workgroup_size(256)\\n\"\n    \"fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\\n\"\n    \"  let i = gid.x;\\n\"\n    \"  if (i >= arrayLength(&x)) { return; }\\n\"\n    \"  z[i] = 2.0 * x[i] + y[i];\\n\"\n    \"}\\n\";\n\nextern void launch(const char* shader, unsigned byte_len, unsigned groups);\n\nvoid run(unsigned n) {\n    if (n == 0u) return;\n    unsigned groups = (n + 255u) / 256u;\n    launch((const char*)shader_src, sizeof(shader_src) - 1u, groups);\n}",
+    "prompt": "Write a short, complete source file in C17 for freestanding wasm32. No includes or main. Use unsigned for u32. Declare the imported function as extern void launch(const char* shader, unsigned byte_len, unsigned groups). Define void run(unsigned n).\nThe host function run must return without launching for n=0, otherwise call launch once with the embedded WGSL shader (UTF-8 bytes excluding any NUL), and the number of workgroups, rounded up. n is between 0 and 8 million. No CPU calculation of the vector. The provided WebGPU runtime binds three storage buffers of exactly n f32 values each in group 0: binding 0 is x (read), 1 is y (read), 2 is z (read_write). Write your own WGSL compute kernel named main with workgroup_size(256). Compute z[i] = 2.0 * x[i] + y[i] for every element. Guard the tail with arrayLength. No other bindings. Return ONLY source code, no Markdown or explanations.",
+    "repair": "Write a short, complete source file in C17 for freestanding wasm32. No includes or main. Use unsigned for u32. Declare the imported function as extern void launch(const char* shader, unsigned byte_len, unsigned groups). Define void run(unsigned n).\nThe host function run must return without launching for n=0, otherwise call launch once with the embedded WGSL shader (UTF-8 bytes excluding any NUL), and the number of workgroups, rounded up. n is between 0 and 8 million. No CPU calculation of the vector. The provided WebGPU runtime binds three storage buffers of exactly n f32 values each in group 0: binding 0 is x (read), 1 is y (read), 2 is z (read_write). Write your own WGSL compute kernel named main with workgroup_size(256). Compute z[i] = 2.0 * x[i] + y[i] for every element. Guard the tail with arrayLength. No other bindings. Return ONLY source code, no Markdown or explanations.\n\nYour previous attempt:\nstatic const unsigned char shader_src[] =\n    \"var<storage,read> x : array<f32>;\\n\"\n    \"var<storage,read> y : array<f32>;\\n\"\n    \"var<storage,read_write> z : array<f32>;\\n\"\n    \"@compute @workgroup_size(256)\\n\"\n    \"fn main(@builtin(global_invocation_id) gid : vec3<u32>) {\\n\"\n    \"  let i = gid.x;\\n\"\n    \"  if (i >= arrayLength(&x)) { return; }\\n\"\n    \"  z[i] = 2.0 * x[i] + y[i];\\n\"\n    \"}\\n\";\n\nextern void launch(const char* shader, unsigned byte_len, unsigned groups);\n\nvoid run(unsigned n) {\n    if (n == 0u) return;\n    unsigned groups = (n + 255u) / 256u;\n    launch((const char*)shader_src, sizeof(shader_src) - 1u, groups);\n}\n\nThe shader was rejected. Ensure WGSL declares x, y and z before main, each with explicit @group(0) and its own @binding(index) attribute. Return the full corrected host source including the shader. No fences or prose.",
+    "tokens": "242 + 269",
+    "wasm": "AGFzbQEAAAABCwJgA39/fwBgAX8AAg4BA2VudgZsYXVuY2gAAAMCAQEFAwEAAgYIAX8BQYCABAsHEAIGbWVtb3J5AgADcnVuAAEKJAEiAAJAIABFDQBBgICEgABB3QIgAEH/AWpBCHYQgICAgAALCwvnAgEAQYCABAveAkBncm91cCgwKSBAYmluZGluZygwKSB2YXI8c3RvcmFnZSxyZWFkPiB4IDogYXJyYXk8ZjMyPjsKQGdyb3VwKDApIEBiaW5kaW5nKDEpIHZhcjxzdG9yYWdlLHJlYWQ+IHkgOiBhcnJheTxmMzI+OwpAZ3JvdXAoMCkgQGJpbmRpbmcoMikgdmFyPHN0b3JhZ2UscmVhZF93cml0ZT4geiA6IGFycmF5PGYzMj47CkBjb21wdXRlIEB3b3JrZ3JvdXBfc2l6ZSgyNTYpCmZuIG1haW4oQGJ1aWx0aW4oZ2xvYmFsX2ludm9jYXRpb25faWQpIGdpZCA6IHZlYzM8dTMyPikgewogIGxldCBpID0gZ2lkLng7CiAgaWYgKGkgPj0gYXJyYXlMZW5ndGgoJngpKSB7IHJldHVybjsgfQogIHpbaV0gPSAyLjAgKiB4W2ldICsgeVtpXTsKfQoA"
+  },
+  {
+    "lang": "C++",
+    "src": "extern \"C\" void launch(const char* shader, unsigned byte_len, unsigned groups);\n\nstatic const char kShader[] =\n    \"@group(0) @binding(0) var<storage, read> x: array<f32>;\\n\"\n    \"@group(0) @binding(1) var<storage, read> y: array<f32>;\\n\"\n    \"@group(0) @binding(2) var<storage, read_write> z: array<f32>;\\n\"\n    \"\\n\"\n    \"@compute @workgroup_size(256)\\n\"\n    \"fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\\n\"\n    \"  let i = gid.x;\\n\"\n    \"  if i >= arrayLength(&x) { return; }\\n\"\n    \"  z[i] = 2.0 * x[i] + y[i];\\n\"\n    \"}\\n\";\n\nextern \"C\" void run(unsigned n) {\n  if (n == 0u) return;\n  unsigned groups = (n + 255u) / 256u;\n  launch(kShader, sizeof(kShader) - 1u, groups);\n}",
+    "first": "extern \"C\" void launch(const char* shader, unsigned byte_len, unsigned groups);\n\nstatic const char kShader[] =\n    \"@compute @workgroup_size(256)\\n\"\n    \"fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\\n\"\n    \"  let i = gid.x;\\n\"\n    \"  if i >= arrayLength(&x) { return; }\\n\"\n    \"  z[i] = 2.0 * x[i] + y[i];\\n\"\n    \"}\\n\";\n\nextern \"C\" void run(unsigned n) {\n  if (n == 0u) return;\n  unsigned groups = (n + 255u) / 256u;\n  launch(kShader, sizeof(kShader) - 1u, groups);\n}\n",
+    "prompt": "Write a short, complete source file in C++20 for freestanding wasm32. No includes or main. Use unsigned for u32. Declare the imported function as extern \"C\" void launch(const char* shader, unsigned byte_len, unsigned groups). Define extern \"C\" void run(unsigned n).\nThe host function run must return without launching for n=0, otherwise call launch once with the embedded WGSL shader (UTF-8 bytes excluding any NUL), and the number of workgroups, rounded up. n is between 0 and 8 million. No CPU calculation of the vector. The provided WebGPU runtime binds three storage buffers of exactly n f32 values each in group 0: binding 0 is x (read), 1 is y (read), 2 is z (read_write). Write your own WGSL compute kernel named main with workgroup_size(256). Compute z[i] = 2.0 * x[i] + y[i] for every element. Guard the tail with arrayLength. No other bindings. Return ONLY source code, no Markdown or explanations.",
+    "repair": "Write a short, complete source file in C++20 for freestanding wasm32. No includes or main. Use unsigned for u32. Declare the imported function as extern \"C\" void launch(const char* shader, unsigned byte_len, unsigned groups). Define extern \"C\" void run(unsigned n).\nThe host function run must return without launching for n=0, otherwise call launch once with the embedded WGSL shader (UTF-8 bytes excluding any NUL), and the number of workgroups, rounded up. n is between 0 and 8 million. No CPU calculation of the vector. The provided WebGPU runtime binds three storage buffers of exactly n f32 values each in group 0: binding 0 is x (read), 1 is y (read), 2 is z (read_write). Write your own WGSL compute kernel named main with workgroup_size(256). Compute z[i] = 2.0 * x[i] + y[i] for every element. Guard the tail with arrayLength. No other bindings. Return ONLY source code, no Markdown or explanations.\n\nYour previous attempt:\nextern \"C\" void launch(const char* shader, unsigned byte_len, unsigned groups);\n\nstatic const char kShader[] =\n    \"@compute @workgroup_size(256)\\n\"\n    \"fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\\n\"\n    \"  let i = gid.x;\\n\"\n    \"  if i >= arrayLength(&x) { return; }\\n\"\n    \"  z[i] = 2.0 * x[i] + y[i];\\n\"\n    \"}\\n\";\n\nextern \"C\" void run(unsigned n) {\n  if (n == 0u) return;\n  unsigned groups = (n + 255u) / 256u;\n  launch(kShader, sizeof(kShader) - 1u, groups);\n}\n\n\nThe shader was rejected. Ensure WGSL declares x, y and z before main, each with explicit @group(0) and its own @binding(index) attribute. Return the full corrected host source including the shader. No fences or prose.",
+    "tokens": "186 + 275",
+    "wasm": "AGFzbQEAAAABCwJgA39/fwBgAX8AAg4BA2VudgZsYXVuY2gAAAMCAQEFAwEAAgYIAX8BQYCABAsHEAIGbWVtb3J5AgADcnVuAAEKJAEiAAJAIABFDQBBgICEgABB2wIgAEH/AWpBCHYQgICAgAALCwvlAgEAQYCABAvcAkBncm91cCgwKSBAYmluZGluZygwKSB2YXI8c3RvcmFnZSwgcmVhZD4geDogYXJyYXk8ZjMyPjsKQGdyb3VwKDApIEBiaW5kaW5nKDEpIHZhcjxzdG9yYWdlLCByZWFkPiB5OiBhcnJheTxmMzI+OwpAZ3JvdXAoMCkgQGJpbmRpbmcoMikgdmFyPHN0b3JhZ2UsIHJlYWRfd3JpdGU+IHo6IGFycmF5PGYzMj47CgpAY29tcHV0ZSBAd29ya2dyb3VwX3NpemUoMjU2KQpmbiBtYWluKEBidWlsdGluKGdsb2JhbF9pbnZvY2F0aW9uX2lkKSBnaWQ6IHZlYzM8dTMyPikgewogIGxldCBpID0gZ2lkLng7CiAgaWYgaSA+PSBhcnJheUxlbmd0aCgmeCkgeyByZXR1cm47IH0KICB6W2ldID0gMi4wICogeFtpXSArIHlbaV07Cn0KAA=="
+  },
+  {
+    "lang": "Rust",
+    "src": "extern \"C\" {\n    fn launch(shader: *const u8, byte_len: u32, groups: u32);\n}\n\nconst WGSL: &[u8] = b\"@group(0) @binding(0) var<storage, read> x: array<f32>; @group(0) @binding(1) var<storage, read> y: array<f32>; @group(0) @binding(2) var<storage, read_write> z: array<f32>; @compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid: vec3<u32>) { let i = gid.x; if i >= arrayLength(&x) { return; } z[i] = 2.0 * x[i] + y[i]; }\";\n\n#[no_mangle]\npub extern \"C\" fn run(n: u32) {\n    if n == 0 {\n        return;\n    }\n    let groups = (n + 255) / 256;\n    unsafe {\n        launch(WGSL.as_ptr(), WGSL.len() as u32, groups);\n    }\n}",
+    "first": "extern \"C\" {\n    fn launch(shader: *const u8, byte_len: u32, groups: u32);\n}\n\nconst WGSL: &[u8] = b\"@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid: vec3<u32>) { let i = gid.x; if i >= arrayLength(&x) { return; } z[i] = 2.0 * x[i] + y[i]; } var<storage, read> x: array<f32>; var<storage, read> y: array<f32>; var<storage, read_write> z: array<f32>;\";\n\n#[no_mangle]\npub extern \"C\" fn run(n: u32) {\n    if n == 0 {\n        return;\n    }\n    let groups = (n + 255) / 256;\n    unsafe {\n        launch(WGSL.as_ptr(), WGSL.len() as u32, groups);\n    }\n}",
+    "prompt": "Write a short, complete source file in Rust 2021 for wasm32-unknown-unknown as a cdylib, std available. No third-party crates or main. Declare the import in an extern \"C\" block as fn launch(shader: *const u8, byte_len: u32, groups: u32). Define #[no_mangle] pub extern \"C\" fn run(n: u32).\nThe host function run must return without launching for n=0, otherwise call launch once with the embedded WGSL shader (UTF-8 bytes excluding any NUL), and the number of workgroups, rounded up. n is between 0 and 8 million. No CPU calculation of the vector. The provided WebGPU runtime binds three storage buffers of exactly n f32 values each in group 0: binding 0 is x (read), 1 is y (read), 2 is z (read_write). Write your own WGSL compute kernel named main with workgroup_size(256). Compute z[i] = 2.0 * x[i] + y[i] for every element. Guard the tail with arrayLength. No other bindings. Return ONLY source code, no Markdown or explanations.",
+    "repair": "Write a short, complete source file in Rust 2021 for wasm32-unknown-unknown as a cdylib, std available. No third-party crates or main. Declare the import in an extern \"C\" block as fn launch(shader: *const u8, byte_len: u32, groups: u32). Define #[no_mangle] pub extern \"C\" fn run(n: u32).\nThe host function run must return without launching for n=0, otherwise call launch once with the embedded WGSL shader (UTF-8 bytes excluding any NUL), and the number of workgroups, rounded up. n is between 0 and 8 million. No CPU calculation of the vector. The provided WebGPU runtime binds three storage buffers of exactly n f32 values each in group 0: binding 0 is x (read), 1 is y (read), 2 is z (read_write). Write your own WGSL compute kernel named main with workgroup_size(256). Compute z[i] = 2.0 * x[i] + y[i] for every element. Guard the tail with arrayLength. No other bindings. Return ONLY source code, no Markdown or explanations.\n\nYour previous attempt:\nextern \"C\" {\n    fn launch(shader: *const u8, byte_len: u32, groups: u32);\n}\n\nconst WGSL: &[u8] = b\"@compute @workgroup_size(256) fn main(@builtin(global_invocation_id) gid: vec3<u32>) { let i = gid.x; if i >= arrayLength(&x) { return; } z[i] = 2.0 * x[i] + y[i]; } var<storage, read> x: array<f32>; var<storage, read> y: array<f32>; var<storage, read_write> z: array<f32>;\";\n\n#[no_mangle]\npub extern \"C\" fn run(n: u32) {\n    if n == 0 {\n        return;\n    }\n    let groups = (n + 255) / 256;\n    unsafe {\n        launch(WGSL.as_ptr(), WGSL.len() as u32, groups);\n    }\n}\n\nThe shader was rejected. Ensure WGSL declares x, y and z before main, each with explicit @group(0) and its own @binding(index) attribute. Return the full corrected host source including the shader. No fences or prose.",
+    "tokens": "231 + 261",
+    "wasm": "AGFzbQEAAAABCwJgA39/fwBgAX8AAg4BA2VudgZsYXVuY2gAAAMCAQEEBQFwAQEBBQMBABEHEAIGbWVtb3J5AgADcnVuAAEKJAEiAAJAIABFDQBBgIDAgABB0wIgAEH/AWpBCHYQgICAgAALCwvdAgEAQYCAwAAL0wJAZ3JvdXAoMCkgQGJpbmRpbmcoMCkgdmFyPHN0b3JhZ2UsIHJlYWQ+IHg6IGFycmF5PGYzMj47IEBncm91cCgwKSBAYmluZGluZygxKSB2YXI8c3RvcmFnZSwgcmVhZD4geTogYXJyYXk8ZjMyPjsgQGdyb3VwKDApIEBiaW5kaW5nKDIpIHZhcjxzdG9yYWdlLCByZWFkX3dyaXRlPiB6OiBhcnJheTxmMzI+OyBAY29tcHV0ZSBAd29ya2dyb3VwX3NpemUoMjU2KSBmbiBtYWluKEBidWlsdGluKGdsb2JhbF9pbnZvY2F0aW9uX2lkKSBnaWQ6IHZlYzM8dTMyPikgeyBsZXQgaSA9IGdpZC54OyBpZiBpID49IGFycmF5TGVuZ3RoKCZ4KSB7IHJldHVybjsgfSB6W2ldID0gMi4wICogeFtpXSArIHlbaV07IH0="
+  }
+];
+const el=id=>document.getElementById(id);
+const setStatus=(msg,err=false)=>{el('status').textContent=msg;el('status').classList.toggle('error',err)};
+const sizes=[0,1,255,256,257,65535,1048579,8000000], N=1048579, batch=32, samples=30;
+const median=a=>{const b=[...a].sort((x,y)=>x-y);return (b[b.length/2-1]+b[b.length/2])/2};
+const add=(label,data)=>{const tr=el('results').insertRow();for(const value of [label,...data])tr.insertCell().textContent=value};
+function display(){
+  el('results').replaceChildren();
+  add('First host build', variants.map(()=>'Pass'));
+  add('First WGSL validation', ['Missing bindings','Missing buffers','Missing bindings']);
+  add('Output tokens · first + repair',variants.map(v=>v.tokens));
+  add('Revised Wasm size',variants.map(v=>v.bytes+' B'));
+  add('WGSL after one repair', variants.map(()=>'Pass'));
+  add('Software checks · SwiftShader', variants.map(()=>'7 / 7'));
+  add('Host dispatch tests',variants.map(v=>v.host||'—'));
+  add('GPU output tests',variants.map(v=>v.tests||'—'));
+  add('Median compute pass time / dispatch',variants.map(v=>v.gpu||'—'));
+  add('Median batch wall time / dispatch',variants.map(v=>v.wall||'—'));
+}
+for(const v of variants){
+  v.binary=Uint8Array.from(atob(v.wasm),c=>c.charCodeAt(0));v.bytes=v.binary.length;
+  for(const [title,key] of [['revised source','src'],['first attempt','first'],['original prompt','prompt'],['repair prompt','repair']]){
+    const det=document.createElement('details'),summary=document.createElement('summary'),pre=document.createElement('pre');
+    summary.textContent=v.lang+' · '+title;pre.textContent=v[key];det.append(summary,pre);el('sources').append(det);
+  }
+}
+function load(v) {
+  let calls=[],instance;
+  const imports={env:{launch(ptr,len,count){
+    const source=new TextDecoder('utf-8',{fatal:true}).decode(new Uint8Array(instance.exports.memory.buffer,ptr,len));
+    if(source.includes('\0'))throw Error('Unexpected NUL byte');
+    calls.push({source,count});
+  }}};
+  instance=new WebAssembly.Instance(new WebAssembly.Module(v.binary),imports);
+  v.run=n=>{
+    calls=[];instance.exports.run(n);
+    if(n===0?calls.length!==0:calls.length!==1||calls[0].count!==Math.ceil(n/256))throw Error(v.lang+' dispatch error, n='+n);
+    return calls[0];
+  };
+  for(const n of sizes)v.run(n);
+  v.host='8 / 8';v.gpu=v.wall=v.tests=null;v.t=[];v.w=[];
+}
+function buffer(device,size,usage,values){
+  const b=device.createBuffer({size,usage,mappedAtCreation:!!values});
+  if(values){new Float32Array(b.getMappedRange()).set(values);b.unmap()}return b;
+}
+function setup(dev,n){
+  const x=new Float32Array(n),y=new Float32Array(n);
+  for(let i=0;i<n;i++){x[i]=(i*13%257-128)*0.125;y[i]=(i*17%103-51)*0.25}
+  const b=n*4,U=GPUBufferUsage,storage=U.STORAGE;
+  const buffers=[buffer(dev,b,storage,x),buffer(dev,b,storage,y),buffer(dev,b,storage|U.COPY_SRC|U.COPY_DST)];
+  const dest=buffer(dev,b,U.MAP_READ|U.COPY_DST);
+  for(const v of variants){
+    v.groups=v.run(n).count;
+    v.bind=dev.createBindGroup({layout:v.pipeline.getBindGroupLayout(0),entries:buffers.map((buff,binding)=>({binding,resource:{buffer:buff}}))});
+  }
+  return {x,y,buffers,dest,dispose(){for(const b of [...buffers,dest])b.destroy()}};
+}
+function encode(enc,v,reps,timestamps){
+  const p=enc.beginComputePass(timestamps?{timestampWrites:{querySet:timestamps,beginningOfPassWriteIndex:0,endOfPassWriteIndex:1}}:{});
+  p.setPipeline(v.pipeline);p.setBindGroup(0,v.bind);
+  for(let j=0;j<reps;j++)p.dispatchWorkgroups(v.groups);
+  p.end();
+}
+async function measure(){
+  el('go').disabled=true;el('device').textContent='';let dev;
+  try{
+    for(const v of variants)load(v);display();
+    if(!navigator.gpu)throw Error('WebGPU is unavailable. Open this file in a WebGPU-enabled desktop browser.');
+    const adapter=await navigator.gpu.requestAdapter();
+    if(!adapter)throw Error('WebGPU returned no adapter on this device.');
+    const info=adapter.info||{},times=adapter.features.has('timestamp-query');
+    el('device').textContent=[info.vendor,info.architecture,info.description,info.isFallbackAdapter?'software fallback':'',times?'timestamp queries':'wall clock only'].filter(Boolean).join(' · ');
+    dev=await adapter.requestDevice({requiredFeatures:times?['timestamp-query']:[]});
+    dev.pushErrorScope('validation');
+    for(const v of variants){
+      const mod=dev.createShaderModule({code:v.run(N).source});
+      v.pipeline=await dev.createComputePipelineAsync({layout:'auto',compute:{module:mod,entryPoint:'main'}});
+    }
+    setStatus('Checking each output value against the CPU reference…');
+    for(const n of sizes.slice(1)){
+      const b=setup(dev,n);
+      for(const v of variants){
+        dev.queue.writeBuffer(b.buffers[2],0,new Float32Array(n).fill(999));
+        const enc=dev.createCommandEncoder();encode(enc,v,1);enc.copyBufferToBuffer(b.buffers[2],0,b.dest,0,n*4);dev.queue.submit([enc.finish()]);
+        await b.dest.mapAsync(GPUMapMode.READ);const out=new Float32Array(b.dest.getMappedRange());
+        for(let i=0;i<n;i++)if(out[i]!==2*b.x[i]+b.y[i])throw Error(v.lang+' mismatch at '+i+' of '+n);
+        b.dest.unmap();
+      }b.dispose();
+    }
+    for(const v of variants)v.tests='7 / 7';display();
+    setStatus('Timing 30 batches in rotating order per language…');
+    const b=setup(dev,N),U=GPUBufferUsage;
+    const q=times?dev.createQuerySet({type:'timestamp',count:2}):null;
+    const res=times?buffer(dev,16,U.QUERY_RESOLVE|U.COPY_SRC):null;
+    const dest=times?buffer(dev,16,U.MAP_READ|U.COPY_DST):null;
+    for(let i=-6;i<samples;i++){
+      const offset=(i+6)%variants.length;
+      for(const v of [...variants.slice(offset),...variants.slice(0,offset)]){
+        const enc=dev.createCommandEncoder();encode(enc,v,batch,q);
+        if(q){enc.resolveQuerySet(q,0,2,res,0);enc.copyBufferToBuffer(res,0,dest,0,16)}
+        const command=enc.finish(),start=performance.now();dev.queue.submit([command]);await dev.queue.onSubmittedWorkDone();
+        if(i>=0)v.w.push((performance.now()-start)*1000/batch);
+        if(q){await dest.mapAsync(GPUMapMode.READ);const t=new BigUint64Array(dest.getMappedRange());if(i>=0)v.t.push(Number(t[1]-t[0])/1000/batch);dest.unmap()}
+      }
+    }
+    b.dispose();const error=await dev.popErrorScope();if(error)throw Error(error.message);
+    for(const v of variants){
+      v.wall=median(v.w).toFixed(2)+' µs';
+      v.gpu=times&&median(v.t)>0?median(v.t).toFixed(2)+' µs':'Unavailable';
+    }display();
+    el('method').textContent='1,048,579 floats per dispatch. After six warmup batches, each median uses 30 batches of 32 dispatches. The programs take turns going first. GPU timestamps cover the compute pass. Wall time covers submission and completion. Both exclude compilation, input upload and output readback.';
+    setStatus('All three passed · '+sizes.slice(1).reduce((a,b)=>a+b).toLocaleString('en-US')+' values checked per language · 0 mismatches');
+  }catch(e){setStatus(String(e.message||e),true)}finally{if(dev)dev.destroy();el('go').disabled=false}
+}
+display();el('go').onclick=measure;measure();
+</script></html>

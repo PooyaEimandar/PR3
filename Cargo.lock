@@ -3947,6 +3947,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "pr3-bench-hard"
+version = "0.1.1"
+dependencies = [
+ "pr3-core",
+ "pr3-llamacpp",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "pr3-core"
 version = "0.1.1"
 dependencies = [

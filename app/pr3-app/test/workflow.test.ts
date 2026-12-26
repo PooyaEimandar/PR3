@@ -478,6 +478,33 @@ test('Stop leaves a recoverable task and only explicit Retry resumes it', { time
   await textIncludes('#log', 'Recovered after explicit retry.');
 });
 
+test('Deep work is switched on in the composer, shows its steps and time, and Stop ends it', { timeout: 60000 }, async () => {
+  const pressed = async () => browser().$('#deep-work').getAttribute('aria-pressed');
+  await browser().$('#deep-work').waitForDisplayed({ timeout: 10000 });
+  assert.equal(await pressed(), 'false', 'off until the user turns it on');
+  await click('#deep-work');
+  assert.equal(await pressed(), 'true');
+
+  await send('Dig deep', false);
+  await browser().waitUntil(async () => /^Step 1 · Thinking · [\d,]+ tokens · 0:0[1-9]$/.test(await browser().$('#log .working-label').getText()),
+    { timeout: 10000, timeoutMsg: 'Expected the step, what it does, its tokens and a running clock' });
+  await announced('Deep work, step 1');
+  assert.equal(await browser().$('#deep-work').isEnabled(), false, 'a running turn keeps what it began with');
+  await browser().saveScreenshot(resolve(artifacts, `${scenario}-deep-work.png`));
+  await click('#stop-task'); await idle();
+  await textIncludes('#log', 'Stopped by you');
+  assert.equal((await currentTask()).retryable, true);
+
+  assert.equal(await pressed(), 'true', 'stays on until it is switched off');
+  await writeFile(resolve(dir, 'deep-go-on'), 'think no longer');
+  await send('Dig deep');
+  await textIncludes('#log', 'Dug it out: 42.');
+  await click('#deep-work');
+  assert.equal(await pressed(), 'false');
+  await send('Say something short.');
+  await textIncludes('#log', 'We can continue with: Say something short.');
+});
+
 for (const existing of [false, true]) {
   test(`Stop before turn registration is delivered (${existing ? 'existing task' : 'new task'})`, { timeout: 45000 }, async () => {
     if (existing) await send('Start a task.');

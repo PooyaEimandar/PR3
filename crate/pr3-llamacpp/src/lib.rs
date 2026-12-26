@@ -128,6 +128,62 @@ impl Default for EngineConfig {
     }
 }
 
+/// How one step of deep work is answered: a turn the user agreed may take minutes (docs
+/// RFC-004), on a computer. It gets a larger window, longer answers, and hidden reasoning
+/// before every step, whose allowance ends in a decision instead of in nothing. The
+/// default is what `bench/hard` measures with Qwen4-35B-A3B.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeepWork {
+    /// Context window in tokens. Opened by the first step and kept until
+    /// [`Engine::rest`].
+    pub n_ctx: u32,
+    /// Longest answer, or tool call, after the reasoning.
+    pub max_new_tokens: u32,
+    /// Longest reasoning on a new message, in tokens.
+    pub max_thinking: u32,
+    /// Longest reasoning after a tool result, and before an answer that was planned first.
+    pub max_step_thinking: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub presence_penalty: f32,
+}
+
+impl Default for DeepWork {
+    /// With the sampling Qwen's model cards recommend for thinking.
+    fn default() -> Self {
+        Self {
+            n_ctx: 65_536,
+            max_new_tokens: 8_192,
+            max_thinking: 16_384,
+            max_step_thinking: 8_192,
+            temperature: 1.0,
+            top_p: 0.95,
+            presence_penalty: 0.0,
+        }
+    }
+}
+
+impl DeepWork {
+    fn settings(&self) -> AnswerSettings {
+        AnswerSettings {
+            max_new_tokens: Some(self.max_new_tokens),
+            temperature: Some(self.temperature),
+            presence_penalty: Some(self.presence_penalty),
+        }
+    }
+}
+
+/// How far a step of deep work is, in tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Progress {
+    /// Reading what is new in the conversation, such as a tool's result.
+    Reading { tokens: u32, of: u32 },
+    /// Reasoning, which the user is not shown, within its allowance.
+    Thinking { tokens: u32, of: u32 },
+    /// Writing the answer or a tool call, reasoning included.
+    Writing { tokens: u32 },
+}
+
 /// A loaded GGUF model. Calls are answered one at a time, in order.
 pub struct Engine {
     label: String,
@@ -185,9 +241,9 @@ impl Engine {
         self.format
     }
 
-    /// Ends the answer in progress at its next token, and makes every later call
-    /// return [`EngineError::Stopped`]: for shutting down without waiting out a long
-    /// generation.
+    /// Ends the answer in progress at its next token, or at the next part of its prompt
+    /// while it still reads that, and makes every later call return
+    /// [`EngineError::Stopped`]: for shutting down without waiting out a long generation.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -223,8 +279,9 @@ impl Engine {
     /// paired phone's, say — without stopping the engine.
     /// After tool use, drafts are withheld and the final answer is released as one
     /// chunk. `on_text` gets "" for every token it is not shown, such as reasoning, a
-    /// tool call's body or a withheld draft, so cancellation stays responsive; a caller
-    /// that passes text on skips those.
+    /// tool call's body or a withheld draft, and for every part of the prompt read before
+    /// the first token, so cancellation stays responsive; a caller that passes text on
+    /// skips those.
     pub fn chat_with_tools_until(
         &self,
         messages: &[ChatMessage],
@@ -276,6 +333,7 @@ impl Engine {
                     grammar,
                     AnswerMode::Standard(settings),
                     emit,
+                    &mut |_| {},
                 )
             },
         )
@@ -317,9 +375,66 @@ impl Engine {
                 } else {
                     AnswerMode::Reason(max_reasoning_tokens)
                 };
-                self.answer_once(history, offered, grammar, mode, emit)
+                self.answer_once(history, offered, grammar, mode, emit, &mut |_| {})
             },
         )
+    }
+
+    /// Answers one step of deep work through the same answer guard as
+    /// [`answer`](Self::answer), thinking before each generation. `on_progress` hears how
+    /// far it is, a few times a second. A report from saved sources is checked, not
+    /// reasoned, so `tools` with one take the ordinary path.
+    pub fn answer_deep(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+        deep: &DeepWork,
+        on_text: &mut dyn FnMut(&str) -> bool,
+        on_progress: &mut dyn FnMut(Progress),
+    ) -> Result<ChatOutput, EngineError> {
+        if tools.iter().any(|t| t.report) {
+            return self.chat_with_tools_until(messages, tools, on_text);
+        }
+        let new_message = messages
+            .iter()
+            .rev()
+            .find(|m| m.role != ChatRole::System)
+            .is_some_and(|m| m.role == ChatRole::User);
+        pr3_prompt::answer(
+            messages,
+            tools,
+            None,
+            AnswerSettings::default(),
+            on_text,
+            &mut |history, offered, grammar, _, emit| {
+                // An answer pass without the tools it was planned with has its plan.
+                let planned = offered.is_empty() && !tools.is_empty();
+                let max_thinking = if !self.format.opens_think(true) {
+                    0
+                } else if new_message && !planned {
+                    deep.max_thinking
+                } else {
+                    deep.max_step_thinking
+                };
+                let mode = AnswerMode::Deep(DeepWork {
+                    max_thinking,
+                    ..*deep
+                });
+                self.answer_once(history, offered, grammar, mode, emit, on_progress)
+            },
+        )
+    }
+
+    /// Ends deep work: the engine goes back to its own window and frees the memory of the
+    /// larger one, once it has answered what was asked before. Returns at once.
+    pub fn rest(&self) {
+        if let Some(requests) = &self.requests {
+            let _ = requests.send(Request {
+                messages: Vec::new(),
+                tools: Vec::new(),
+                job: Job::Rest,
+            });
+        }
     }
 
     fn answer_once(
@@ -329,6 +444,7 @@ impl Engine {
         grammar: Option<&str>,
         mode: AnswerMode,
         on_text: &mut dyn FnMut(&str) -> bool,
+        on_progress: &mut dyn FnMut(Progress),
     ) -> Result<ChatOutput, EngineError> {
         let stopped = || EngineError::Decode("the model thread stopped".to_string());
         let (events, received) = mpsc::channel();
@@ -352,6 +468,7 @@ impl Engine {
                 // answer at that token; the context stays consistent.
                 Event::Text(text) if !on_text(&text) => return Err(EngineError::Stopped),
                 Event::Text(_) => {}
+                Event::Progress(progress) => on_progress(progress),
                 Event::Done(result) => return result,
             }
         }

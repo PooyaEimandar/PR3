@@ -102,6 +102,17 @@ impl History {
         }
     }
 
+    /// Exchanges two messages; each takes the other's number.
+    pub(crate) fn swap(&mut self, a: u64, b: u64) {
+        let place = |seq: u64| {
+            let i = usize::try_from(seq.checked_sub(self.front)?).ok()?;
+            (i < self.len).then(|| self.slot(i))
+        };
+        if let (Some(a), Some(b)) = (place(a), place(b)) {
+            self.slots.swap(a, b);
+        }
+    }
+
     /// The number of the oldest message still kept.
     pub(crate) fn front(&self) -> u64 {
         self.front

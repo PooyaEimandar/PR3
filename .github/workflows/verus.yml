@@ -1,0 +1,19 @@
+# Proves PR3's rules with Verus (docs Sec. 12, script/verus.sh). ci.yml runs it on every
+# change, and release.yml before a release gets its tag. PR3 is built without Verus.
+name: Verus
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: script/verus.sh

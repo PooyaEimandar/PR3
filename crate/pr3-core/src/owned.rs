@@ -114,6 +114,10 @@ pub struct GenerationInfo {
     pub engine: String,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// The answer reached its length limit before the model ended it. Missing from
+    /// hosts and paired computers that do not report it yet.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub truncated: bool,
 }
 
 impl GenerationInfo {
@@ -123,6 +127,7 @@ impl GenerationInfo {
             engine: &self.engine,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
+            truncated: self.truncated,
         }
     }
 }

@@ -15,7 +15,9 @@
 use std::path::Path;
 use std::time::Instant;
 
-use pr3_llamacpp::{ChatMessage, ChatOutput, ChatRole, Engine, EngineConfig, ReadAhead, ToolDef};
+use pr3_llamacpp::{
+    AnswerSettings, ChatMessage, ChatOutput, ChatRole, Engine, EngineConfig, ReadAhead, ToolDef,
+};
 
 const MODELS: [&str; 5] = [
     "Qwen3-0.6B-Q8_0.gguf",
@@ -312,4 +314,106 @@ fn a_stop_while_the_model_thinks_ends_the_answer() {
         "stopped while still reasoning, yet showed {shown:?}"
     );
     eprintln!("stopped after {:.2?}", started.elapsed());
+}
+
+/// An answer that reaches its length limit says so; one that ends by itself, even with
+/// its last allowed token, does not.
+#[test]
+#[ignore = "needs the models in model/"]
+fn only_an_answer_cut_at_the_limit_is_marked() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/Qwen3-0.6B-Q8_0.gguf");
+    if !path.is_file() {
+        eprintln!("{} missing, skipped", path.display());
+        return;
+    }
+    let engine = Engine::load(&path, EngineConfig::default()).expect("loads");
+    let messages = [ChatMessage::new(
+        ChatRole::User,
+        "What is the capital of France? Answer in one short sentence.",
+    )];
+    let limited = |max_new_tokens| {
+        let settings = AnswerSettings {
+            max_new_tokens: Some(max_new_tokens),
+            temperature: Some(0.0),
+            ..AnswerSettings::default()
+        };
+        engine
+            .answer(&messages, &[], None, settings, &mut |_| true)
+            .expect("answers")
+    };
+    let whole = limited(64);
+    assert!(!whole.truncated, "{whole:?}");
+    let exact = limited(whole.completion_tokens);
+    assert_eq!(exact.text, whole.text);
+    assert!(!exact.truncated, "{exact:?}");
+    let cut = limited(whole.completion_tokens - 1);
+    assert!(cut.truncated, "{cut:?}");
+}
+
+/// A Stop while the model still reads a long prompt, such as web results, ends the
+/// answer after the part being read instead of after all of it, and asking again goes on
+/// from there. Prints both times.
+#[test]
+#[ignore = "needs the models in model/"]
+fn a_stop_while_the_prompt_is_read_ends_the_answer() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model");
+    let gpu_layers = std::env::var("PR3_TEST_GPU_LAYERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(if cfg!(target_os = "macos") { 999 } else { 0 });
+    // The second is a hybrid model, which rewinds to checkpoints.
+    for file in ["Qwen3-0.6B-Q8_0.gguf", "Qwen3.5-2B-Q4_K_M.gguf"] {
+        let path = dir.join(file);
+        if !path.is_file() {
+            eprintln!("{} missing, skipped", path.display());
+            continue;
+        }
+        let config = EngineConfig {
+            gpu_layers,
+            ..EngineConfig::default()
+        };
+        let page: String = (1..=130)
+            .map(|n| format!("Room {n} of the archive holds {} boxes of letters. ", n * 3))
+            .collect();
+        let messages = [
+            ChatMessage::new(ChatRole::System, "You are PR3. Answer briefly."),
+            ChatMessage::new(
+                ChatRole::User,
+                format!("{page}\nHow many boxes does room 7 hold? Answer with the number."),
+            ),
+        ];
+
+        // What the model answers when nothing stops it.
+        let undisturbed = Engine::load(&path, config.clone())
+            .expect("loads")
+            .chat(&messages, &mut |_| {})
+            .expect("answers");
+
+        let engine = Engine::load(&path, config).expect("loads");
+        let mut asked = 0;
+        let started = Instant::now();
+        let stopped = engine.chat_with_tools_until(&messages, &[], &mut |text| {
+            assert!(text.is_empty(), "still reading, yet wrote {text:?}");
+            asked += 1;
+            asked < 3
+        });
+        let stopping = started.elapsed();
+        assert!(
+            matches!(stopped, Err(pr3_llamacpp::EngineError::Stopped)),
+            "{file}: {stopped:?}"
+        );
+
+        let started = Instant::now();
+        let out = engine
+            .chat_with_tools(&messages, &[], &mut |_| {})
+            .expect("still answers");
+        eprintln!(
+            "{file}: stopped after {stopping:.2?}; asked again {:.2?}, {out:?}",
+            started.elapsed()
+        );
+        assert!(out.prompt_tokens > 1500, "{file}: {out:?}");
+        assert!(out.reused_tokens >= 128, "{file}: {out:?}");
+        assert!(out.reused_tokens < out.prompt_tokens, "{file}: {out:?}");
+        assert_eq!(out.text, undisturbed, "{file}: going on changed the answer");
+    }
 }

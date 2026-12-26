@@ -315,7 +315,7 @@ private final class Call {
     /// Replaced, with its player, when voice processing will not start.
     private var engine = AVAudioEngine()
     private var player = AVAudioPlayerNode()
-    private var observer: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
     private let playing = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1)!
     private let writer = AVSpeechSynthesizer()
     private let state = NSLock()
@@ -352,11 +352,24 @@ private final class Call {
         // The engine stops when the devices change, as when voice processing joins
         // them or headphones are plugged in; started again, the call goes on, and if it
         // cannot, the call's listener hears that the microphone was lost.
-        observer = NotificationCenter.default.addObserver(
+        observers.append(NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
         ) { [weak self] _ in
             self?.restart()
-        }
+        })
+        #if os(iOS)
+            // A phone call or an alarm takes the audio away and stops the engine. The
+            // system does not give it back: PR3 has to activate its session again.
+            observers.append(NotificationCenter.default.addObserver(
+                forName: AVAudioSession.interruptionNotification, object: audio, queue: nil
+            ) { [weak self] note in
+                let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+                if type == AVAudioSession.InterruptionType.ended.rawValue {
+                    try? audio.setActive(true)
+                    self?.restart()
+                }
+            })
+        #endif
     }
 
     private func start(processing: Bool) throws {
@@ -415,10 +428,8 @@ private final class Call {
 
     /// Stops the engine and lets go of the devices.
     private func stop() {
-        if let observer = observer {
-            NotificationCenter.default.removeObserver(observer)
-            self.observer = nil
-        }
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
         if engine.isRunning {
             engine.stop()
         }

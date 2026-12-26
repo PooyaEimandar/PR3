@@ -133,6 +133,7 @@ impl Tool for CanvasApp {
             description: "Build a small interactive program in the chat when the user asks you to make, build or create a game, toy, drawing, animation or visual demo, such as tic-tac-toe, snake, a clock or bouncing balls, or to change the one you built. Give a short title and say in request exactly what to build or change, with the user's rules. PR3 writes the program and runs it in the chat, isolated from the network and the user's data. For a particle field, use simulate_particles instead.".into(),
             parameters: r#"{"type":"object","properties":{"title":{"type":"string","description":"Short name, such as Tic-tac-toe"},"request":{"type":"string","description":"What to build or change, with any rules the user gave"}},"required":["title","request"]}"#.into(),
             requires_confirmation: false,
+            read_only: false,
             untrusted_output: false,
             required_capabilities: Vec::new(),
         }

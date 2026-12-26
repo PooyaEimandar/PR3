@@ -12,6 +12,7 @@ mod hash;
 mod intent;
 mod policy;
 mod receipt;
+mod rule;
 
 pub use audit::{Broken, Chain, Entry, Event, verify};
 pub use gate::{ApprovalRequest, Gate, GateError, Submitted};

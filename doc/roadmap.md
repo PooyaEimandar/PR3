@@ -31,6 +31,8 @@ Part of the [PR3 documentation](README.md). Reviewed 24 December 2026 against Ru
 
 **Exit.** Pass the reference workflows on a physical Android handset and repeat the shared workflows on macOS. Record the timing baseline and rerun failures on the corrected build. A privacy breach, lost or silently modified data, an unintended send or a call that requires killing the app blocks acceptance. Start the 30-day usefulness trial once the handset passes.
 
+**Beside this step,** on a separate branch: abilities the user adds, Programming first ([RFC-004](rfc/004-abilities.md)). The phone checks run on one frozen version and come first when they find a serious fault.
+
 #### Next — recover private work and verify one action
 
 - Run the [phone and computer checklist](continuity-checklist.md) in both directions. Disconnect during transfer, restart, retry and delete while offline. Require one editable owner, no duplicate turn or action, and no resurrection after deletion. Explain missing source snapshots on the receiving device.

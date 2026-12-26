@@ -25,7 +25,6 @@ PR3 is an open-source, privacy-first personal AI runtime that works **offline on
 | [Browser app](doc/development.md#browser-workspace) | Open a local model in your browser to chat, process photos, and review spreadsheets. |
 | [Server and embedded tools](doc/excel-analysis.md#server-and-embedded-hosts) | Use local commands or Rust APIs to analyze spreadsheets and [convert photos to Excel](doc/photos-to-excel.md#embedded-hosts). |
 | [Encrypted storage](doc/development.md#encrypted-local-storage) | The native app encrypts saved chats and memories and keeps the key in your device’s secure storage. |
-| [Action approvals](doc/security.md) | The runtime checks sensitive actions against policy, requires one-time approval, and logs the outcome. |
 
 **Security benchmarks.** In four earlier [AgentDojo](https://arxiv.org/abs/2406.13352) suites, PR3 blocked every tested prompt injection that required a tool call. A plain tool-calling loop using the same model let up to 57% through. These [results](doc/benchmarks.md#86-results-so-far) do not certify the current document build.
 

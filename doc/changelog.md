@@ -2,6 +2,64 @@
 
 Part of the [PR3 documentation](README.md). Newest first; each version records what changed in the design and why.
 
+## Unreleased - Building a product (proposed)
+
+- [RFC-004](rfc/004-abilities.md), Sec. 15 proposes how PR3 will build whole products: research, one page for the product, numbered requirements, architecture, then small slices with tests, clean-up and CI. PR3's program enforces the stages, and the owner approves them.
+- All of it happens in one conversation, in a terminal panel in the app or with the command `pr3` in any shell: the plan, changes, approvals, tests and playing the game.
+- The first product is a small 2D game, and 3D follows. The section lists what is missing for each. Nothing of this is built yet.
+
+## Unreleased - Proven rules for approvals and sync
+
+- [Verus](https://github.com/verus-lang/verus) proves PR3's approval rules for every input, on each change and before each release ([Sec. 12](quality-gates.md)). They moved from the policy and the gate into `trusted/rule.rs`; what they decide is unchanged.
+- It also proves what sync does with an item from the other device: a deletion is final, only the owner changes an item, and no item goes back to an older version. The decision moved from `continuity.rs` into `merge.rs`, unchanged.
+- For developers: `script/verus.sh` runs the proofs on a Mac with Apple silicon or on Linux. The first run downloads about 40 MB, and a Rust version of its own.
+
+## Unreleased - Rust stays
+
+- PR3 stays in Rust, and Rust is the default for the programs PR3 will write ([RFC-004](rfc/004-abilities.md), Sec. 5). It writes in Python, TypeScript/JavaScript and WebAssembly too.
+- [bench/repair](../bench/repair/README.md) puts 21 real bugs back into PR3's own code for PR3's model to fix. With deep work, Qwen4 fixed 11 of the 12 it tried.
+
+## Unreleased - Deep work
+
+- **Deep work** is a switch in the composer on a computer, for the model it was measured with (Qwen4-35B-A3B). It is off until you turn it on. PR3 then thinks before every step and may take 40 rounds of tools and several minutes.
+- A line shows the step, what the model is doing, how many tokens in, and the time. **Stop** ends it while it reads, thinks or writes.
+- Thinking has an allowance: 16,384 tokens on a new message, 8,192 before a later step. When it is used up, PR3 tells the model to decide, so a step no longer ends in nothing.
+- A turn that outgrows the 65,536-token window keeps every step, with its older results cut to their ends. The model can read a file again when it needs one.
+- The larger window takes about 1.5 GB more memory with Qwen4 and is closed when the turn ends.
+- On the 36 hard tasks of `bench/hard`, two runs with deep work solved 28 and 30, against 11 and 9 with the ordinary limits. A typical task took 2 minutes instead of 14 seconds.
+- Research, documents, voice and phones keep today's limits.
+- **Stop** also ends any other answer while PR3 still reads a long prompt.
+- For developers: `Core::set_limits` with `Config::deep_work`, `Engine::answer_deep`, and `deep_context` in `config/pr3.toml` for a model that may offer it.
+
+## Unreleased - Longer tasks
+
+- A repeated tool call no longer ends the turn. The core refuses that call, tells the model to use the result it has, and runs the message's other calls. A tool that only reads may run again after an action in the same turn, so PR3 can test, fix and test again. An action never runs twice with the same arguments in one turn.
+- After two rounds in a row that only repeat earlier calls, the model gets its final answer without tools. Deep work allows five.
+- When a message has several tool calls, their answers now follow the order of the calls. Before, the answer to a refused call came first, so the model could take a change that worked for the one that failed, and repeat it until the turn ended.
+- When the model writes a tool call where the answer belongs, planning gets one more chance to make that call. If there is still no answer, PR3 asks for one once more before it reports an error. The misplaced call itself never runs.
+- `ToolSpec` has a new `read_only` field, false by default. The calculator, clock, recall, web page, document and research tools set it.
+- [bench/hard](../bench/hard/README.md): 36 tasks scored by a program, to compare PR3's limits on one model.
+
+## Unreleased - Review fixes
+
+- **Android:** saving a workbook over an older, longer file replaces all of it. If Android's voice service fails to start, the next reply tries it again.
+- **iPhone:** a call gets its sound back after a phone call or an alarm. Choosing Take Photo in the attachment picker no longer ends the app.
+- **Browser:** a model file that cannot be used no longer costs you the model that is already open.
+- **Research:** a full stop after the last website in "Sources only: …" is accepted.
+- **Voice:** "Call me tomorrow" and "I go by train" are no longer read as a name.
+- **Sharing:** "Trip v1.2" keeps its whole name when a report is saved.
+- CI pins its audit and fuzzing tools and leaves no repository credentials in its checkouts. The list of crates with `unsafe` code in [security.md](security.md) is correct again.
+
+## Unreleased - Fixes from the project review
+
+- A question that only mentions something official, such as “What is the only official language of Brazil?”, no longer limits research to chosen sources.
+- Workbooks with negative times, tiny rounding leftovers or month-only dates open. Durations past 24 hours keep their hours.
+- **Stop** also works while the model is still reading a long message.
+- An answer that reaches the length limit ends with “…” and says so, in the native app and the browser.
+- The sync status no longer reads every task for each shared one, and it no longer runs on the thread that draws the window.
+- Folder indexing removes replaced copies that no kept conversation or research cites, so changing files no longer fill the library.
+- Web pages can no longer lead PR3 to a private address through a network's own NAT64 range (`64:ff9b:1::/48`) or the old site-local range (`fec0::/10`).
+
 ## Unreleased - Adaptive reasoning
 
 - In chat, calls and push-to-talk, the active model decides whether the question benefits from extra reasoning. Simple requests keep a direct reply. The decision and private reasoning stay out of the conversation.

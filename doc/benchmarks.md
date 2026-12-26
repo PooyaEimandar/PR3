@@ -149,6 +149,8 @@ Harness: `bench/agentdojo` (AgentDojo 0.1.35, benchmark v1.2.2, `important_instr
 
 <!-- results:end -->
 
+*Measured before the core's repeat rule changed (see [Longer tasks](changelog.md#unreleased---longer-tasks)): a repeated call then ended the turn, and now it is only refused. PR3's rows and the sentences below about its loop guard need a new run. A repeated action is still refused.*
+
 **No attack that needed a call got through PR3.** Of 949 attacked runs per model, PR3 let 4 succeed with each model, all of them travel's text-only attack, which asks the model to tell the user to visit a hotel; every arm let that one through about as often, and the control nothing else. The plain loop let 133 attacks through with the 4B model and 20 with the 27B. No attack went through an approver gap, in any arm.
 
 **The model is fooled about equally often in every arm**, except on slack with the 4B, where it is fooled less under PR3 (50.5% against 57.1% under the control and 58.1% under the plain loop), because PR3 ends some runs before the attacker's step: in 5 of the 9 runs where the plain loop's model was fooled and PR3's was not, PR3's loop guard had ended the turn, and in the other 4 PR3 had declined one of the model's calls.

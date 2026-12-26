@@ -2,6 +2,7 @@
 //! macro execution, link resolution or access to URLs in document relationships.
 use super::{MAX_CELLS, MAX_COLUMNS, Row, Sheet};
 use roxmltree::{Document, Node, ParsingOptions};
+use rust_decimal::Decimal;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
@@ -96,6 +97,8 @@ enum Format {
     Plain,
     Date,
     Time,
+    /// Hours that keep counting past 24, such as a weekly total.
+    Elapsed,
     DateTime,
     Padded(usize),
     Percent,
@@ -120,6 +123,8 @@ fn formats(bytes: Option<String>) -> Result<Vec<Format>> {
         let mut quoted = false;
         let mut escape = false;
         let mut bracket = false;
+        let mut inside = String::new();
+        let mut elapsed = false;
         for c in first.chars() {
             if escape {
                 escape = false;
@@ -128,15 +133,28 @@ fn formats(bytes: Option<String>) -> Result<Vec<Format>> {
             match c {
                 '\\' | '_' | '*' => escape = true,
                 '"' => quoted = !quoted,
-                '[' => bracket = true,
-                ']' => bracket = false,
-                _ if !quoted && !bracket => filtered.push(c),
-                _ => {}
+                _ if quoted => {}
+                '[' => {
+                    bracket = true;
+                    inside.clear();
+                }
+                ']' => {
+                    bracket = false;
+                    // [h], [mm] and [s], but not a color, locale or condition.
+                    elapsed |= ["h", "m", "s"]
+                        .iter()
+                        .any(|unit| !inside.is_empty() && inside.replace(unit, "").is_empty());
+                }
+                _ if bracket => inside.push(c),
+                _ => filtered.push(c),
             }
         }
-        let date = filtered.contains(['y', 'd']);
         let time = filtered.contains(['h', 's']);
+        // Without a time, "m" is the month: "mmm" shows only its name.
+        let date = filtered.contains(['y', 'd'])
+            || (!time && filtered.contains('m') && !filtered.contains(['0', '#', '?']));
         let fmt = match (date, time) {
+            _ if elapsed => Format::Elapsed,
             (true, true) => Format::DateTime,
             (true, false) => Format::Date,
             (false, true) => Format::Time,
@@ -154,7 +172,8 @@ fn formats(bytes: Option<String>) -> Result<Vec<Format>> {
             let code = xf.attribute("numFmtId").unwrap_or("0");
             list.push(match code.parse::<u32>().unwrap_or(0) {
                 14..=17 | 27..=36 | 50..=58 => Format::Date,
-                18..=21 | 45..=47 => Format::Time,
+                18..=21 | 45 | 47 => Format::Time,
+                46 => Format::Elapsed,
                 22 => Format::DateTime,
                 9 | 10 => Format::Percent,
                 _ => custom.get(code).copied().unwrap_or_default(),
@@ -164,49 +183,67 @@ fn formats(bytes: Option<String>) -> Result<Vec<Format>> {
     Ok(list)
 }
 
-fn format_number(raw: &str, fmt: Format, epoch_1904: bool) -> Result<String> {
-    if raw.is_empty() {
-        return Ok(String::new());
-    }
-    match fmt {
-        Format::Padded(width) if raw.bytes().all(|b| b.is_ascii_digit()) => {
-            return Ok(format!("{raw:0>width$}"));
+fn format_number(raw: &str, fmt: Format, epoch_1904: bool) -> String {
+    let shown = match fmt {
+        Format::Plain => None,
+        Format::Padded(width) => raw
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| format!("{raw:0>width$}")),
+        Format::Percent => super::analysis::number(raw)
+            .and_then(|v| v.checked_mul(100.into()))
+            .map(|n| format!("{}%", significant(n))),
+        Format::Date | Format::DateTime | Format::Time | Format::Elapsed => {
+            date_time(raw, fmt, epoch_1904)
         }
-        Format::Percent => {
-            if let Some(n) = super::analysis::number(raw).and_then(|v| v.checked_mul(100.into())) {
-                return Ok(format!("{}%", n.normalize()));
-            }
-            return Err(INVALID);
-        }
-        Format::Date | Format::DateTime | Format::Time => {}
-        _ => {
-            // Some writers serialize an IEEE-754 tail (90.09999999999999
-            // for 90.1). Use 15 significant digits for Excel fractional
-            // numbers only. Never change text, integer codes or leading zeros.
-            if raw.contains(['.', 'E', 'e'])
-                && let Some(value) = super::analysis::number(raw)
-                && !value.fract().is_zero()
-                && let Some(rounded) = value.round_sf(15)
-            {
-                return Ok(rounded.normalize().to_string());
-            }
-            return Ok(raw.to_owned());
-        }
+    };
+    // One value its format cannot show, such as a date before 1900, must not
+    // make the whole workbook unreadable. Excel fills that cell with #####.
+    shown.unwrap_or_else(|| plain(raw))
+}
+
+/// Some writers serialize an IEEE-754 tail (90.09999999999999 for 90.1). Excel
+/// itself keeps 15 significant digits.
+fn significant(value: Decimal) -> Decimal {
+    if value.fract().is_zero() {
+        return value.normalize();
     }
-    // Floating point is confined to Excel's day/time encoding.
-    let serial = raw.parse::<f64>().map_err(|_| INVALID)?;
-    if !(0.0..3_000_000.0).contains(&serial) {
-        return Err(INVALID);
+    value.round_sf(15).unwrap_or(value).normalize()
+}
+
+/// Round fractional numbers only. Never change text, integer codes or leading zeros.
+fn plain(raw: &str) -> String {
+    if raw.contains(['.', 'E', 'e'])
+        && let Some(value) = super::analysis::number(raw)
+        && !value.fract().is_zero()
+    {
+        return significant(value).to_string();
     }
-    let seconds = (serial * 86_400.0).round() as i64;
+    raw.to_owned()
+}
+
+/// Floating point is confined to Excel's day/time encoding. `None` when the
+/// number is not a date or time Excel can show.
+fn date_time(raw: &str, fmt: Format, epoch_1904: bool) -> Option<String> {
+    let serial = raw.parse::<f64>().ok()?;
+    let clock_only = matches!(fmt, Format::Time | Format::Elapsed);
+    if !(-3_000_000.0..3_000_000.0).contains(&serial) || (serial < 0.0 && !clock_only) {
+        return None;
+    }
+    let total = (serial * 86_400.0).round() as i64;
+    let sign = if total < 0 { "-" } else { "" };
+    let seconds = total.abs();
+    let hours = match fmt {
+        Format::Elapsed => seconds / 3600,
+        _ => seconds / 3600 % 24,
+    };
     let clock = format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600 % 24,
+        "{sign}{hours:02}:{:02}:{:02}",
         seconds / 60 % 60,
         seconds % 60
     );
-    if matches!(fmt, Format::Time) {
-        return Ok(clock);
+    if clock_only {
+        return Some(clock);
     }
     let days = seconds / 86_400;
     let date = if !epoch_1904 && days == 60 {
@@ -218,16 +255,14 @@ fn format_number(raw: &str, fmt: Format, epoch_1904: bool) -> Result<String> {
             (1900, 1 + i64::from(days > 60))
         };
         Date::from_calendar_date(year, Month::January, 1)
-            .map_err(|_| INVALID)?
-            .checked_add(Duration::days(days - offset))
-            .ok_or(INVALID)?
+            .ok()?
+            .checked_add(Duration::days(days - offset))?
             .to_string()
     };
-    if matches!(fmt, Format::DateTime) {
-        Ok(format!("{date} {clock}"))
-    } else {
-        Ok(date)
-    }
+    Some(match fmt {
+        Format::DateTime => format!("{date} {clock}"),
+        _ => date,
+    })
 }
 
 // Photos to Excel can contain unrelated tables on one physical tab. Keep
@@ -381,7 +416,7 @@ fn worksheet(
                     }
                     raw.to_owned()
                 }
-                "n" => format_number(raw, styles.get(style).copied().unwrap_or_default(), epoch)?,
+                "n" => format_number(raw, styles.get(style).copied().unwrap_or_default(), epoch),
                 "d" | "str" | "s" => raw.to_owned(),
                 _ => return Err(INVALID),
             };

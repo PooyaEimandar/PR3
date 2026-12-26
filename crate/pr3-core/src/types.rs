@@ -66,6 +66,11 @@ pub struct ToolSpec {
     /// confirmation path (docs Sec. 4.6).
     #[serde(default)]
     pub requires_confirmation: bool,
+    /// It only reads: running it changes nothing. Such a call may run again in the same
+    /// turn once another call may have changed what it reads, as running the tests again
+    /// after a fix does. False for actions and unknown effects, which never run twice.
+    #[serde(default)]
+    pub read_only: bool,
     /// Its results, including errors, may carry text from outside the user's control,
     /// such as a web page or response header. After any result from this tool, the core
     /// refuses consequential calls for the rest of the turn (docs RFC-002).
@@ -101,4 +106,6 @@ pub struct GenerationInfo<'a> {
     pub engine: &'a str,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// The answer reached its length limit before the model ended it.
+    pub truncated: bool,
 }

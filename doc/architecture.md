@@ -217,7 +217,7 @@ Sharing a task includes its chat. Private memory tool arguments and results are 
 
 ### 4.5 Learning architecture
 
-Separate **inference-time adaptation** from **weight updates**:
+Separate **inference-time adaptation** from **weight updates**. How PR3 works on its own code is in [RFC-004](rfc/004-abilities.md), Sec. 14.
 
 - **Trace capture:** task class, model version and backend class, tool choices, tokens, time, power, outcomes, errors, approvals (with privacy redaction).
 - **Feedback evaluator:** objective task result where measurable, plus user feedback as distinct signals.

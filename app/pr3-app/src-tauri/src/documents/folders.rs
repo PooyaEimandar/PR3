@@ -1,7 +1,7 @@
 //! The renderer can request a picker or revoke a row ID. Only native code handles
 //! folder capabilities. A single worker serializes scans and coalesces refreshes.
 use super::{extract, library};
-use pr3_memory_sqlite::document_folders::DocumentFolder;
+use pr3_memory_sqlite::{document_folders::DocumentFolder, documents::LIBRARY_FULL};
 use pr3_tool::documents::Library;
 use serde::Serialize;
 use std::{
@@ -74,6 +74,8 @@ pub fn start(app: &AppHandle) {
             let mut periodic = false;
             if let Ok(db) = library(&app) {
                 let state = app.state::<Scanner>();
+                // Before a scan, so copies left by earlier ones never use up its room.
+                prune(&app, &db);
                 let generation = state.generation.load(Ordering::Acquire);
                 let folders = db
                     .lock()
@@ -93,12 +95,14 @@ pub fn start(app: &AppHandle) {
                             break;
                         }
                         let result = open_tree(&app, &folder.grant).and_then(|tree| {
-                            scan(tree.as_ref(), &db, &folder, &current, &mut progress)
+                            let room = || prune(&app, &db) > 0;
+                            scan(tree.as_ref(), &db, &folder, &current, &room, &mut progress)
                         });
                         if let Err(e) = result {
                             progress.problem(&format!("{}: {e}", folder.label));
                         }
                     }
+                    prune(&app, &db);
                     progress.running = false;
                     publish(&app, &state, &progress);
                 }
@@ -116,6 +120,11 @@ pub fn start(app: &AppHandle) {
             }
         }
     });
+}
+/// Clears old copies nothing cites. A failure only leaves them for the next scan.
+fn prune(app: &AppHandle, db: &Library) -> usize {
+    app.try_state::<crate::host::Host>()
+        .map_or(0, |host| host.prune_documents(db).unwrap_or(0))
 }
 fn publish(app: &AppHandle, state: &Scanner, progress: &Progress) {
     if let Ok(mut p) = state.progress.lock() {
@@ -318,6 +327,8 @@ fn scan(
     db: &Library,
     folder: &DocumentFolder,
     current: &dyn Fn() -> bool,
+    // Tries to clear old copies out of a full library; false when none could go.
+    room: &dyn Fn() -> bool,
     progress: &mut Progress,
 ) -> Result<(), String> {
     let known = db
@@ -330,6 +341,7 @@ fn scan(
     let mut visited = HashSet::new();
     let mut complete = true;
     let mut count = 0;
+    let mut full = false;
     while let Some((parent, depth)) = dirs.pop() {
         if !current() {
             return Ok(());
@@ -408,15 +420,29 @@ fn scan(
                 if !current() {
                     return Ok(false);
                 }
-                db.lock()
-                    .map_err(|_| "Library unavailable")?
-                    .index_file_snapshot(
-                        &entry.name,
-                        &text,
-                        &bytes,
-                        Some((folder.id, &entry.key, &stamp)),
-                    )
-                    .map_err(|e| e.to_string())?;
+                let index = || -> Result<(), String> {
+                    db.lock()
+                        .map_err(|_| "Library unavailable")?
+                        .index_file_snapshot(
+                            &entry.name,
+                            &text,
+                            &bytes,
+                            Some((folder.id, &entry.key, &stamp)),
+                        )
+                        .map(drop)
+                        .map_err(|e| e.to_string())
+                };
+                match index() {
+                    // The copies this scan just replaced may be what fills it.
+                    Err(e) if e == LIBRARY_FULL && !full => {
+                        full = !room();
+                        if full {
+                            return Err(e);
+                        }
+                        index()?;
+                    }
+                    result => result?,
+                }
                 Ok(true)
             })();
             match result {
@@ -439,6 +465,86 @@ fn scan(
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink, sync::Arc};
+    /// Small files that all change on every `turn`.
+    struct Changing {
+        turn: std::cell::Cell<usize>,
+        files: usize,
+        dir: std::path::PathBuf,
+    }
+    impl Tree for Changing {
+        fn children(&self, _: Option<&str>) -> Result<Vec<Entry>, String> {
+            Ok((0..self.files)
+                .map(|n| Entry {
+                    key: format!("{n}.txt"),
+                    name: format!("{n}.txt"),
+                    directory: false,
+                    stamp: Some(self.turn.get().to_string()),
+                    size: None,
+                })
+                .collect())
+        }
+        fn open(&self, key: &str) -> Result<fs::File, String> {
+            let path = self.dir.join(key);
+            fs::write(&path, format!("copy{} of {key}", self.turn.get()))
+                .and_then(|()| fs::File::open(path))
+                .map_err(|e| e.to_string())
+        }
+    }
+    #[test]
+    fn a_full_library_makes_room_by_clearing_replaced_copies() {
+        let dir = std::env::temp_dir().join(format!("pr3-full-library-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db: Library = Arc::new(Mutex::new(
+            pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+        ));
+        db.lock()
+            .unwrap()
+            .allow_document_folder("grant", "Changing")
+            .unwrap();
+        let folder = db.lock().unwrap().document_folders().unwrap().remove(0);
+        // More than half the library: a full set of new copies does not fit beside the
+        // set it replaces.
+        const FILES: usize = 1200;
+        let tree = Changing {
+            turn: std::cell::Cell::new(1),
+            files: FILES,
+            dir: dir.clone(),
+        };
+        let walk = |room: &dyn Fn() -> bool| {
+            let mut progress = Progress::default();
+            scan(&tree, &db, &folder, &|| true, room, &mut progress).unwrap();
+            progress
+        };
+        let asked = std::cell::Cell::new(0);
+        let none = || {
+            asked.set(asked.get() + 1);
+            false
+        };
+        assert_eq!(walk(&none).indexed, FILES);
+        tree.turn.set(2);
+        let stuck = walk(&none);
+        assert!(stuck.indexed < FILES && stuck.message.contains("library is full"));
+        assert_eq!(asked.get(), 1, "once nothing can go, do not ask per file");
+
+        let clear = || {
+            let mut db = db.lock().unwrap();
+            let old = db.archived_documents().unwrap();
+            old.iter()
+                .filter(|id| db.remove_archived_document(**id).unwrap())
+                .count()
+                > 0
+        };
+        let resumed = walk(&clear);
+        assert_eq!(resumed.errors, 0, "{}", resumed.message);
+        assert_eq!(stuck.indexed + resumed.indexed, FILES);
+        clear();
+        let db = db.lock().unwrap();
+        assert_eq!(db.documents().unwrap().len(), FILES);
+        assert!(db.search_documents("copy1").unwrap().is_empty());
+        assert_eq!(db.search_documents("copy2").unwrap().len(), 5);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn changes_restart_deletion_and_revocation_preserve_citations_and_scope() {
         let base = std::env::temp_dir().join(format!("pr3-document-folder-{}", std::process::id()));
@@ -470,6 +576,7 @@ mod tests {
                 db,
                 &folder,
                 &|| true,
+                &|| false,
                 &mut p,
             )
             .unwrap();

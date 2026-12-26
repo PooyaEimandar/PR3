@@ -2,7 +2,7 @@
 
 Use this checklist for the [next PR3 milestone](roadmap.md#delivery-order). It describes tests to run. Keep each result open until a physical handset has completed it. A Mac can provide a comparison for shared features.
 
-The [24 December handset run](android-acceptance-2026-12-24.md) records observed results and open checks by build.
+The [24 December handset run](android-acceptance-2026-12-24.md) records observed results and open checks by build. The [run of build 1026](android-acceptance-2026-12-26.md) is open.
 
 Use synthetic data, a test thread and a new local destination for each export. Download the models you intend to test before going offline. For a local run, disconnect the paired computer. Test car audio only while parked.
 

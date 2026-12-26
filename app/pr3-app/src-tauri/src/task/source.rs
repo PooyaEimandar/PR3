@@ -104,6 +104,33 @@ impl Tasks {
         Ok(ids)
     }
 
+    /// The local row ids of every document a kept chat cites, in a tool's result or in
+    /// the reply whose references the chat view opens. Another device's file can share an
+    /// id with one here; it then counts as cited, which only keeps a copy longer.
+    pub(crate) fn cited_documents(&self) -> std::collections::HashSet<i64> {
+        let mut ids = std::collections::HashSet::new();
+        let mut cite = |text: &str| {
+            for rest in text.split("document:").skip(1) {
+                let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+                ids.extend(rest[..end].parse::<i64>());
+            }
+        };
+        for task in &self.tasks {
+            task.inherited.iter().for_each(|label| cite(label));
+            for (_, entry) in &task.chat {
+                match entry {
+                    Entry::Tool {
+                        sources: Some(labels),
+                        ..
+                    } => labels.iter().for_each(|label| cite(label)),
+                    Entry::Reply { text } => cite(text),
+                    _ => {}
+                }
+            }
+        }
+        ids
+    }
+
     pub(crate) fn with_descendants(&self, mut ids: Vec<SessionId>) -> Vec<SessionId> {
         loop {
             let before = ids.len();

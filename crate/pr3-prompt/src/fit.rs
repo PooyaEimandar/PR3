@@ -2,6 +2,7 @@
 //! tokenizer: whole exchanges are dropped from the start, and saved source evidence is
 //! excerpted before any user context is, never the system prompt or the last question.
 
+use crate::outline::{CUTS, outline};
 use crate::{ChatMessage, ChatRole, EngineError, PromptFormat, Rendered, ToolDef, render};
 
 /// What [`fit`] fits a prompt into.
@@ -13,6 +14,10 @@ pub struct Budget {
     pub max_new_tokens: u32,
     /// Whether the prompt allows the model's reasoning block.
     pub thinking: bool,
+    /// Whether older tool results of the last question's own turn may be cut to their ends
+    /// when even that turn alone does not fit: for deep work, whose turns outgrow any
+    /// window. Otherwise such a turn is too long.
+    pub outline: bool,
 }
 
 /// A prompt that fits, and the messages it was rendered from (some evidence excerpted).
@@ -155,6 +160,37 @@ pub fn fit<P>(
             return Ok(Fitted { prompt, window });
         }
     }
+    if budget.outline
+        && let Some(start) = window_starts(&roles).pop()
+    {
+        let window: Vec<ChatMessage> = system
+            .into_iter()
+            .chain(rest.get(start..).unwrap_or_default())
+            .cloned()
+            .collect();
+        let mut measure = |window: &[ChatMessage]| {
+            let window: Vec<_> = window.iter().collect();
+            tokenize(&render(format, &window, tools, budget.thinking))
+        };
+        // Freed a quarter of the window at a time: until the turn has grown by that much,
+        // each step cuts the same texts, so the engine keeps what it has read.
+        let quarter = (n_ctx / 4).max(1);
+        let over = (measure(&window).1 + room_for_answer).saturating_sub(n_ctx);
+        for cut in CUTS {
+            let mut goal = over.div_ceil(quarter) * quarter;
+            loop {
+                let (window, more) = outline(&window, goal, cut);
+                let (prompt, tokens) = measure(&window);
+                if tokens + room_for_answer <= n_ctx {
+                    return Ok(Fitted { prompt, window });
+                }
+                if !more {
+                    break;
+                }
+                goal += quarter;
+            }
+        }
+    }
     Err(EngineError::ContextFull {
         prompt_tokens: longest,
         n_ctx: budget.n_ctx,
@@ -185,6 +221,81 @@ fn window_starts(roles: &[ChatRole]) -> Vec<usize> {
 mod tests {
     use super::*;
     use ChatRole::{Assistant as A, Tool as T, User as U};
+
+    /// Four bytes to a token, as text is.
+    fn fit_in(
+        n_ctx: u32,
+        outline: bool,
+        messages: &[ChatMessage],
+    ) -> Result<Fitted<String>, EngineError> {
+        let budget = Budget {
+            n_ctx,
+            max_new_tokens: n_ctx / 4,
+            thinking: false,
+            outline,
+        };
+        fit(PromptFormat::Qwen4, messages, &[], budget, &mut |r| {
+            let text: String = r.pieces.iter().map(|p| p.text.as_str()).collect();
+            let tokens = text.len().div_ceil(4);
+            (text, tokens)
+        })
+    }
+
+    #[test]
+    fn a_turn_longer_than_the_window_keeps_its_outline_and_a_steady_start() {
+        let step = |n: usize| {
+            [
+                ChatMessage {
+                    tool_calls: vec![crate::ToolCallText {
+                        name: "read_file".into(),
+                        arguments: format!(r#"{{"path":"{n}.txt"}}"#),
+                    }],
+                    ..ChatMessage::new(A, "")
+                },
+                ChatMessage::new(T, format!("file {n}: {}", "text ".repeat(800))),
+            ]
+        };
+        let mut messages = vec![
+            ChatMessage::new(ChatRole::System, "Rules."),
+            ChatMessage::new(U, "Read them all."),
+        ];
+        let mut starts = Vec::new();
+        for n in 0..90 {
+            messages.extend(step(n));
+            let whole = fit_in(32_768, false, &messages);
+            let fitted = fit_in(32_768, true, &messages).unwrap();
+            assert_eq!(fitted.window.len(), messages.len(), "no step is dropped");
+            assert_eq!(fitted.window.last(), messages.last());
+            assert_eq!(fitted.window[1], messages[1]);
+            match whole {
+                Ok(whole) => assert_eq!(whole, fitted, "nothing is cut before it must be"),
+                Err(e) => {
+                    assert!(matches!(e, EngineError::ContextFull { .. }));
+                    starts.push(
+                        fitted
+                            .window
+                            .iter()
+                            .filter(|m| m.content.contains("bytes left out"))
+                            .count(),
+                    );
+                }
+            }
+        }
+        // Several steps in a row cut the same results, until there is little left to cut.
+        assert!(starts.len() > 50, "{starts:?}");
+        let mut steady = starts[..30].to_vec();
+        steady.dedup();
+        assert!(steady.len() <= 6, "{starts:?}");
+    }
+
+    #[test]
+    fn an_outline_cannot_make_a_message_of_the_user_fit() {
+        let messages = [ChatMessage::new(U, "long ".repeat(8000))];
+        assert!(matches!(
+            fit_in(4096, true, &messages),
+            Err(EngineError::ContextFull { .. })
+        ));
+    }
 
     #[test]
     fn windows_drop_whole_exchanges_but_never_the_last_question() {

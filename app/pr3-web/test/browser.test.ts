@@ -251,6 +251,19 @@ test("a user-selected local GGUF answers a chat with real token usage", {
     assert.equal(trace.model, basename(modelFile()));
     assert.ok(trace.total_tokens > 0);
     assert.match(trace.result, /Paris/i);
+    // Neither a file of another kind nor a broken GGUF costs the user the open model.
+    await openModels(page);
+    for (const text of ["invalid", "GGUF and nothing a model needs"]) {
+        await page.locator("#model-file").setInputFiles({
+            name: "broken.gguf", mimeType: "application/octet-stream", buffer: Buffer.from(text),
+        });
+        await page.getByText(/Model load failed.*Still using/).waitFor({ timeout: 120000 });
+        assert.equal(await page.locator("#mode").textContent(), basename(modelFile()));
+        await page.evaluate(() => { document.getElementById("model-status")!.textContent = ""; });
+    }
+    await page.getByRole("button", { name: "Close settings" }).click();
+    await send(page, "What is the capital of Italy? Answer in one word.");
+    assert.match((await lastTrace(page)).result, /Rome/i);
     t.diagnostic(trace.result + " (" + trace.total_tokens + " total tokens)");
     await send(page, "Use the calculate tool with the expression 1234 * 5678. Report its result.");
     const calculation = await lastTrace(page);
@@ -351,6 +364,28 @@ async function enableWeb(page: Page, domains?: string) {
 
 const hit = { title: "Harbor timetable", url: "https://example.org/timetable",
     raw_content: "The first harbor ferry departs at 07:35 each morning.", content: "Candidate snippet." };
+
+test("only a reply cut at the length limit says so", async t => {
+    const page = await open(t);
+    const kinds = await page.evaluate(async () => {
+        const { openSession, runTurn } = await import("./host.js");
+        const shown: string[][] = [];
+        for (const truncated of [true, false]) {
+            const info = { model: "test", engine: "test", prompt_tokens: 1, completion_tokens: 1, truncated };
+            const model = {
+                routeSearch: async () => ({ search: false, info: { ...info } }),
+                infer: async () => ({ content: "The first reason is…", tool_calls: [], info: { ...info } }),
+            };
+            const actions: View[] = [];
+            const core = await openSession();
+            try { await runTurn(core, "Why?", model, new AbortController().signal, a => actions.push(a)); }
+            finally { core.free(); }
+            shown.push(actions.map(a => a.type).filter(type => type === "reply" || type === "cut"));
+        }
+        return shown;
+    });
+    assert.deepEqual(kinds, [["reply", "cut"], ["reply"]]);
+});
 
 test("only enabled, locally routed public questions send the current text to search", async t => {
     const page = await open(t);

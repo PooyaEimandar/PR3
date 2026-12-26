@@ -1,6 +1,7 @@
 //! Explicit per-item sharing with one paired device. Versions belong to a single
 //! writer. Ownership moves durably before delivery; a lost reply never grants it back.
 //! The journal contains identifiers only. Deletions redact the live outbox as well.
+use crate::merge::{Merge, Owner, Version, merge};
 use crate::{SqliteMemory, StoredTask, TaskState, error};
 use pr3_core::trusted::Hash;
 use pr3_memory::{
@@ -187,6 +188,19 @@ impl SqliteMemory {
             })
             .map_err(error)
     }
+    /// The paired device, if any was ever chosen, and whether sharing with it is on.
+    /// Unlike [`Self::continuity_info`], reads no shared item.
+    pub fn continuity_scope(&self) -> Result<(Option<String>, bool), MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT peer,enabled FROM continuity_state WHERE id=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(error)
+    }
+    /// Everything the status shows. Reads each shared item to see whether it still fits,
+    /// so internal checks ask [`Self::continuity_scope`] instead.
     pub fn continuity_info(&self) -> Result<Info, MemoryError> {
         let mut info = self.conn.query_row("SELECT enabled,peer,last_sync,(SELECT COUNT(*) FROM continuity_records WHERE sequence>acknowledged) FROM continuity_state WHERE id=1", [], |r| Ok(Info{enabled:r.get(0)?,peer:r.get(1)?,last_sync:r.get::<_,Option<i64>>(2)?.map(|v|v as u64),pending:r.get::<_,i64>(3)? as u64,generation:0,items:vec![]})).map_err(error)?;
         info.generation = self.continuity_generation()?;
@@ -239,7 +253,7 @@ impl SqliteMemory {
     /// Pairing enables it; unpairing disables it without discarding replicas or tombstones.
     /// An existing scope cannot be reassigned to a different peer's identity.
     pub fn continuity_pairing(&mut self, peers: &[String]) -> Result<(), MemoryError> {
-        let current = self.continuity_info()?.peer;
+        let (current, _) = self.continuity_scope()?;
         let paired = current
             .as_ref()
             .filter(|key| peers.contains(key))
@@ -260,7 +274,7 @@ impl SqliteMemory {
         if !key(peer) || peer == self.identity()? {
             return Err(fail("Invalid continuity peer"));
         }
-        let old = self.continuity_info()?.peer;
+        let (old, _) = self.continuity_scope()?;
         if old.as_deref().is_some_and(|p| p != peer) {
             return Err(fail(
                 "Continuity is bound to another device. Recover needed copies and reset continuity before choosing a different peer.",
@@ -276,8 +290,8 @@ impl SqliteMemory {
         Ok(())
     }
     fn permitted(&self, peer: &str) -> Result<(), MemoryError> {
-        let info = self.continuity_info()?;
-        if !info.enabled || info.peer.as_deref() != Some(peer) {
+        let (paired, enabled) = self.continuity_scope()?;
+        if !enabled || paired.as_deref() != Some(peer) {
             return Err(fail(
                 "Pair these devices to sync their selected memories and tasks.",
             ));
@@ -332,8 +346,7 @@ impl SqliteMemory {
                 Content::Memory(m)
             }
             "task" => {
-                let Some(mut task) = self.tasks()?.into_iter().find(|t| t.record.id == id as u64)
-                else {
+                let Some(mut task) = self.task(id)? else {
                     return Ok(None);
                 };
                 task.record.id = 0;
@@ -356,9 +369,9 @@ impl SqliteMemory {
         move_ownership: bool,
         now: Timestamp,
     ) -> Result<(), MemoryError> {
-        let info = self.continuity_info()?;
-        let peer = info
-            .peer
+        let peer = self
+            .continuity_scope()?
+            .0
             .ok_or_else(|| fail("Choose a paired device first"))?;
         self.permitted(&peer)?;
         self.continuity_writable(kind, id)?;
@@ -642,32 +655,50 @@ impl SqliteMemory {
                 if c.kind != kind {
                     return Err(fail("Continuity item kind changed"));
                 }
-                if deleted {
-                    install = false
-                } else if c.payload.is_some() {
-                    if c.epoch == epoch && c.revision == revision {
-                        let saved: Option<String> = tx
-                            .query_row(
-                                "SELECT payload FROM continuity_records WHERE gid=?1",
-                                [&c.id],
-                                |r| r.get(0),
-                            )
-                            .map_err(error)?;
-                        let saved = if c.kind == "task" {
-                            saved.as_deref().map(safe_payload).transpose()?
-                        } else {
-                            saved
-                        };
-                        if c.owner != owner || c.payload != saved {
-                            return Err(fail("Conflicting record version; no changes applied."));
-                        }
+                let same_version = c.epoch == epoch && c.revision == revision;
+                let same = same_version && c.owner == owner && c.payload.is_some() && {
+                    let saved: Option<String> = tx
+                        .query_row(
+                            "SELECT payload FROM continuity_records WHERE gid=?1",
+                            [&c.id],
+                            |r| r.get(0),
+                        )
+                        .map_err(error)?;
+                    let saved = if c.kind == "task" {
+                        saved.as_deref().map(safe_payload).transpose()?
+                    } else {
+                        saved
+                    };
+                    c.payload == saved
+                };
+                let owned_by = |owner: &str| {
+                    if owner == me {
+                        Owner::ThisDevice
+                    } else if owner == peer {
+                        Owner::Peer
+                    } else {
+                        Owner::Another
                     }
-                    if c.epoch < epoch || (c.epoch == epoch && c.revision <= revision) {
-                        install = false
-                    } else if owner != peer
-                        || !((c.epoch == epoch && c.owner == owner)
-                            || (c.epoch == epoch + 1 && c.owner == me && c.revision == 1))
-                    {
+                };
+                let here = Version {
+                    deleted,
+                    owner: owned_by(&owner),
+                    epoch,
+                    revision,
+                };
+                let sent = Version {
+                    deleted: c.payload.is_none(),
+                    owner: owned_by(&c.owner),
+                    epoch: c.epoch,
+                    revision: c.revision,
+                };
+                match merge(here, sent, same) {
+                    Merge::Install => {}
+                    Merge::Keep => install = false,
+                    Merge::OtherContent => {
+                        return Err(fail("Conflicting record version; no changes applied."));
+                    }
+                    Merge::NotTheOwner => {
                         return Err(fail("Conflicting ownership; no changes applied."));
                     }
                 }
@@ -867,7 +898,7 @@ impl SqliteMemory {
         id: i64,
         now: Timestamp,
     ) -> Result<i64, MemoryError> {
-        if self.continuity_info()?.enabled {
+        if self.continuity_scope()?.1 {
             return Err(fail(
                 "Unpair the other device before recovering a separate copy.",
             ));
@@ -1277,6 +1308,31 @@ mod tests {
             n.recent(10, Timestamp(100)).unwrap()[0].text,
             "Dentist at 14:00"
         );
+    }
+    #[test]
+    fn sharing_and_status_read_only_the_shared_tasks() {
+        let (mut p, _) = pair();
+        for id in [1, 2] {
+            p.save_task(&crate::TaskRecord {
+                id,
+                title: format!("Task {id}"),
+                parent: None,
+                state: TaskState::Done,
+                updated_at: Timestamp(1),
+            })
+            .unwrap();
+        }
+        // Reading this one fails, so any check that still loads every task does too.
+        p.conn
+            .execute("UPDATE tasks SET inherited='unreadable' WHERE id=2", [])
+            .unwrap();
+        assert!(p.tasks().is_err());
+        p.continuity_share("task", 1, false, Timestamp(10)).unwrap();
+        let info = p.continuity_info().unwrap();
+        assert_eq!(info.items.len(), 1);
+        assert!(info.items[0].problem.is_none());
+        assert_eq!(p.continuity_scope().unwrap(), (info.peer, info.enabled));
+        assert!(p.continuity_share("task", 3, false, Timestamp(10)).is_err());
     }
     #[test]
     fn unpair_blocks_sync_and_allows_recovery_then_repair_delivers_tombstones() {

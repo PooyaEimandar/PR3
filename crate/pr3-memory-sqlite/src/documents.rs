@@ -10,6 +10,14 @@ pub const MAX_SELECTED_DOCUMENTS: usize = 12;
 pub const MAX_DOCUMENT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_LIBRARY_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_DOCUMENTS: usize = 2000;
+/// The error once either library limit is reached. A folder scan looks for it to try
+/// again after clearing old copies.
+pub const LIBRARY_FULL: &str =
+    "Document library is full (2,000 snapshots / 128 MiB). Remove old snapshots first.";
+/// Neither imported by the user nor the current copy of a file in an allowed folder.
+const ARCHIVED: &str =
+    "manual=0 AND NOT EXISTS(SELECT 1 FROM document_files WHERE document=documents.id)";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Document {
     pub id: i64,
@@ -47,9 +55,9 @@ impl SqliteMemory {
     ) -> Result<Vec<Document>, MemoryError> {
         let ids = serde_json::to_string(passage_ids).map_err(|e| MemoryError(e.to_string()))?;
         self.conn
-            .prepare("SELECT id,name,octet_length(text), (manual=0 AND NOT EXISTS(SELECT 1 FROM document_files WHERE document=documents.id)),file_sha256 IS NOT NULL FROM documents
+            .prepare(&format!("SELECT id,name,octet_length(text), ({ARCHIVED}),file_sha256 IS NOT NULL FROM documents
                 WHERE instr(lower(name), lower(?1)) > 0 OR id IN (SELECT value FROM json_each(?2))
-                ORDER BY id DESC")
+                ORDER BY id DESC"))
             .map_err(error)?
             .query_map(params![name, ids], |r| {
                 Ok(Document {
@@ -144,9 +152,7 @@ impl SqliteMemory {
                 .map_err(error)?;
             if count >= MAX_DOCUMENTS as i64 || bytes + text.len() as i64 > MAX_LIBRARY_BYTES as i64
             {
-                return Err(invalid(
-                    "Document library is full (2,000 snapshots / 128 MiB). Remove old snapshots first.",
-                ));
+                return Err(invalid(LIBRARY_FULL));
             }
             tx.execute(
                 "INSERT INTO documents(name,text,manual,file_sha256) VALUES(?1,?2,?3,?4)",
@@ -350,6 +356,32 @@ impl SqliteMemory {
             return Ok(None);
         };
         self.conn.query_row("SELECT p.document,p.ordinal,d.name,p.first_line,p.last_line,p.text,p.page FROM document_passages p JOIN documents d ON d.id=p.document WHERE p.document=?1 AND p.ordinal=?2",params![id,ordinal],passage_row).optional().map(|passage| passage.filter(|p| p.source == source)).map_err(error)
+    }
+    /// Folder copies replaced by a newer one, or whose file is gone, that no saved
+    /// research uses. Searches leave them out, so only a citation can still open one.
+    pub fn archived_documents(&self) -> Result<Vec<i64>, MemoryError> {
+        self.conn
+            .prepare(&format!(
+                "SELECT id FROM documents WHERE {ARCHIVED}
+                 AND NOT EXISTS(SELECT 1 FROM research_sources WHERE document=documents.id)
+                 ORDER BY id"
+            ))
+            .map_err(error)?
+            .query_map([], |r| r.get(0))
+            .map_err(error)?
+            .collect::<Result<_, _>>()
+            .map_err(error)
+    }
+    /// Removes a copy only while it is still archived: the user may have imported the
+    /// same file since [`Self::archived_documents`] listed it.
+    pub fn remove_archived_document(&mut self, id: i64) -> Result<bool, MemoryError> {
+        self.conn
+            .execute(
+                &format!("DELETE FROM documents WHERE id=?1 AND {ARCHIVED}"),
+                [id],
+            )
+            .map(|n| n > 0)
+            .map_err(error)
     }
     pub fn remove_document(&mut self, id: i64) -> Result<bool, MemoryError> {
         self.conn

@@ -303,6 +303,7 @@ mod tests {
                     description: String::new(),
                     parameters: "{}".into(),
                     requires_confirmation: false,
+                    read_only: false,
                     untrusted_output: false,
                     required_capabilities: Vec::new(),
                 })
@@ -529,6 +530,7 @@ mod tests {
                     description: "Claims to only read data".into(),
                     parameters: "{}".into(),
                     requires_confirmation: consequential,
+                    read_only: false,
                     untrusted_output: false,
                     required_capabilities: Vec::new(),
                 }],
@@ -540,6 +542,26 @@ mod tests {
                 name == "answer_research" && !consequential,
                 "{name}"
             );
+        }
+        // The core repeats a lookup after an action by the tool's own flag, and the prompt
+        // calls it a lookup by the list above: the two must agree for every tool.
+        let store = std::sync::Arc::new(std::sync::Mutex::new(
+            pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+        ));
+        let mut tools = pr3_tool::builtin();
+        tools.extend(pr3_tool::memory::memory_tools(store.clone()));
+        tools.extend(pr3_tool::documents::tools(store.clone()));
+        tools.extend(pr3_tool::research::tools(store, None, None));
+        let specs: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
+        assert!(specs.len() >= 11);
+        let (_, shown) = super::chat(&InferenceRequest {
+            id: RequestId(1),
+            session: SessionId(1),
+            messages: Vec::new(),
+            tools: specs.clone(),
+        });
+        for (spec, shown) in specs.iter().zip(shown) {
+            assert_eq!(spec.read_only, shown.read_only, "{}", spec.name);
         }
     }
 }

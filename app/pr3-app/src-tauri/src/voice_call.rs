@@ -662,7 +662,7 @@ const NAME_AMONG: usize = 500;
 pub(crate) fn name_in(memory: &str) -> Option<String> {
     let text = memory.trim().replace('\u{2019}', "'");
     let lower = text.to_ascii_lowercase();
-    let rest = [
+    let (said, rest) = [
         "the user's name is ",
         "the user's first name is ",
         "the user's preferred name is ",
@@ -684,13 +684,25 @@ pub(crate) fn name_in(memory: &str) -> Option<String> {
         "call me ",
     ]
     .iter()
-    .find_map(|said| lower.starts_with(said).then(|| &text[said.len()..]))?;
+    .find_map(|said| {
+        Some((
+            *said,
+            text.get(said.len()..).filter(|_| lower.starts_with(said))?,
+        ))
+    })?;
     let name = rest
         .split_whitespace()
         .next()?
         .trim_matches(|c: char| !c.is_alphanumeric());
     let first = name.chars().next()?;
+    // "Call me tomorrow", "Call me Monday" and "I go by train" give no name.
+    let loose = said.ends_with("call me ") || said.ends_with(" by ");
+    let day = matches!(
+        name.to_ascii_lowercase().as_str(),
+        "monday" | "tuesday" | "wednesday" | "thursday" | "friday" | "saturday" | "sunday"
+    );
     (first.is_alphabetic()
+        && !(loose && (first.is_lowercase() || day))
         && name.chars().count() <= 64
         && !matches!(name.to_ascii_lowercase().as_str(), "not" | "never")
         && name
@@ -3152,6 +3164,12 @@ mod tests {
             ("The user’s first name is Pooya.", Some("Pooya")),
             ("The user is named Ada Lovelace.", Some("Ada")),
             ("Please call me Mo.", Some("Mo")),
+            ("Call me tomorrow.", None),
+            ("Please call me Monday.", None),
+            ("I go by train.", None),
+            ("I go by Ada.", Some("Ada")),
+            ("Call me Faraday.", Some("Faraday")),
+            ("My name is ada", Some("ada")),
             ("The user's name is 42.", None),
             ("The user's name is", None),
             ("The user likes tea.", None),

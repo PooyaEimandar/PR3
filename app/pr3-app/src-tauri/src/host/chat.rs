@@ -90,6 +90,10 @@ pub struct ChatControls {
     /// Said aloud in a voice conversation rather than typed: what PR3 keeps from it is
     /// marked for the user to audit (speech can mishear; anyone nearby can speak).
     pub spoken: bool,
+    /// Deep work (docs RFC-004): the user agreed that this answer may take minutes. A
+    /// model that offers none answers as usual.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deep: bool,
 }
 
 pub(super) struct TurnRouting<'a> {
@@ -101,6 +105,7 @@ pub(super) struct TurnRouting<'a> {
     pub controls: Option<ChatControls>,
     pub research: bool,
     pub documents: Option<document_lookup::Lookup>,
+    pub deep: Option<DeepTurn<'a>>,
 }
 impl ChatControls {
     // A website filter narrows sources. It must never override a local-only

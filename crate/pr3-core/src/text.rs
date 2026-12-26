@@ -19,6 +19,19 @@ pub(crate) fn push_clipped(out: &mut String, text: &str, max: usize) {
     out.push_str(CUT);
 }
 
+/// Cuts `text` to what [`push_clipped`] would have kept of it.
+pub(crate) fn clip_in_place(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text.push_str(CUT);
+}
+
 /// Every two-digit number, for writing decimals two digits at a time.
 const PAIRS: &[u8; 200] = b"0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849\
     5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";

@@ -58,7 +58,9 @@ class SharePlugin(private val activity: Activity) : Plugin(activity) {
     }
     try {
       require(uri.scheme == "content")
-      val file = activity.contentResolver.openFileDescriptor(uri, "w")
+      // "t" cuts a file the user replaces: since Android 10, "w" alone may leave the end
+      // of a longer one behind the new workbook.
+      val file = activity.contentResolver.openFileDescriptor(uri, "wt")
         ?: error("Could not open the new workbook")
       invoke.resolve(JSObject().apply { put("fd", file.detachFd()) })
     } catch (e: Exception) {

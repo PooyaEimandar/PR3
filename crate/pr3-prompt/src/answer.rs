@@ -1,6 +1,7 @@
 //! How an answer runs, whatever engine writes it: after tool results, planning prose
 //! never reaches the user, a repeated read-only plan gets one correction, and the
-//! answer comes from a separate tool-free pass under the source-data boundary.
+//! answer comes from a separate tool-free pass under the source-data boundary. A tool
+//! call written there never runs: the wish for it goes back to planning, once.
 
 use crate::{
     AnswerSettings, ChatMessage, ChatOutput, ChatRole, EngineError, ToolCallText, ToolDef,
@@ -17,6 +18,21 @@ pub type Once<'a> = dyn FnMut(
     ) -> Result<ChatOutput, EngineError>
     + 'a;
 
+/// How far back a repeated read counts as a repeat: beyond this many calls its result may
+/// have been cut to make room (see [`crate::Budget::outline`]). As the core counts it.
+const REREAD_AFTER: usize = 16;
+
+/// Status for planning after the answer pass wrote a tool call. It names no tool: the
+/// call is the model's text, and this message is the host's.
+const PLAN_AGAIN: &str = "Status: a tool call was written where the answer to the user \
+    belongs, so nothing was run. If the request still needs that call, make it now. If \
+    not, finish without a call.";
+
+/// Status for the second and last answer pass.
+const ANSWER_NOW: &str = "Status: the last attempt gave the user no answer. No tools can \
+    run now, so do not call one. Write the answer in plain text from the recorded \
+    results, and say which steps were not done or not checked.";
+
 /// Answers `messages` with `once` doing each generation. A conversation with tool
 /// results goes through the answer guard (and, while tools are offered, the repair of a
 /// repeated plan), with the engine's own settings; any other is one generation with
@@ -31,11 +47,11 @@ pub fn answer(
     once: &mut Once<'_>,
 ) -> Result<ChatOutput, EngineError> {
     if grammar.is_none() && messages.iter().any(|m| m.role == ChatRole::Tool) {
-        return guarded_answer(tools, on_text, &mut |offered, emit| {
+        return guarded_answer(messages, tools, on_text, &mut |history, offered, emit| {
             if offered.is_empty() {
-                once(messages, offered, None, AnswerSettings::default(), emit)
+                once(history, offered, None, AnswerSettings::default(), emit)
             } else {
-                repair_repeated_plan(messages, offered, emit, &mut |history, emit| {
+                repair_repeated_plan(history, offered, emit, &mut |history, emit| {
                     once(history, offered, None, AnswerSettings::default(), emit)
                 })
             }
@@ -49,38 +65,61 @@ pub fn answer(
 /// normal approval policy. Once planning ends without a call, generate a fresh
 /// tool-free answer under the source-data boundary.
 fn guarded_answer<F>(
+    messages: &[ChatMessage],
     tools: &[ToolDef],
     on_text: &mut dyn FnMut(&str) -> bool,
     generate: &mut F,
 ) -> Result<ChatOutput, EngineError>
 where
-    F: FnMut(&[ToolDef], &mut dyn FnMut(&str) -> bool) -> Result<ChatOutput, EngineError>,
+    F: FnMut(
+        &[ChatMessage],
+        &[ToolDef],
+        &mut dyn FnMut(&str) -> bool,
+    ) -> Result<ChatOutput, EngineError>,
 {
-    if !on_text("") {
-        return Err(EngineError::Stopped);
-    }
-    let planning = if tools.is_empty() {
-        ChatOutput::default()
-    } else {
-        let mut out = generate(tools, &mut |_| on_text(""))?;
+    // Every pass is private: `on_text` only says whether to go on.
+    let mut pass = |history: &[ChatMessage], offered: &[ToolDef], earlier: &ChatOutput| {
+        if !on_text("") {
+            return Err(EngineError::Stopped);
+        }
+        let mut out = generate(history, offered, &mut |_| on_text(""))?;
+        include_usage(&mut out, earlier);
+        if !on_text("") {
+            return Err(EngineError::Stopped);
+        }
+        Ok(out)
+    };
+    let with_status = |status: &str| {
+        let mut history = messages.to_vec();
+        history.push(ChatMessage::new(ChatRole::System, status));
+        history
+    };
+    let unusable = |out: &ChatOutput| !out.tool_calls.is_empty() || out.text.trim().is_empty();
+
+    let mut used = ChatOutput::default();
+    if !tools.is_empty() {
+        used = pass(messages, tools, &used)?;
         // Keep call context for the host's existing history policy, but never stream
         // it. The app already removes completion claims accompanying proposals.
-        if !out.tool_calls.is_empty() {
-            if !on_text("") {
-                return Err(EngineError::Stopped);
-            }
-            return Ok(out);
+        if !used.tool_calls.is_empty() {
+            return Ok(used);
         }
-        out.text.clear();
-        out
-    };
-    if !on_text("") {
-        return Err(EngineError::Stopped);
     }
-    let mut answer = generate(&[], &mut |_| on_text(""))?;
-    // The answer pass has no authority to introduce another action. Fail closed;
-    // neither a malformed answer nor an error releases the unprotected draft.
-    if !answer.tool_calls.is_empty() || answer.text.trim().is_empty() {
+    let mut answer = pass(messages, &[], &used)?;
+    if unusable(&answer) {
+        // The answer pass has no authority to introduce another action, so a call it
+        // wrote is dropped. It does show that planning ended too early, as when the last
+        // change was never tested: planning may take the step itself, once.
+        if !answer.tool_calls.is_empty() && !tools.is_empty() {
+            answer = pass(&with_status(PLAN_AGAIN), tools, &answer)?;
+            if !answer.tool_calls.is_empty() {
+                return Ok(answer);
+            }
+        }
+        answer = pass(&with_status(ANSWER_NOW), &[], &answer)?;
+    }
+    // Fail closed; neither a malformed answer nor an error releases a private draft.
+    if unusable(&answer) {
         return Err(EngineError::Decode(
             "could not finish an answer from the available results".into(),
         ));
@@ -88,7 +127,6 @@ where
     if !on_text(&answer.text) {
         return Err(EngineError::Stopped);
     }
-    include_usage(&mut answer, &planning);
     Ok(answer)
 }
 
@@ -117,7 +155,9 @@ fn include_usage(answer: &mut ChatOutput, earlier: &ChatOutput) {
 /// existing results, then use the existing protected answer pass if it repeats
 /// those reads again. Only an entirely
 /// repeated, caller-declared read-only batch is repaired: never hide new proposals
-/// or intercept repeated actions before the host loop guard.
+/// or intercept repeated actions before the host loop guard, which refuses each repeat
+/// by itself. A read made before the turn's last action is no repeat: what it reads may
+/// have changed, as test results do after a fix.
 fn repair_repeated_plan<F>(
     messages: &[ChatMessage],
     tools: &[ToolDef],
@@ -131,30 +171,35 @@ where
     let Some(user) = messages.iter().rposition(|m| m.role == ChatRole::User) else {
         return Ok(first);
     };
-    let repeats = |call: &ToolCallText| {
-        let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
-            return false;
-        };
-        messages[user + 1..]
+    let read_only = |call: &ToolCallText| {
+        tools
             .iter()
-            .filter(|m| m.role == ChatRole::Assistant)
-            .flat_map(|m| &m.tool_calls)
-            .any(|prior| {
-                prior.name == call.name
-                    && serde_json::from_str::<serde_json::Value>(&prior.arguments)
-                        .ok()
-                        .as_ref()
-                        == Some(&args)
-            })
+            .any(|tool| tool.name == call.name && tool.read_only)
+    };
+    let arguments =
+        |call: &ToolCallText| serde_json::from_str::<serde_json::Value>(&call.arguments).ok();
+    let mut made: Vec<&ToolCallText> = Vec::new();
+    for call in messages[user + 1..]
+        .iter()
+        .filter(|m| m.role == ChatRole::Assistant)
+        .flat_map(|m| &m.tool_calls)
+    {
+        if read_only(call) {
+            made.push(call);
+        } else {
+            made.clear();
+        }
+    }
+    made.drain(..made.len().saturating_sub(REREAD_AFTER));
+    let repeats = |call: &ToolCallText| {
+        let args = arguments(call);
+        args.is_some()
+            && made
+                .iter()
+                .any(|prior| prior.name == call.name && arguments(prior) == args)
     };
     let repeated_reads = |calls: &[ToolCallText]| {
-        !calls.is_empty()
-            && calls.iter().all(|call| {
-                repeats(call)
-                    && tools
-                        .iter()
-                        .any(|tool| tool.name == call.name && tool.read_only)
-            })
+        !calls.is_empty() && calls.iter().all(|call| read_only(call) && repeats(call))
     };
     if !repeated_reads(&first.tool_calls) {
         return Ok(first);
@@ -179,13 +224,9 @@ where
         // The one correction was exhausted. Execute nothing and let guarded_answer
         // use its existing tool-free answer pass. It can acknowledge missing facts
         // or ask a question from the recorded results, without another lookup or
-        // exposing either planning draft. Mixed batches/actions still fail below.
+        // exposing either planning draft.
         repaired.tool_calls.clear();
         repaired.text.clear();
-    } else if repaired.tool_calls.iter().any(repeats) {
-        return Err(EngineError::Decode(
-            "could not choose a new step from the recorded results".into(),
-        ));
     }
     include_usage(&mut repaired, &first);
     Ok(repaired)
@@ -246,12 +287,13 @@ mod tests {
         let mut answer_passes = 0;
         let mut visible = String::new();
         let out = guarded_answer(
+            &prior_lookup(),
             &tools(),
             &mut |s| {
                 visible.push_str(s);
                 true
             },
-            &mut |offered, emit| {
+            &mut |_, offered, emit| {
                 if offered.is_empty() {
                     answer_passes += 1;
                     assert!(emit("unreleased answer draft"));
@@ -358,22 +400,51 @@ mod tests {
         }
     }
 
+    /// The core refuses the repeat by itself and runs, or asks about, the rest.
     #[test]
-    fn a_mixed_repair_cannot_silently_drop_repeats_or_actions() {
+    fn a_mixed_repair_reaches_the_host_whole() {
         let mut passes = 0;
-        let result = repair_repeated_plan(&prior_lookup(), &tools(), &mut |_| true, &mut |_, _| {
-            passes += 1;
-            let mut out = planned(r#"{"a":1,"b":2}"#);
-            if passes == 2 {
-                out.tool_calls.push(ToolCallText {
-                    name: "send_email".into(),
-                    arguments: "{}".into(),
-                });
-            }
-            Ok(out)
+        let mut mixed = planned(r#"{"a":1,"b":2}"#);
+        mixed.tool_calls.push(ToolCallText {
+            name: "send_email".into(),
+            arguments: "{}".into(),
         });
-        assert!(matches!(result, Err(EngineError::Decode(_))));
+        let out = repair_repeated_plan(&prior_lookup(), &tools(), &mut |_| true, &mut |_, _| {
+            passes += 1;
+            Ok(if passes == 1 {
+                planned(r#"{"a":1,"b":2}"#)
+            } else {
+                mixed.clone()
+            })
+        })
+        .unwrap();
         assert_eq!(passes, 2);
+        assert_eq!(out.tool_calls, mixed.tool_calls);
+    }
+
+    /// Testing again after a fix is the next step, not a repeat of the first test.
+    #[test]
+    fn a_read_from_before_the_last_action_is_not_repaired() {
+        let mut history = prior_lookup();
+        for name in ["edit", "lookup"] {
+            let mut passes = 0;
+            history.push(ChatMessage {
+                tool_calls: vec![ToolCallText {
+                    name: name.into(),
+                    arguments: r#"{"a":1,"b":2}"#.into(),
+                }],
+                ..ChatMessage::new(ChatRole::Assistant, "")
+            });
+            history.push(ChatMessage::new(ChatRole::Tool, "done"));
+            let out = repair_repeated_plan(&history, &tools(), &mut |_| true, &mut |_, _| {
+                passes += 1;
+                Ok(planned(r#"{"a":1,"b":2}"#))
+            })
+            .unwrap();
+            // Once it has run again, asking a third time is a repeat like any other.
+            let expected = if name == "edit" { (1, 1) } else { (2, 0) };
+            assert_eq!((passes, out.tool_calls.len()), expected);
+        }
     }
 
     #[test]
@@ -431,12 +502,13 @@ mod tests {
         let mut seen = String::new();
         let mut passes = 0;
         let out = guarded_answer(
+            &prior_lookup(),
             &tools(),
             &mut |s| {
                 seen.push_str(s);
                 true
             },
-            &mut |offered, emit| {
+            &mut |_, offered, emit| {
                 passes += 1;
                 let text = if offered.is_empty() {
                     "Useful answer"
@@ -474,12 +546,13 @@ mod tests {
             arguments: "{}".into(),
         };
         let out = guarded_answer(
+            &prior_lookup(),
             &tools(),
             &mut |s| {
                 seen.push_str(s);
                 true
             },
-            &mut |offered, emit| {
+            &mut |_, offered, emit| {
                 assert!(!offered.is_empty(), "no answer pass while proposing a tool");
                 assert!(emit("Untrusted preamble"));
                 Ok(ChatOutput {
@@ -500,12 +573,13 @@ mod tests {
         for failure in 0..3 {
             let mut seen = String::new();
             let result = guarded_answer(
+                &prior_lookup(),
                 &tools(),
                 &mut |s| {
                     seen.push_str(s);
                     true
                 },
-                &mut |offered, emit| {
+                &mut |_, offered, emit| {
                     assert!(emit("Do not expose this draft"));
                     if !offered.is_empty() {
                         return Ok(output("Do not expose this draft"));
@@ -533,13 +607,14 @@ mod tests {
         for cancel_at in 1..=4 {
             let mut pulses = 0;
             let result = guarded_answer(
+                &prior_lookup(),
                 &tools(),
                 &mut |s| {
                     assert!(s.is_empty());
                     pulses += 1;
                     pulses < cancel_at
                 },
-                &mut |_, emit| {
+                &mut |_, _, emit| {
                     if !emit("hidden draft") {
                         return Err(EngineError::Stopped);
                     }
@@ -553,12 +628,132 @@ mod tests {
     #[test]
     fn tool_free_call_uses_one_protected_pass() {
         let mut passes = 0;
-        let out = guarded_answer(&[], &mut |_| true, &mut |offered, _| {
+        let out = guarded_answer(&prior_lookup(), &[], &mut |_| true, &mut |_, offered, _| {
             assert!(offered.is_empty());
             passes += 1;
             Ok(output("answer"))
         })
         .unwrap();
         assert_eq!((passes, out.inference_passes), (1, 1));
+    }
+
+    /// What one pass was asked: whether tools were offered, and the status it ended with.
+    fn asked(history: &[ChatMessage], offered: &[ToolDef]) -> (bool, Option<&'static str>) {
+        let last = history.last().unwrap();
+        let status = [PLAN_AGAIN, ANSWER_NOW]
+            .into_iter()
+            .find(|status| last.role == ChatRole::System && last.content == *status);
+        (!offered.is_empty(), status)
+    }
+
+    /// Planning ended although a step was missing, and the answer pass wrote the call.
+    /// Planning makes it; the one the answer pass wrote is never returned.
+    #[test]
+    fn a_call_written_as_the_answer_goes_back_to_planning() {
+        let mut passes = Vec::new();
+        let mut seen = String::new();
+        let out = guarded_answer(
+            &prior_lookup(),
+            &tools(),
+            &mut |s| {
+                seen.push_str(s);
+                true
+            },
+            &mut |history, offered, emit| {
+                assert!(emit("private"));
+                passes.push(asked(history, offered));
+                Ok(match passes.len() {
+                    1 => output("Done, and everything was checked."),
+                    2 => planned(r#"{"written":"as the answer"}"#),
+                    _ => planned(r#"{"a":3}"#),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            passes,
+            [(true, None), (false, None), (true, Some(PLAN_AGAIN))]
+        );
+        assert_eq!(out.tool_calls, planned(r#"{"a":3}"#).tool_calls);
+        assert!(seen.is_empty());
+        assert_eq!((out.inference_passes, out.completion_tokens), (3, 15));
+        assert_eq!(out.first_pass_prompt_tokens, 10);
+    }
+
+    /// Without a call from planning, or without tools, or after an empty answer, there is
+    /// one more answer pass, and only its text is released.
+    #[test]
+    fn a_missing_answer_is_asked_for_once_more() {
+        let call = || planned(r#"{"a":9}"#);
+        for (tools, first, expected) in [
+            (
+                tools(),
+                call(),
+                vec![
+                    (true, None),
+                    (false, None),
+                    (true, Some(PLAN_AGAIN)),
+                    (false, Some(ANSWER_NOW)),
+                ],
+            ),
+            (
+                tools(),
+                output(" "),
+                vec![(true, None), (false, None), (false, Some(ANSWER_NOW))],
+            ),
+            (
+                Vec::new(),
+                call(),
+                vec![(false, None), (false, Some(ANSWER_NOW))],
+            ),
+        ] {
+            let mut passes = Vec::new();
+            let mut seen = String::new();
+            let out = guarded_answer(
+                &prior_lookup(),
+                &tools,
+                &mut |s| {
+                    seen.push_str(s);
+                    true
+                },
+                &mut |history, offered, _| {
+                    passes.push(asked(history, offered));
+                    Ok(match passes.last().unwrap() {
+                        (true, _) => output("private draft"),
+                        (false, None) => first.clone(),
+                        (false, Some(_)) => output("The answer"),
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(passes, expected);
+            assert_eq!(
+                (seen.as_str(), out.text.as_str()),
+                ("The answer", "The answer")
+            );
+            assert!(out.tool_calls.is_empty());
+            assert_eq!(out.inference_passes as usize, passes.len());
+        }
+    }
+
+    /// A model that only ever writes calls ends in the error after four passes.
+    #[test]
+    fn asking_again_is_bounded() {
+        let mut passes = 0;
+        let out = guarded_answer(
+            &prior_lookup(),
+            &tools(),
+            &mut |_| true,
+            &mut |_, offered, _| {
+                passes += 1;
+                Ok(if offered.is_empty() {
+                    planned(r#"{"a":9}"#)
+                } else {
+                    output("draft")
+                })
+            },
+        );
+        assert!(matches!(out, Err(EngineError::Decode(_))));
+        assert_eq!(passes, 4);
     }
 }

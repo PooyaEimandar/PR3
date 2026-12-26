@@ -40,7 +40,7 @@ Two players take turns on this device unless a computer player is asked for. \
 A tap on an empty cell places the current player's mark, then checks every winning line and a full board, and only then passes the turn. \
 When the game ends, set state.over and draw the result over the board in large text that names the winner, such as 'X wins', or says 'Draw'. \
 Keep every label and the full board inside the 360 by 360 canvas. The next tap anywhere must reset the game without placing a mark. \
-Use the pointerdown handler above for this and omit a separate restart button. \\
+Use the pointerdown handler above for this and omit a separate restart button. \
 Things that move by themselves move at a speed a person can follow: step moves them only once enough time has passed, \
 such as every 150 milliseconds for a snake (compare performance.now() with the time of the last move). \
 Phones have no keys, so steer by taps too: a tap left of, right of, above or below the center turns that way. \
@@ -125,6 +125,7 @@ impl Host {
         session: SessionId,
         arguments: &str,
         on_event: &Arc<Mutex<F>>,
+        mut deep: Option<&mut DeepTurn<'_>>,
     ) -> Result<ToolOutput, HostError>
     where
         F: FnMut(TurnEvent) + Send + 'static,
@@ -139,7 +140,12 @@ impl Host {
         };
         let previous = latest(self.tasks()?.chat_entries(session));
         let code = match self
-            .write_program(session, brief(&request, previous))
+            .write_program(
+                session,
+                brief(&request, previous),
+                on_event,
+                deep.as_deref_mut(),
+            )
             .await?
         {
             Ok(code) => code,
@@ -156,7 +162,7 @@ impl Host {
                         text: "Fixing the program…".into(),
                     });
                 }
-                self.write_program(session, repair(&request, &code, &error))
+                self.write_program(session, repair(&request, &code, &error), on_event, deep)
                     .await?
                     .unwrap_or(code)
             }
@@ -165,11 +171,16 @@ impl Host {
     }
 
     /// One writing pass: the program, or why there is none.
-    async fn write_program(
+    async fn write_program<F>(
         &self,
         session: SessionId,
         brief: String,
-    ) -> Result<Result<String, String>, HostError> {
+        on_event: &Arc<Mutex<F>>,
+        deep: Option<&mut DeepTurn<'_>>,
+    ) -> Result<Result<String, String>, HostError>
+    where
+        F: FnMut(TurnEvent) + Send + 'static,
+    {
         let inference = InferenceRequest {
             id: REQUEST,
             session,
@@ -179,7 +190,9 @@ impl Host {
                 Message::new(Role::User, brief, now()),
             ],
         };
-        let written = self.infer(inference, Arc::new(Mutex::new(|_| {}))).await?;
+        let written = self
+            .infer_step(inference, steps_only(on_event), deep)
+            .await?;
         self.cancelled(session)?;
         Ok(match written {
             Ok(generation) => canvas::program(&generation.content).map_err(str::to_owned),

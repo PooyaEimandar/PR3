@@ -564,6 +564,7 @@ impl Parser<'_> {
 struct Entry {
     schema: Schema,
     requires_confirmation: bool,
+    read_only: bool,
     untrusted_output: bool,
 }
 
@@ -571,6 +572,7 @@ struct Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ToolFlags {
     pub(crate) requires_confirmation: bool,
+    pub(crate) read_only: bool,
     pub(crate) untrusted_output: bool,
 }
 
@@ -613,6 +615,7 @@ impl ToolRegistry {
             Entry {
                 schema,
                 requires_confirmation: spec.requires_confirmation,
+                read_only: spec.read_only,
                 untrusted_output: spec.untrusted_output,
             },
         );
@@ -658,6 +661,7 @@ impl ToolRegistry {
         }
         Ok(ToolFlags {
             requires_confirmation: entry.requires_confirmation,
+            read_only: entry.read_only,
             untrusted_output: entry.untrusted_output,
         })
     }
@@ -709,6 +713,7 @@ mod tests {
             description: "Evaluate arithmetic".to_string(),
             parameters: r#"{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}"#.to_string(),
             requires_confirmation: false,
+            read_only: false,
             untrusted_output: false,
             required_capabilities: Vec::new(),
         }
@@ -767,6 +772,7 @@ mod tests {
         r.register(ToolSpec {
             name: "send_mail".to_string(),
             requires_confirmation: true,
+            read_only: false,
             untrusted_output: false,
             ..calculator()
         })

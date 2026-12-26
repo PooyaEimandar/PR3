@@ -1226,6 +1226,7 @@ fn live_advice_uses_interrupted_question_and_skips_stale_task_context() {
         }),
         research: false,
         documents: None,
+        deep: None,
     };
     let actions = tauri::async_runtime::block_on(host.turn(session, routing, 0, |_| {})).unwrap();
     assert!(

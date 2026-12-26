@@ -12,6 +12,23 @@ const RANGE: &str = "A result exceeds the supported decimal range. Use a smaller
 const DISPLAY: usize = 30;
 type Result<T> = core::result::Result<T, &'static str>;
 
+/// Excel saves rounding leftovers such as 5.55E-17. They have more decimal
+/// places than Decimal holds, so round them there instead of failing.
+fn scientific(raw: &str) -> Option<Decimal> {
+    if let Ok(value) = Decimal::from_scientific(raw) {
+        return Some(value);
+    }
+    let (digits, exponent) = raw.split_once(['e', 'E'])?;
+    let mut places = exponent.strip_prefix('-')?.parse::<u32>().ok()?;
+    let mut value = Decimal::from_str_exact(digits).ok()?;
+    while places > 0 && !value.is_zero() {
+        let step = places.min(Decimal::MAX_SCALE);
+        value = value.checked_mul(Decimal::new(1, step))?;
+        places -= step;
+    }
+    Some(value)
+}
+
 // Decimal text is common in photo exports. Do not strip arbitrary characters
 // or infer that a padded number (such as an account code) is an amount.
 pub(crate) fn number(value: &str) -> Option<Decimal> {
@@ -54,7 +71,7 @@ pub(crate) fn number(value: &str) -> Option<Decimal> {
         return None;
     }
     let mut n = if raw.contains(['e', 'E']) {
-        Decimal::from_scientific(raw).ok()?
+        scientific(raw)?
     } else {
         Decimal::from_str_exact(raw).ok()?
     };

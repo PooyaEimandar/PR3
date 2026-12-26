@@ -10,6 +10,7 @@ import { markdown, plain, withoutResultLines } from "./markdown.ts";
 import { parseCanvasApp } from "./canvas-app.ts";
 import { renderToolVisual } from "./tool-visual.ts";
 import { turnStop } from "./turn-stop.ts";
+import { type DeepStep, deepLine, stepAnnouncer } from "./deep-work.ts";
 import { speechQueue } from "./speech-queue.ts";
 import { type CallOutput, changeCallOutput, sentencesOf, voiceNote } from "./call.ts";
 import { type VoiceLanguage, base, byLanguage, callLanguageFor, hasLanguage, nextLanguage, parseLanguages } from "./language.ts";
@@ -37,6 +38,7 @@ const input = find("#text", HTMLTextAreaElement);
 const setDraft = composerDraft(input);
 const button = find("button[type=submit]", HTMLButtonElement, form);
 const stopButton = find("#stop-task", HTMLButtonElement, form);
+const deepWork = find("#deep-work", HTMLButtonElement, form);
 
 // A consequential action waiting for the user, built by the trusted side from the
 // validated intent (pr3-core's ApprovalRequest).
@@ -52,9 +54,12 @@ interface ApprovalRequest {
 // What streams in while a turn runs (the host's TurnEvent).
 type TurnEvent =
   | { type: "started"; task: number }
-  | { type: "result"; text: string; response_ms?: number }
+  // `cut`: the reply stops at the model's length limit.
+  | { type: "result"; text: string; response_ms?: number; cut?: boolean }
   | { type: "token"; text: string }
   | { type: "progress"; text: string }
+  // How far a deep work turn is, a few times a second.
+  | ({ type: "step" } & DeepStep)
   // A program the turn wrote, to try before it keeps it; answered with program_checked.
   | { type: "program"; check: number; title: string; code: string }
   | { type: "tool"; name: string; arguments: string; success: boolean; output: string; sources?: string[] }
@@ -541,7 +546,6 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
 }
 
 // No consequential connector is installed. Old cards cannot grant new authority.
-const pendingApprovals = new Set<(text: string) => void>();
 function showApproval(_request: ApprovalRequest, before: Node, _sources: string[] = []): void {
   const notice = "This action connector has been removed. Nothing was executed.";
   log.insertBefore(el("div", notice, "msg error"), before);
@@ -563,9 +567,6 @@ function setBusy(busy: boolean): void {
   stopButton.hidden = !busy;
   stopButton.disabled = busy && activeStop?.requested === true;
   stopButton.textContent = stopButton.disabled ? "Stopping…" : "Stop";
-  if (!busy) {
-    for (const close of pendingApprovals) close("Request closed. Review the recorded result below.");
-  }
   talk.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
   input.disabled = storageLocked;
   input.readOnly = note !== null;
@@ -580,6 +581,7 @@ function setBusy(busy: boolean): void {
   const sourcesLocked = busy || storageLocked || note !== null || voiceCall !== null || endingVoiceCall;
   find("#research-online", HTMLInputElement).disabled = sourcesLocked || attaching || attachments.size > 0 || photoFiles.pending || workbooks.pending;
   find("#research-websites", HTMLInputElement).disabled = sourcesLocked;
+  deepWork.disabled = sourcesLocked;
   if (note) input.placeholder = note.releasing ? "Transcribing…" : "Listening… Release to send";
   renderCallButton();
 }
@@ -662,6 +664,12 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
   toEnd();
   const said = show("user", text);
   const bubble = show("assistant pending", "");
+  // Deep work counts its steps and its time while nothing of the answer shows.
+  const began = performance.now();
+  const stepHeard = stepAnnouncer(announce);
+  let deepAt: DeepStep | null = null;
+  const showDeep = () => { if (!answered && !streamed) showWorking(bubble, deepLine(deepAt, performance.now() - began)); };
+  let ticking: number | undefined;
   showWorking(bubble);
   let streamed = "";
   // Tokens can come faster than frames: the streamed text is drawn at most once a frame,
@@ -713,6 +721,12 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
     } else if (event.type === "progress" && !answered) {
       cancelDraw();
       showWorking(bubble, event.text);
+    } else if (event.type === "step") {
+      if (answered) return;
+      deepAt = event;
+      ticking ??= window.setInterval(showDeep, 1000);
+      stepHeard(event);
+      showDeep();
     } else if (event.type === "token" && !answered) {
       streamed += event.text;
       frame ||= requestAnimationFrame(drawStreamed);
@@ -764,6 +778,7 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
     show("error", String(err));
   } finally {
     cancelDraw();
+    window.clearInterval(ticking);
     trials.end(failed);
     if (bubble.querySelector(".working")) bubble.remove();
     cancellation.finish();
@@ -970,7 +985,21 @@ async function askAgain(id: number): Promise<void> {
 
 function chatControls(spoken: boolean, documents?: number[]) {
   const web = !documents?.length && !photoFiles.pending && !workbooks.pending && researchOnline.checked;
-  return { web, websites: web ? researchWebsites.value.trim() : "", document_ids: documents ?? [], spoken };
+  const deep = !spoken && !deepWork.hidden && deepWork.getAttribute("aria-pressed") === "true";
+  return { web, websites: web ? researchWebsites.value.trim() : "", document_ids: documents ?? [], spoken, ...(deep && { deep }) };
+}
+
+// Deep work: more steps, a longer memory of the task and thinking before each step, for
+// typed messages, until it is switched off. Only for a model measured with it.
+function setDeepWork(on: boolean): void {
+  deepWork.setAttribute("aria-pressed", String(on));
+  deepWork.title = on
+    ? "Deep work: on. An answer can take many steps and several minutes; Stop ends it. Research, documents and voice stay as usual."
+    : "Deep work: off. Turn on for hard tasks that may take several minutes.";
+}
+deepWork.addEventListener("click", () => setDeepWork(deepWork.getAttribute("aria-pressed") !== "true"));
+async function offerDeepWork(): Promise<void> {
+  deepWork.hidden = !(await invoke<boolean>("deep_work_offered").catch(() => false));
 }
 
 async function sendFromComposer(text: string, spoken = false): Promise<void> {
@@ -3545,6 +3574,7 @@ function entryNode(entry: Entry, taskId: number | null, question: string, steps:
 
 function addReplyResult(bubble: HTMLElement, result: Extract<TurnEvent, { type: "result" }>, question = ""): void {
   const footer = bubble.querySelector(":scope > .message-meta");
+  if (result.cut) bubble.insertBefore(el("div", "This answer reached the length limit. Say “continue” for the rest.", "cut-note"), footer);
   if (showRecordedResult(question, result.text)) bubble.insertBefore(resultNode(result.text), footer);
   if (result.response_ms !== undefined) footer?.prepend(responseTime(result.response_ms));
 }
@@ -3934,6 +3964,7 @@ async function restoreConversation(): Promise<void> {
 // The model loads in the background; refresh the Models tab when it changes.
 window.__TAURI__.event.listen("model-changed", () => {
   if (showing("models")) renderModels();
+  void offerDeepWork();
 });
 // Start the UI once the native host and speech states are registered. A slow
 // vault open is neither a storage failure nor a missing microphone.
@@ -3947,6 +3978,7 @@ async function startApp(): Promise<void> {
     await invoke("end_voice_call");
     await invoke("cancel_listening").catch(() => {}); // No recognizer on some hosts.
     void renderResearchScope();
+    void offerDeepWork();
     void setUpSpeech();
     await refreshStorage();
     if (!storageLocked) void restoreConversation();

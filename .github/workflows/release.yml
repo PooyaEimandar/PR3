@@ -22,7 +22,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verus:
+    # No release whose approval and sync rules are not proven.
+    uses: ./.github/workflows/verus.yml
+
   tag:
+    needs: verus
     runs-on: ubuntu-latest
     permissions:
       contents: write

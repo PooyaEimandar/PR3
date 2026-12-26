@@ -79,6 +79,7 @@ Rules: nothing from ZeroClaw enters a `no_std` crate; PR3 never depends on `zero
 - ZeroClaw: https://github.com/zeroclaw-labs/zeroclaw
 - ZeroClaw crate architecture: https://github.com/zeroclaw-labs/zeroclaw/blob/master/docs/book/src/architecture/crates.md
 - Kani (Rust model checker): https://github.com/model-checking/kani
+- Verus (proofs for Rust): https://github.com/verus-lang/verus
 - Proptest: https://github.com/proptest-rs/proptest
 - TLA+: https://lamport.azurewebsites.net/tla/tla.html
 - Quint: https://github.com/informalsystems/quint

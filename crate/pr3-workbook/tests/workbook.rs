@@ -184,6 +184,10 @@ fn unrelated_photo_tables_do_not_mix_values() {
 }
 
 fn package(sheet: &str) -> Vec<u8> {
+    styled(sheet, "<styleSheet/>")
+}
+
+fn styled(sheet: &str, styles: &str) -> Vec<u8> {
     use std::io::{Cursor, Write};
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options =
@@ -198,11 +202,94 @@ fn package(sheet: &str) -> Vec<u8> {
             r#"<Relationships><Relationship Id="1" Target="/xl/worksheets/sheet1.xml"/></Relationships>"#,
         ),
         ("xl/worksheets/sheet1.xml", sheet),
+        ("xl/styles.xml", styles),
     ] {
         zip.start_file(name, options).expect("start fixture part");
         zip.write_all(xml.as_bytes()).expect("write fixture part");
     }
     zip.finish().expect("finish fixture").into_inner()
+}
+
+/// What PR3 reads from one cell with this number format. `format` is a built-in
+/// format number or a custom code.
+fn shown(format: &str, value: &str) -> String {
+    let (id, custom) = match format.parse::<u32>() {
+        Ok(id) => (id, String::new()),
+        Err(_) => (
+            164,
+            format!(r#"<numFmts><numFmt numFmtId="164" formatCode="{format}"/></numFmts>"#),
+        ),
+    };
+    let styles = format!(
+        r#"<styleSheet>{custom}<cellXfs><xf numFmtId="0"/><xf numFmtId="{id}"/></cellXfs></styleSheet>"#
+    );
+    let sheet = format!(
+        r#"<worksheet><sheetData>
+        <row r="1"><c r="A1" t="str"><v>Name</v></c><c r="B1" t="str"><v>Value</v></c></row>
+        <row r="2"><c r="A2" t="str"><v>Ada</v></c><c r="B2" s="1"><v>{value}</v></c></row>
+        <row r="3"><c r="A3" t="str"><v>Sam</v></c><c r="B3"><v>7</v></c></row>
+    </sheetData></worksheet>"#
+    );
+    let book = read(&styled(&sheet, &styles)).expect("one odd cell keeps the workbook readable");
+    assert_eq!(book[0].rows[1].get(1), "7");
+    book[0].rows[0].get(1).to_owned()
+}
+
+#[test]
+fn totals_past_24_hours_and_negative_times_are_read() {
+    const FORTY_HOURS: &str = "1.6666666666666667";
+    for format in ["46", "[h]:mm", "[hh]:mm:ss", "[mm]:ss", "[Red][h]:mm"] {
+        assert_eq!(shown(format, FORTY_HOURS), "40:00:00", "{format}");
+    }
+    // A time of day starts again at midnight, as in Excel.
+    for format in ["20", "h:mm", "[$-409]h:mm AM/PM"] {
+        assert_eq!(shown(format, FORTY_HOURS), "16:00:00", "{format}");
+    }
+    assert_eq!(shown("21", "-0.041666666666666664"), "-01:00:00");
+    assert_eq!(shown("[h]:mm", "-1.25"), "-30:00:00");
+    assert_eq!(shown("21", "-0.0000001"), "00:00:00");
+}
+
+#[test]
+fn a_month_name_is_a_date_but_a_unit_is_not() {
+    for format in ["14", "mmm", "mmmm yyyy", "d/m/yy"] {
+        assert_eq!(shown(format, "45000"), "2023-03-15", "{format}");
+    }
+    assert_eq!(shown("m/d/yy h:mm", "45000.5"), "2023-03-15 12:00:00");
+    assert_eq!(shown("0.0m", "45000"), "45000");
+    assert_eq!(shown("0 &quot;[h]&quot;", "1.5"), "1.5");
+}
+
+#[test]
+fn percentages_lose_only_their_rounding_tail() {
+    assert_eq!(shown("10", "4.4999999999999998E-2"), "4.5%");
+    assert_eq!(shown("9", "0.07"), "7%");
+    assert_eq!(shown("10", "-0.125"), "-12.5%");
+    assert_eq!(shown("10", "0"), "0%");
+    assert_eq!(shown("10", "1E-400"), "0%");
+    assert!(shown("10", "5.5511151231257827E-17").starts_with("0.0000000000000055"));
+}
+
+#[test]
+fn a_value_its_format_cannot_show_stays_a_number() {
+    assert_eq!(shown("14", "-5"), "-5");
+    assert_eq!(shown("22", "3000000"), "3000000");
+    assert_eq!(shown("21", "1E+300"), "1E+300");
+    assert_eq!(shown("10", "1E+300"), "1E+300");
+}
+
+#[test]
+fn a_rounding_leftover_still_counts_as_a_number() {
+    let book = read(&package(
+        r#"<worksheet><sheetData>
+        <row r="1"><c t="str"><v>Amount</v></c></row>
+        <row r="2"><c><v>5.5511151231257827E-17</v></c></row>
+        <row r="3"><c><v>8</v></c></row>
+    </sheetData></worksheet>"#,
+    ))
+    .unwrap();
+    let answer = analyze(&book, "total amount", None, None).unwrap();
+    assert!(answer.summary.contains("2 of 2 rows"), "{}", answer.summary);
 }
 
 #[test]

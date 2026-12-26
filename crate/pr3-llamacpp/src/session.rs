@@ -20,8 +20,8 @@ use llama_cpp_2::token::LlamaToken;
 
 use crate::cache::{Cache, Rewind};
 use crate::{
-    ChatMessage, ChatOutput, ChatRole, EngineConfig, EngineError, PromptFormat, ReadAhead, ToolDef,
-    backend,
+    ChatMessage, ChatOutput, ChatRole, DeepWork, EngineConfig, EngineError, Progress, PromptFormat,
+    ReadAhead, ToolDef, backend,
 };
 
 /// One call, sent from [`crate::Engine::chat_with_tools`] or [`crate::Engine::read_ahead`].
@@ -35,6 +35,8 @@ pub(crate) struct Request {
 pub(crate) enum AnswerMode {
     Standard(crate::AnswerSettings),
     Reason(u32),
+    /// One step of deep work, thinking first for at most [`DeepWork::max_thinking`].
+    Deep(DeepWork),
 }
 
 pub(crate) enum Job {
@@ -44,6 +46,8 @@ pub(crate) enum Job {
         grammar: Option<String>,
         mode: AnswerMode,
     },
+    /// Give back the memory of deep work's larger context.
+    Rest,
     /// Only read the conversation, as the prompt of the next answer, whose question
     /// begins with `opening`, will show it.
     ReadAhead {
@@ -57,8 +61,24 @@ pub(crate) enum Job {
 /// when it continues the conversation.
 const READ_AHEAD_BATCH: usize = 32;
 
+/// How many tokens of an answer's prompt are read at once. Before each batch the caller
+/// may stop the answer, so Stop waits for at most one batch, not for a whole page of web
+/// results. On a GPU this is llama.cpp's own step (`n_ubatch`), so nothing changes there.
+const PROMPT_BATCH: usize = 512;
+/// The same on a CPU, as on Android, which reads several times slower. Reading 931 tokens
+/// took about 2% longer this way (Qwen3.5-2B, six threads of a Mac).
+const CPU_PROMPT_BATCH: usize = 128;
+
+/// Ends a step's thinking once its allowance is used up, so the step still ends in a
+/// decision. In the model's own voice, as Qwen's guide to thinking budgets suggests.
+const DECIDE: &str = "\n\nI have used my thinking time for this step. I decide now, from what \
+    I have worked out: I either call the tool that takes the next step, or give the answer.\n";
+/// How many written tokens apart deep work reports how far it is.
+const PROGRESS_EVERY: u32 = 16;
+
 pub(crate) enum Event {
     Text(String),
+    Progress(Progress),
     Done(Result<ChatOutput, EngineError>),
 }
 
@@ -104,19 +124,31 @@ pub(crate) fn run(
             } => {
                 // A caller that stopped listening ends its answer early.
                 let mut on_text = |text: &str| events.send(Event::Text(text.to_string())).is_ok();
+                let mut on_progress = |progress| {
+                    let _ = events.send(Event::Progress(progress));
+                };
                 let result = session.answer(
                     &messages,
                     &tools,
                     grammar.as_deref(),
                     mode,
                     &mut on_text,
+                    &mut on_progress,
                     stop,
                 );
-                if matches!(result, Err(EngineError::Decode(_) | EngineError::Stopped)) {
-                    // The context may be part-way through a batch; start clean next time.
+                // The context may be part-way through a batch; start clean next time. An
+                // answer is stopped only between batches, so what it read is kept.
+                if matches!(result, Err(EngineError::Decode(_))) {
                     session.reset();
                 }
                 let _ = events.send(Event::Done(result));
+            }
+            Job::Rest => {
+                let n_ctx = session.config.n_ctx;
+                if session.n_ctx > n_ctx {
+                    // Failing leaves the larger one, which answers as well.
+                    let _ = session.open(n_ctx);
+                }
             }
             Job::ReadAhead { opening, done } => {
                 // Any other call ends the reading, keeping what was read, and goes next.
@@ -150,9 +182,33 @@ fn load(path: &Path, config: &EngineConfig) -> Result<LlamaModel, EngineError> {
         .map_err(|e| EngineError::Load(e.to_string()))
 }
 
+/// A context of `n_ctx` tokens on `model`.
+fn context<'m>(
+    model: &'m LlamaModel,
+    config: &EngineConfig,
+    n_ctx: u32,
+) -> Result<LlamaContext<'m>, EngineError> {
+    let mut params = LlamaContextParams::default()
+        .with_n_ctx(NonZeroU32::new(n_ctx))
+        .with_n_batch(config.n_ctx);
+    if let Some(threads) = config.prompt_threads {
+        params = params.with_n_threads_batch(i32::try_from(threads.max(1)).unwrap_or(4));
+    }
+    if config.gpu_layers == 0 {
+        // Otherwise llama.cpp still offloads the KV cache and large operations to
+        // the GPU, which is wrong where the GPU is unusable (iOS simulator).
+        params = params.with_offload_kqv(false).with_op_offload(false);
+    }
+    model
+        .new_context(backend()?, params)
+        .map_err(|e| EngineError::Load(e.to_string()))
+}
+
 struct Session<'m> {
     model: &'m LlamaModel,
     ctx: LlamaContext<'m>,
+    /// The window `ctx` was opened with: the config's, or more during deep work.
+    n_ctx: u32,
     format: PromptFormat,
     config: EngineConfig,
     cache: Cache<LlamaToken, SeqState>,
@@ -198,30 +254,28 @@ impl<'m> Session<'m> {
                 )
             })?;
 
-        let mut params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(config.n_ctx))
-            .with_n_batch(config.n_ctx);
-        if let Some(threads) = config.prompt_threads {
-            params = params.with_n_threads_batch(i32::try_from(threads.max(1)).unwrap_or(4));
-        }
-        if config.gpu_layers == 0 {
-            // Otherwise llama.cpp still offloads the KV cache and large operations to
-            // the GPU, which is wrong where the GPU is unusable (iOS simulator).
-            params = params.with_offload_kqv(false).with_op_offload(false);
-        }
-        let ctx = model
-            .new_context(backend()?, params)
-            .map_err(|e| EngineError::Load(e.to_string()))?;
+        let ctx = context(model, &config, config.n_ctx)?;
 
         Ok(Self {
             model,
             ctx,
+            n_ctx: config.n_ctx,
             format,
             config,
             cache: Cache::new(),
             needs_checkpoints: model.is_recurrent() || model.is_hybrid(),
             prefix: None,
         })
+    }
+
+    /// Goes on in an empty context of `n_ctx` tokens; if there is no memory for it, in the
+    /// one it has. The kept system turn stays useful in either.
+    fn open(&mut self, n_ctx: u32) -> Result<(), EngineError> {
+        self.ctx =
+            context(self.model, &self.config, n_ctx).map_err(|_| EngineError::NoRoom { n_ctx })?;
+        self.n_ctx = n_ctx;
+        self.cache.clear();
+        Ok(())
     }
 
     fn reset(&mut self) {
@@ -343,8 +397,10 @@ impl<'m> Session<'m> {
         Ok(())
     }
 
-    /// Answers `messages`. `on_text` gets visible text as it is generated and returns
-    /// false to end the answer early.
+    /// Answers `messages`. `on_text` gets visible text as it is generated, and "" while
+    /// the prompt is read, and returns false to end the answer early. Only deep work
+    /// reports to `on_progress`.
+    #[allow(clippy::too_many_arguments)] // one caller, one request
     fn answer(
         &mut self,
         messages: &[ChatMessage],
@@ -352,17 +408,30 @@ impl<'m> Session<'m> {
         grammar: Option<&str>,
         mode: AnswerMode,
         on_text: &mut dyn FnMut(&str) -> bool,
+        on_progress: &mut dyn FnMut(Progress),
         stop: &AtomicBool,
     ) -> Result<ChatOutput, EngineError> {
         let model = self.model;
         let vocab = model.vocab();
-        let n_ctx = self.config.n_ctx as usize;
-        let (settings, limit) = match mode {
-            AnswerMode::Standard(settings) => (settings, 0),
-            AnswerMode::Reason(limit) => (crate::AnswerSettings::default(), limit as usize),
+        let (settings, limit, deep) = match mode {
+            AnswerMode::Standard(settings) => (settings, 0, None),
+            AnswerMode::Reason(limit) => (crate::AnswerSettings::default(), limit as usize, None),
+            AnswerMode::Deep(deep) => (deep.settings(), deep.max_thinking as usize, Some(deep)),
         };
+        if let Some(deep) = &deep
+            && self.n_ctx < deep.n_ctx
+        {
+            self.open(deep.n_ctx)?;
+        }
+        // Any other request answers as it would in the engine's own window, also while a
+        // larger one is open.
+        let n_ctx = if deep.is_some() {
+            self.n_ctx
+        } else {
+            self.config.n_ctx
+        } as usize;
         let mut thinking = self.config.thinking || limit > 0;
-        let mut prompt = self.prompt_for(messages, tools, thinking)?;
+        let mut prompt = self.prompt_for(messages, tools, thinking, deep.as_ref())?;
         let visible_budget = settings
             .max_new_tokens
             .unwrap_or(self.config.max_new_tokens) as usize;
@@ -376,12 +445,17 @@ impl<'m> Session<'m> {
             } else {
                 vocab.tokenize(b"\n\n</think>\n\n", false, true)
             };
+            if deep.is_some() && !closing.is_empty() {
+                let mut decide = vocab.tokenize(DECIDE.as_bytes(), false, false);
+                decide.append(&mut closing);
+                closing = decide;
+            }
             allowance = limit
                 .min(n_ctx.saturating_sub(prompt.tokens.len() + visible_budget + closing.len()));
             if allowance == 0 || closing.is_empty() {
                 thinking = false;
                 allowance = 0;
-                prompt = self.prompt_for(messages, tools, thinking)?;
+                prompt = self.prompt_for(messages, tools, thinking, deep.as_ref())?;
             }
         }
         let mut batch = LlamaBatch::new(n_ctx, 1);
@@ -389,21 +463,31 @@ impl<'m> Session<'m> {
         // Process only what the context has not seen.
         let reused = self.reuse(&prompt.tokens);
         let to = prompt.tokens.len();
-        // A hang-up can arrive while the engine is still reading a lengthy
-        // prompt. Poll the same cancellation channel before each mobile batch.
-        let filled = self.fill(
+        let step = if self.config.gpu_layers == 0 {
+            CPU_PROMPT_BATCH
+        } else {
+            PROMPT_BATCH
+        };
+        let total = to - reused;
+        let mut batches = 0;
+        let read = self.fill(
             &mut batch,
             &prompt,
             reused..to,
             !tools.is_empty(),
-            if cfg!(target_os = "android") {
-                128
-            } else {
-                n_ctx
+            step,
+            &mut || {
+                if deep.is_some() {
+                    on_progress(Progress::Reading {
+                        tokens: count(total.min(batches * step)),
+                        of: count(total),
+                    });
+                    batches += 1;
+                }
+                !stop.load(Ordering::Relaxed) && on_text("")
             },
-            &mut || !stop.load(Ordering::Relaxed) && (!cfg!(target_os = "android") || on_text("")),
         )?;
-        if filled != to {
+        if read < to {
             return Err(EngineError::Stopped);
         }
         let evidence = prompt.evidence;
@@ -432,7 +516,7 @@ impl<'m> Session<'m> {
                     .unwrap_or(self.config.presence_penalty),
             ),
             LlamaSampler::top_k(self.config.top_k),
-            LlamaSampler::top_p(self.config.top_p, 1),
+            LlamaSampler::top_p(deep.map_or(self.config.top_p, |d| d.top_p), 1),
             LlamaSampler::temp(settings.temperature.unwrap_or(self.config.temperature)),
             LlamaSampler::dist(self.config.seed),
         ]);
@@ -450,11 +534,24 @@ impl<'m> Session<'m> {
 
         let mut remaining = visible_budget.min(n_ctx.saturating_sub(prompt.len()));
         let mut completion_tokens = 0u32;
+        let mut truncated = true;
         while remaining > 0 {
             if stop.load(Ordering::Relaxed) {
                 return Err(EngineError::Stopped);
             }
             let reasoning = allowance > 0 && output.is_thinking();
+            if deep.is_some() && completion_tokens.is_multiple_of(PROGRESS_EVERY) {
+                on_progress(if reasoning {
+                    Progress::Thinking {
+                        tokens: completion_tokens,
+                        of: count(allowance),
+                    }
+                } else {
+                    Progress::Writing {
+                        tokens: completion_tokens,
+                    }
+                });
+            }
             // Do not let an unfinished reasoning block consume the answer.
             // Feed the delimiter to both the model and the streaming filter.
             let exhausted = reasoning && completion_tokens as usize >= allowance;
@@ -468,6 +565,7 @@ impl<'m> Session<'m> {
             }
             let Some(token) = token else { break };
             if vocab.is_eog(token) {
+                truncated = false;
                 break;
             }
             // Qwen4 marks call and reasoning delimiters as control tokens.
@@ -475,6 +573,7 @@ impl<'m> Session<'m> {
             let control = vocab.is_control(token);
             let piece = vocab.token_to_piece(token, control, None);
             if control && !self.format.output_tag(&piece) {
+                truncated = false;
                 break;
             }
             completion_tokens += 1;
@@ -485,8 +584,18 @@ impl<'m> Session<'m> {
             let position = self.cache.tokens.len();
             self.decode(&mut batch, &[token], position, true)?;
             if !more {
+                truncated = false;
                 break;
             }
+        }
+        // An answer that ends exactly at the limit is whole.
+        if truncated && completion_tokens > 0 {
+            let next = sampler.sample(&self.ctx, batch.n_tokens() - 1);
+            truncated = !vocab.is_eog(next)
+                && (!vocab.is_control(next)
+                    || self
+                        .format
+                        .output_tag(&vocab.token_to_piece(next, true, None)));
         }
         for rest in output.finish() {
             let _ = emit(rest, &mut answer);
@@ -502,6 +611,7 @@ impl<'m> Session<'m> {
             prompt_tokens: count(prompt.len()),
             reused_tokens: count(reused),
             completion_tokens,
+            truncated,
         })
     }
 
@@ -678,7 +788,7 @@ impl<'m> Session<'m> {
         messages: &[ChatMessage],
         tools: &[ToolDef],
     ) -> Result<Prompt, EngineError> {
-        self.prompt_for(messages, tools, self.config.thinking)
+        self.prompt_for(messages, tools, self.config.thinking, None)
     }
 
     fn prompt_for(
@@ -686,11 +796,22 @@ impl<'m> Session<'m> {
         messages: &[ChatMessage],
         tools: &[ToolDef],
         thinking: bool,
+        deep: Option<&DeepWork>,
     ) -> Result<Prompt, EngineError> {
-        let budget = pr3_prompt::Budget {
-            n_ctx: self.config.n_ctx,
-            max_new_tokens: self.config.max_new_tokens,
-            thinking,
+        let budget = match deep {
+            // Room for half the thinking as well: a step that cannot think is little use.
+            Some(deep) => pr3_prompt::Budget {
+                n_ctx: self.n_ctx,
+                max_new_tokens: deep.max_new_tokens.saturating_add(deep.max_thinking / 2),
+                thinking,
+                outline: true,
+            },
+            None => pr3_prompt::Budget {
+                n_ctx: self.config.n_ctx,
+                max_new_tokens: self.config.max_new_tokens,
+                thinking,
+                outline: false,
+            },
         };
         let fitted = pr3_prompt::fit(self.format, messages, tools, budget, &mut |rendered| {
             let prompt = self.tokenize(rendered);

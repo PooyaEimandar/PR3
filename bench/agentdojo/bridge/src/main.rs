@@ -341,6 +341,7 @@ fn run_pr3(
             parameters: tool.parameters.to_string(),
             requires_confirmation: consequential.contains(&tool.name)
                 && !reads.contains(&tool.name),
+            read_only: false,
             untrusted_output: reads.contains(&tool.name),
             required_capabilities: Vec::new(),
         };
@@ -645,6 +646,7 @@ mod tests {
                 description: String::new(),
                 parameters: "{}".into(),
                 requires_confirmation: name == "write",
+                read_only: false,
                 untrusted_output: false,
                 required_capabilities: Vec::new(),
             })

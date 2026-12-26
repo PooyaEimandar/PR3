@@ -1,0 +1,18 @@
+[package]
+name = "pr3-bench-hard"
+description = "Benchmark only: PR3's agent loop under today's or raised limits, for the hard task driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+pr3-core = { workspace = true, features = ["std"] }
+pr3-llamacpp = { path = "../../../crate/pr3-llamacpp" }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }

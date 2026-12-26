@@ -95,6 +95,9 @@ revision = "3491e7cd686ae33d406931faf76db98fc6cb9c06"
 file = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
 sha256 = "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
 size = 10948032
+# Deep work on a computer: its context window in tokens, about 1.5 GB more memory while it
+# runs. Only a model measured with bench/hard gets one; the others do not offer it.
+deep_context = 65536
 
 [[models."qwen4-35b-a3b".shards]]
 file = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf"

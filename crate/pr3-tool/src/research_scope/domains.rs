@@ -5,6 +5,9 @@ pub(crate) fn host_within(host: &str, allowed: &str) -> bool {
 
 pub(crate) fn parse_hosts(text: &str) -> Result<Vec<String>, String> {
     let mut hosts = Vec::new();
+    // The mark that ends the user's sentence is not part of the last domain.
+    let text = text.trim_end();
+    let text = text.strip_suffix(['.', '!', '?']).unwrap_or(text);
     for value in text.split(',').map(str::trim) {
         // Domains, not paths, query strings, credentials, IP addresses or wildcards.
         if value.is_empty()

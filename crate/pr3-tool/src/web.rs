@@ -371,6 +371,7 @@ impl Tool for ReadWebPage {
                 .to_string(),
             parameters: r#"{"type":"object","properties":{"url":{"type":"string","description":"The link exactly as the user wrote it"},"part":{"type":"integer","description":"Which part of a long page, from 1; leave it out for the first"}},"required":["url"]}"#.to_string(),
             requires_confirmation: false,
+            read_only: true,
             untrusted_output: true,
             required_capabilities: Vec::new(),
         }

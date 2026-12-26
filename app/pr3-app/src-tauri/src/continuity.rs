@@ -86,10 +86,10 @@ fn reconcile_pairing(app: &tauri::AppHandle, s: &State) {
             .store
             .lock()
             .map_err(|_| "Memory unavailable".to_string())?;
-        let before = db.continuity_info().map_err(|e| e.to_string())?;
+        let before = db.continuity_scope().map_err(|e| e.to_string())?;
         db.continuity_pairing(&peers).map_err(|e| e.to_string())?;
-        let after = db.continuity_info().map_err(|e| e.to_string())?;
-        Ok::<_, String>(before.enabled != after.enabled || before.peer != after.peer)
+        let after = db.continuity_scope().map_err(|e| e.to_string())?;
+        Ok::<_, String>(before != after)
     })();
     if let Ok(mut problem) = s.problem.lock() {
         match result {
@@ -99,7 +99,9 @@ fn reconcile_pairing(app: &tauri::AppHandle, s: &State) {
         }
     }
 }
-#[tauri::command]
+// These three read and wait for the database, so they stay off the main thread, where
+// they would freeze the window.
+#[tauri::command(async)]
 pub fn continuity_info(app: tauri::AppHandle) -> Result<View, String> {
     refresh_pairing(&app);
     let s = state(&app)?;
@@ -116,7 +118,7 @@ pub fn continuity_info(app: tauri::AppHandle) -> Result<View, String> {
         .clone();
     Ok(View { info, problem })
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn share_item(
     app: tauri::AppHandle,
     kind: String,
@@ -130,9 +132,9 @@ pub fn share_item(
         .store
         .lock()
         .map_err(|_| "Memory unavailable")?
-        .continuity_info()
+        .continuity_scope()
         .map_err(|e| e.to_string())?
-        .peer
+        .0
         .ok_or("Pair a device first")?;
     if peer(&app, &configured[..16])? != configured {
         return Err("Pairing changed".into());
@@ -143,7 +145,7 @@ pub fn share_item(
     changed(&app);
     Ok(())
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn recover_item(app: tauri::AppHandle, kind: String, id: i64) -> Result<i64, String> {
     refresh_pairing(&app);
     let s = state(&app)?;

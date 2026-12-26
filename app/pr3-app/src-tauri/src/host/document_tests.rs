@@ -279,6 +279,117 @@ fn removing_a_document_cleans_followups_after_the_root_is_gone() {
 }
 
 #[test]
+fn old_folder_copies_go_unless_a_chat_reply_or_research_still_cites_them() {
+    let db = Arc::new(Mutex::new(
+        pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+    ));
+    let folder = {
+        let mut db = db.lock().unwrap();
+        db.allow_document_folder("grant", "Notes").unwrap();
+        db.document_folders().unwrap().remove(0).id
+    };
+    let save = |path: &str, text: &str| {
+        let mut db = db.lock().unwrap();
+        let doc = db
+            .index_snapshot(path, text, Some((folder, path, text)))
+            .unwrap();
+        db.document_openings(&[doc.id]).unwrap().remove(0).passage
+    };
+    let kept = || -> Vec<i64> {
+        let mut ids: Vec<_> = db
+            .lock()
+            .unwrap()
+            .documents()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let old = [
+        "tool.md",
+        "reply.md",
+        "research.md",
+        "unused.md",
+        "imported.md",
+    ]
+    .map(|name| save(name, "first version"));
+    let [tool, reply, research, unused, imported] = &old;
+    let host = setup(db.clone(), false);
+    let id = {
+        let mut tasks = host.tasks().unwrap();
+        let (id, _) = tasks.begin("What do my notes say?", now());
+        tasks.record(
+            id,
+            &TurnEvent::Tool {
+                name: pr3_tool::documents::SEARCH.into(),
+                arguments: "{}".into(),
+                success: true,
+                output: "first version".into(),
+                sources: Some(vec![tool.source.clone()]),
+            },
+            now(),
+        );
+        db.lock()
+            .unwrap()
+            .begin_research(id.0, "Notes", false)
+            .unwrap();
+        db.lock()
+            .unwrap()
+            .save_research_sources(
+                id.0,
+                &[pr3_memory_sqlite::research::Evidence {
+                    source: research.source.clone(),
+                    title: research.name.clone(),
+                    location: "line 1".into(),
+                    text: research.text.clone(),
+                    captured_at: now().0,
+                    document: Some(research.document),
+                }],
+            )
+            .unwrap();
+        id
+    };
+    let new: Vec<_> = old
+        .iter()
+        .map(|p| save(&p.name, "second version").document)
+        .collect();
+    // The user imports the first version of one file by hand, so it is theirs to remove.
+    db.lock()
+        .unwrap()
+        .import_document(&imported.name, "first version")
+        .unwrap();
+
+    assert_eq!(host.prune_documents(&db).unwrap(), 0, "a turn is running");
+    host.tasks()
+        .unwrap()
+        .end(id, Ok(format!("First version [{}]", reply.source)), now());
+    assert_eq!(host.prune_documents(&db).unwrap(), 1);
+    let mut expected: Vec<_> = [tool, reply, research, imported]
+        .iter()
+        .map(|p| p.document)
+        .chain(new.iter().copied())
+        .collect();
+    expected.sort();
+    assert_eq!(kept(), expected);
+    let gone = |p: &pr3_memory_sqlite::documents::Passage| {
+        db.lock()
+            .unwrap()
+            .document_passage(&p.source)
+            .unwrap()
+            .is_none()
+    };
+    assert!(gone(unused));
+
+    // Once the chat that cites them is deleted, nothing holds the rest.
+    host.delete_task(id).unwrap();
+    assert_eq!(host.prune_documents(&db).unwrap(), 3);
+    assert!(gone(tool) && gone(reply) && gone(research) && !gone(imported));
+    assert_eq!(host.prune_documents(&db).unwrap(), 0);
+}
+
+#[test]
 fn document_removal_is_refused_during_a_running_turn() {
     let db = Arc::new(Mutex::new(
         pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),

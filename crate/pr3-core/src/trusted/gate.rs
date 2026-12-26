@@ -17,9 +17,9 @@ use super::intent::{
 };
 use super::policy::{self, Context, Decision, Limits, Risk};
 use super::receipt::{ApprovalKey, Capability, Object, Receipt, SignedReceipt};
+use super::rule::{self, Fault};
 use crate::types::Timestamp;
 
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// Longest result detail kept in the audit log.
 const MAX_DETAIL: usize = 256;
 
@@ -187,7 +187,7 @@ impl Gate {
                 Submitted::Denied(reason)
             }
             Decision::Confirm(risk) => {
-                let expires_at = Timestamp(now.0.saturating_add(self.limits.approval_ms));
+                let expires_at = Timestamp(rule::ends_at(now.0, self.limits.approval_ms));
                 self.log(
                     now,
                     Event::AwaitingApproval {
@@ -268,15 +268,16 @@ impl Gate {
             .waiting
             .remove(&request)
             .ok_or(GateError::UnknownRequest)?;
-        let checked = match waiting.approved_at {
-            None => Err(GateError::NotApproved),
-            Some(at) if signed.receipt != receipt_for(&request, &waiting, &self.provider, at) => {
-                Err(GateError::Mismatch)
-            }
-            Some(_) if !self.approver.verifies(signed) => Err(GateError::BadSignature),
-            Some(_) => Ok(()),
-        };
-        if let Err(error) = checked {
+        let exact = waiting.approved_at.is_some_and(|at| {
+            signed.receipt == receipt_for(&request, &waiting, &self.provider, at)
+        });
+        let valid = exact && self.approver.verifies(signed);
+        if let Some(fault) = rule::receipt_fault(waiting.approved_at.is_some(), exact, valid) {
+            let error = match fault {
+                Fault::NotApproved => GateError::NotApproved,
+                Fault::Mismatch => GateError::Mismatch,
+                Fault::BadSignature => GateError::BadSignature,
+            };
             self.log(
                 now,
                 Event::Declined {
@@ -296,7 +297,7 @@ impl Gate {
             object: waiting.object,
             receipt,
             issued_at: now,
-            expires_at: Timestamp(now.0.saturating_add(self.limits.capability_ms)),
+            expires_at: Timestamp(rule::ends_at(now.0, self.limits.capability_ms)),
             max_uses: 1,
         };
         self.log(
@@ -377,13 +378,13 @@ impl Gate {
         let late_approvals: Vec<String> = self
             .waiting
             .iter()
-            .filter(|(_, w)| now > w.expires_at)
+            .filter(|(_, w)| rule::is_over(now.0, w.expires_at.0))
             .map(|(id, _)| id.clone())
             .collect();
         let late_capabilities: Vec<String> = self
             .issued
             .iter()
-            .filter(|(_, i)| now > i.capability.expires_at)
+            .filter(|(_, i)| rule::is_over(now.0, i.capability.expires_at.0))
             .map(|(id, _)| id.clone())
             .collect();
         for request in late_approvals {
@@ -400,7 +401,7 @@ impl Gate {
         while self
             .recent
             .front()
-            .is_some_and(|at| now.0.saturating_sub(at.0) >= DAY_MS)
+            .is_some_and(|at| !rule::counts_today(now.0, at.0))
         {
             self.recent.pop_front();
         }
@@ -683,7 +684,7 @@ mod tests {
         );
         assert!(matches!(next, Submitted::Denied(why) if why.contains("a day")));
         // A day after the first capability was issued.
-        let later = T0 + 6 + DAY_MS;
+        let later = T0 + 6 + rule::DAY_MS;
         let next_day = again.submit(
             &envelope("r3", TO_ALEX, later),
             &directory(),

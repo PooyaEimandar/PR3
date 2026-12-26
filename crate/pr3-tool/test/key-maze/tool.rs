@@ -12,6 +12,7 @@ impl Tool for Maze {
                     .into(),
             parameters: r#"{"type":"object","properties":{},"required":[]}"#.into(),
             requires_confirmation: false,
+            read_only: false,
             untrusted_output: false,
             required_capabilities: Vec::new(),
         }

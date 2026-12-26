@@ -26,6 +26,8 @@ interface Generation {
     engine: string;
     prompt_tokens: number;
     completion_tokens: number;
+    /** The answer reached its length limit before the model ended it. */
+    truncated?: boolean;
 }
 export interface Answer { content: string; tool_calls: Proposal[]; info: Generation }
 export interface Hit { title: string; url: string; excerpt: string }
@@ -51,6 +53,7 @@ export type Action = Display | Inference | (Call & { type: "call_tool" | "propos
 export type View = Display
     | { type: "held"; name: string; args: { note?: string } }
     | { type: "searching" }
+    | { type: "cut" }
     | { type: "sources"; hits: Hit[] };
 export type Input =
     | { type: "utterance"; session: number; content: string; notes: string[] }

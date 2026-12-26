@@ -25,6 +25,7 @@ commands.allow = [
   "continuity_info",
   "correct_memory",
   "current_task",
+  "deep_work_offered",
   "delete_model",
   "delete_task",
   "devices_info",

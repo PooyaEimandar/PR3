@@ -822,9 +822,11 @@ impl Models {
                 return;
             }
             let loaded = (|| {
+                let mut deep_context = None;
                 // PR3_MODEL is an explicit user path with no catalog pin.
                 if let Some(id) = id {
                     let entry = models.entry(&id)?;
+                    deep_context = entry.deep_context.filter(|_| cfg!(desktop));
                     let stop = || stale() || host.is_shutting_down();
                     if !path
                         .parent()
@@ -836,7 +838,7 @@ impl Models {
                     }
                 }
                 llama::LlamaBackend::load(&path)
-                    .map(|b| b.freeing(resident))
+                    .map(|b| b.with_deep_work(deep_context).freeing(resident))
                     .map_err(|e| e.to_string())
             })();
             let mut running = lock(&models.running);
