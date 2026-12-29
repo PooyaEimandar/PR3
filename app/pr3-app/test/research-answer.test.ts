@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { researchAnswer, researchReplyText, showRecordedResult } from "../src/research-answer.ts";
+import { documentQuotes, researchAnswer, researchReplyText, showRecordedResult } from "../src/research-answer.ts";
 
 const question = "Who is Mira Vale?";
 const header = "Research findings";
@@ -8,6 +8,15 @@ const role = "Mira Vale is an illustrator of historical maps.";
 const id = "document:1:1:" + "a".repeat(32);
 const other = "document:2:1:" + "b".repeat(32);
 const quote = (text: string, source = id) => `> ${text}\n\nSource: Archive · lines 1–2 [${source}]`;
+
+test("document replies and saved versions present text without reading source labels", () => {
+  const body = quote("Check the valve\n> before use.");
+  const expected = [{ text: "Check the valve before use.", location: "Archive · lines 1–2", source: id }];
+  assert.deepEqual(documentQuotes(body), expected);
+  assert.deepEqual(documentQuotes("From your documents:\n\n" + body), expected);
+  assert.equal(documentQuotes("> unsupported quotation"), null);
+  assert.equal(documentQuotes(body + "\n\nExtra prose"), null);
+});
 const coverage = "Coverage: 1 cited source passages. Web off; using local documents and saved sources.";
 const report = (...parts: string[]) => [header, ...parts, coverage].join("\n\n");
 

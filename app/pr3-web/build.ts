@@ -9,10 +9,27 @@ process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 const target = "wasm32-unknown-unknown";
 const { target_directory } = JSON.parse(execFileSync("cargo",
     ["metadata", "--locked", "--no-deps", "--format-version=1"], { encoding: "utf8" }));
-execFileSync("cargo", ["build", "--locked", "--release", "--target", target, "-p", "pr3-web"],
-    { stdio: "inherit" });
-execFileSync("wasm-bindgen", [join(target_directory, target, "release/pr3_web.wasm"),
-    "--target", "web", "--out-dir", ".build/core"], { stdio: "inherit" });
+function buildWasm(pkg: string, output: string, simd = false) {
+    const env = { ...process.env };
+    if (simd) {
+        // Enable RTen's vector kernels only for this browser build. Keep the
+        // portable binary for older WebViews and the other Wasm targets intact.
+        const key = "CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS";
+        if (env.CARGO_ENCODED_RUSTFLAGS !== undefined) {
+            env.CARGO_ENCODED_RUSTFLAGS = [env.CARGO_ENCODED_RUSTFLAGS, "-Ctarget-feature=+simd128"].filter(Boolean).join("\x1f");
+        } else {
+            const flags = env.RUSTFLAGS !== undefined ? "RUSTFLAGS" : key;
+            env[flags] = ((env[flags] ?? "") + " -Ctarget-feature=+simd128").trim();
+        }
+    }
+    execFileSync("cargo", ["build", "--locked", "--release", "--target", target, "-p", pkg],
+        { stdio: "inherit", env });
+    execFileSync("wasm-bindgen", [join(target_directory, target, "release", pkg.replaceAll("-", "_") + ".wasm"),
+        "--target", "web", "--out-dir", output], { stdio: "inherit" });
+}
+buildWasm("pr3-web", ".build/core");
+buildWasm("pr3-web-ocr", ".build/ocr");
+buildWasm("pr3-web-ocr", ".build/simd", true);
 writeFileSync(".build/search-route.ts", "export default " +
     JSON.stringify(readFileSync("../pr3-app/src-tauri/src/host/search-route.txt", "utf8")) + ";\n");
 const check = process.argv.includes("--check");
@@ -25,6 +42,11 @@ execFileSync(process.execPath, ["../../crate/pr3-tool/package-tools.mts"], { std
 
 mkdirSync("dist/core", { recursive: true });
 for (const file of ["pr3_web.js", "pr3_web_bg.wasm"]) cpSync(".build/core/" + file, "dist/core/" + file);
+for (const variant of ["ocr", "simd"]) {
+    for (const file of ["pr3_web_ocr.js", "pr3_web_ocr_bg.wasm"]) {
+        cpSync(join(".build", variant, file), join("dist", variant, file));
+    }
+}
 for (const file of ["index.html", "style.css"]) cpSync("web/" + file, "dist/" + file);
 cpSync(".build/js/app/pr3-web/web", "dist", { recursive: true });
 cpSync(".build/js/app/pr3-web/.build/search-route.js", "dist/search-route.js");

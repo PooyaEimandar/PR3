@@ -9,6 +9,63 @@ use pr3_tool::research::SearchWeb;
 use super::{SEARCH_FAILED, format_hits, found};
 use crate::host::{Backend, chat};
 
+// Only live microphone input can request a hang-up. This decision receives
+// no previous speech, document content, model output, tools or web access.
+pub(crate) const CALL_REQUEST: RequestId = RequestId(u64::MAX - 12);
+pub(crate) const CALL_GRAMMAR: &str = r#"root ::= "continue" | "social" | "unclear" | "disconnect"
+"#;
+pub(crate) const CALL_PROMPT: &str = "Classify the caller's current utterance in any language. \
+    disconnect = a direct request to hang up this live voice call now. Never disconnect for a \
+    question about ending something, a negation, a quotation, a hypothetical or an unclear command. \
+    social = only a greeting, thanks, social check-in or farewell. \
+    unclear = unintelligible noise or a stray sound. \
+    continue = any other speech, including short follow-up questions, names and field labels. \
+    If in doubt choose continue. Output only the classification.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallIntent {
+    Continue,
+    Social,
+    Unclear,
+    Disconnect,
+}
+
+pub(super) fn call_intent(
+    backend: &dyn Backend,
+    heard: &str,
+    need: Need,
+    stop: &AtomicBool,
+) -> CallIntent {
+    if need == Need::Clarify {
+        return CallIntent::Unclear;
+    }
+    if effort(heard) == Effort::Social {
+        return CallIntent::Social;
+    }
+    if need != Need::Answer
+        || heard.chars().count() > 200
+        || stop.load(Ordering::Acquire)
+        || !backend.supports_search_routing()
+    {
+        return CallIntent::Continue;
+    }
+    let mut request = chat::route_request(SessionId(0), heard);
+    request.id = CALL_REQUEST;
+    request.messages[0].content = CALL_PROMPT.into();
+    let Ok(answer) = backend.generate_on_device(&request, &mut |_| {}, stop) else {
+        return CallIntent::Continue;
+    };
+    if !answer.tool_calls.is_empty() || stop.load(Ordering::Acquire) {
+        return CallIntent::Continue;
+    }
+    match answer.content.trim() {
+        "disconnect" => CallIntent::Disconnect,
+        "social" => CallIntent::Social,
+        "unclear" => CallIntent::Unclear,
+        _ => CallIntent::Continue,
+    }
+}
+
 pub(crate) const INTENT_REQUEST: RequestId = RequestId(u64::MAX - 7);
 pub(crate) const INTENT_GRAMMAR: &str = r#"root ::= "Intent: " ("unclear" | "correction" | "follow-up" | "standalone")
 "#;
@@ -834,6 +891,56 @@ pub(super) fn ground(request: &mut InferenceRequest, results: Result<String, &'s
 mod tests {
     use super::*;
     use pr3_tool::research::SearchHit;
+
+    #[test]
+    fn call_control_is_local_and_rejects_cancelled_or_unclear_speech() {
+        use crate::host::Generation;
+        struct Classifier(&'static str);
+        impl Backend for Classifier {
+            fn label(&self) -> String {
+                "local classifier".into()
+            }
+            fn supports_search_routing(&self) -> bool {
+                true
+            }
+            fn generate(
+                &self,
+                _: &InferenceRequest,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<Generation, String> {
+                panic!("call control must use local inference")
+            }
+            fn generate_on_device(
+                &self,
+                request: &InferenceRequest,
+                _: &mut dyn FnMut(&str),
+                _: &AtomicBool,
+            ) -> Result<Generation, String> {
+                assert!(request.tools.is_empty());
+                assert_eq!(request.id, CALL_REQUEST);
+                assert_eq!(request.messages.len(), 2);
+                assert_eq!(request.messages[0].content, CALL_PROMPT);
+                assert_eq!(request.messages[1].content, "Please finish this call.");
+                Ok(Generation {
+                    content: self.0.into(),
+                    ..Generation::default()
+                })
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let classify = |result, need| {
+            call_intent(&Classifier(result), "Please finish this call.", need, &stop)
+        };
+        assert_eq!(classify("disconnect", Need::Answer), CallIntent::Disconnect);
+        assert_eq!(
+            classify("disconnect or continue", Need::Answer),
+            CallIntent::Continue
+        );
+        assert_eq!(classify("disconnect", Need::Clarify), CallIntent::Unclear);
+        assert_eq!(classify("social", Need::Answer), CallIntent::Social);
+        stop.store(true, Ordering::Release);
+        assert_eq!(classify("disconnect", Need::Answer), CallIntent::Continue);
+    }
 
     #[test]
     fn a_local_vote_can_only_choose_one_acoustic_reading_in_both_orders() {

@@ -12,6 +12,8 @@ Record the phone model, Android version, PR3 build, chosen model, and whether in
 8. Pair with a computer and repeat the question. Tool execution/source storage remain on the phone. Do not assume the document library syncs: source inspection on the computer must report unavailable unless it has the identical snapshot.
 9. Measure import time, search time, and time to the **verified final answer** separately. Record warm/cold runs, battery/power state and model/backend. Do not compare desktop timings to phone latency.
 
+Attach [the mixed PDF](../crate/pr3-pdf/tests/mixed.pdf) with Web off. Search for `Asset` and verify that the result shows page 3 and `0.01234567`. Page 1 is blank. Stop a longer scan midway, confirm no partial copy appears and retry it.
+
 Repeat with the PDF and DOCX in `app/pr3-app/test/fixtures/documents/`. Search for “seal” and open page 3. Search for “کهربا” and inspect the Word table text. Import a code file and a Latin-1 text file. Limits are 64 MiB per file, 8 MiB of extracted text, and 2,000 snapshots / 128 MiB of text per library.
 
 Choose **Allow a folder…**, cancel once, then grant a test directory from Android Files. Search a nested file, edit it, and use **Scan now**. Restart and check again. Tap **Stop access**, add a new file and verify that PR3 never indexes it. Existing snapshots can be removed individually.

@@ -36,9 +36,9 @@ The core’s embedded-target checks cover compilation. An OEM deployment would a
 | iOS / iPadOS | Tauri app and simulator build | Physical-device release validation |
 | macOS | Tauri app, local GGUF inference and serving paired devices | Controlled-power benchmarks and recovery testing |
 | Windows / Linux | Desktop packages | Requires Windows Credential Manager or a Linux desktop Secret Service with a persistent default keyring. See [storage recovery](storage-recovery.md). |
-| Browser | Standalone Wasm core, verified GGUF downloads, on-device chat, opt-in Tavily search, calculator, photo conversion, workbook analysis and approval previews | Downloaded weights are cached per site. Reload clears messages, tool traces and the search credential. Native approvals and device pairing require additional host integrations. See [browser workspace](development.md#browser-workspace). |
+| Browser | Standalone Wasm core, verified GGUF downloads, on-device chat, opt-in Tavily search, calculator, PDF OCR, photo conversion, workbook analysis and approval previews | Downloaded weights are cached per site. Reload clears messages, tool traces and the search credential. Native approvals and device pairing require additional host integrations. See [browser workspace](development.md#browser-workspace). |
 | Server | [SGLang inference server](development.md#running-pr3-node-with-sglang) and local [file commands](../crate/pr3-node/src/main.rs) | The model server does not own task history or run scheduled jobs. App integration and device qualification remain open. |
-| Embedded hosts | Core portability checks, [digit recognition](photos-to-excel.md) and [calculations on host-supplied rows](excel-analysis.md#server-and-embedded-hosts) | Host bindings, C client and hardware qualification remain open. See the [milestones](roadmap.md#milestone-register). |
+| Embedded hosts | Core portability checks, [PDF OCR with a standard library](development.md#local-documents), [digit recognition](photos-to-excel.md) and [calculations on host-supplied rows](excel-analysis.md#server-and-embedded-hosts) | Host bindings, C client and hardware qualification remain open. See the [milestones](roadmap.md#milestone-register). |
 
 ### 6.6 Core portability checks
 

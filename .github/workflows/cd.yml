@@ -1,43 +1,24 @@
-# The PR3 app for each platform it ships on: the iOS simulator, Android, macOS,
-# Windows and Linux (docs Sec. 12).
-#
-#   pull request, manual run -> every platform's package, kept 7 days in the run;
-#     the APK signed with the runner's throwaway debug key
-#   push to main             -> the same, with the APK signed with the fixed dev key
-#     so each build installs over the last, and every file attested
-#   release.yml (Actions, Release, Run workflow) -> the same for main's newest
-#     commit, with the APK a release build rather than a debug one, published as a
-#     permanent GitHub release under the tag release.yml made
-#
-# Every version comes from the commit's time (script/version.py): a build of
-# 2026-10-27 08:23:04 UTC is 2026.10.27.30184-dev+<commit>, and its release is
-# tagged v2026.10.27.30184.
-#
-# Packages are built with no secret in reach. The dev key is in the app-dev
-# environment, which only the signing job uses; that job checks out nothing and runs
-# nothing the build made, and takes the APK only if it matches the digest the build
-# job reported. The jobs that attest and publish take every file the same way.
-name: App
+# Build once on main. A manual promotion publishes those signed bytes, even
+# if main has moved. PRs and manual builds without a run ID cannot deploy.
+name: CD
+run-name: ${{ inputs.nightly_run_id && format('Release nightly {0}', inputs.nightly_run_id) || github.event.head_commit.message || github.event.pull_request.title || 'Build packages' }}
 
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # From release.yml, once it has tagged the commit.
-  workflow_call:
     inputs:
-      release:
-        type: boolean
-        default: false
+      nightly_run_id:
+        description: "Release this successful main CD run ID (leave blank for a development build)"
+        type: string
+        required: false
 
 permissions:
   contents: read
 
-# Every push gets a run of its own, so no build of main or of a tag is skipped; a new
-# push to a pull request cancels the run it replaces.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: ${{ github.workflow }}-${{ inputs.nightly_run_id && 'release' || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -50,11 +31,11 @@ defaults:
 
 jobs:
   meta:
+    if: "!inputs.nightly_run_id"
     # The commit's versions, which every file's name and every platform's package
     # carry: a release's, or a dev build's.
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.version.outputs.tag }}
       name: ${{ steps.version.outputs.name }}
       code: ${{ steps.version.outputs.code }}
       apple: ${{ steps.version.outputs.apple }}
@@ -65,7 +46,7 @@ jobs:
           persist-credentials: false
       - id: version
         env:
-          RELEASE: ${{ inputs.release && '--release' || '' }}
+          RELEASE: ${{ github.event_name == 'push' && '--release' || '' }}
         run: |
           # shellcheck disable=SC2086 # RELEASE is one flag or none.
           python3 -I script/version.py $RELEASE | tee -a "$GITHUB_OUTPUT"
@@ -148,13 +129,15 @@ jobs:
           { echo 'digests<<EOF'; (cd dist && shasum -a 256 "$FILE"); echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.FILE }}
           path: dist/${{ env.FILE }}
           archive: false
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
   android:
-    # arm64. A release is a release build: not debuggable, no plain HTTP, shrunk by R8,
+    # arm64. Each main build is release-ready: no debugging or plain HTTP, shrunk by R8,
     # and unsigned until android-sign. Every other run is a debug build
     # (script/build-android.sh), debuggable so adb can put a model in its data folder,
     # which the build signs with the runner's own debug key.
@@ -165,8 +148,8 @@ jobs:
       # Read by the Gradle build (gen/android/app/build.gradle.kts).
       PR3_ANDROID_VERSION_NAME: ${{ needs.meta.outputs.name }}
       PR3_ANDROID_VERSION_CODE: ${{ needs.meta.outputs.code }}
-      BUILD: ${{ inputs.release && 'release' || 'debug' }}
-      FILE: pr3-${{ needs.meta.outputs.name }}-aarch64-${{ inputs.release && 'unsigned' || 'debug-key' }}.apk
+      BUILD: ${{ github.event_name == 'push' && 'release' || 'debug' }}
+      FILE: pr3-${{ needs.meta.outputs.name }}-aarch64-${{ github.event_name == 'push' && 'unsigned' || 'debug-key' }}.apk
     outputs:
       digests: ${{ steps.dist.outputs.digests }}
       file: ${{ steps.dist.outputs.file }}
@@ -241,8 +224,10 @@ jobs:
           { echo 'digests<<EOF'; (cd dist && sha256sum "$FILE"); echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.FILE }}
           path: dist/${{ env.FILE }}
           archive: false
+          overwrite: true
           if-no-files-found: error
           # On a push it only carries the APK to android-sign.
           retention-days: ${{ github.event_name == 'push' && 1 || 7 }}
@@ -252,11 +237,11 @@ jobs:
     # keeps its data. The key's secrets are in the app-dev environment
     # (doc/development.md, Dev builds).
     needs: [meta, android]
-    if: github.event_name == 'push' || inputs.release
+    if: github.event_name == 'push'
     environment: app-dev
     runs-on: ubuntu-latest
     env:
-      # A release's unsigned build, or a debug build with the runner's key.
+      # Only main's verified, unsigned release APK reaches the signing key.
       UNSIGNED: ${{ needs.android.outputs.file }}
       FILE: pr3-${{ needs.meta.outputs.name }}-aarch64.apk
     outputs:
@@ -295,8 +280,10 @@ jobs:
           { echo 'digests<<EOF'; (cd dist && sha256sum "$FILE"); echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.FILE }}
           path: dist/${{ env.FILE }}
           archive: false
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
@@ -358,8 +345,10 @@ jobs:
           { echo 'digests<<EOF'; (cd dist && shasum -a 256 "$FILE"); echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.FILE }}
           path: dist/${{ env.FILE }}
           archive: false
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
@@ -429,8 +418,10 @@ jobs:
           { echo 'digests<<EOF'; (cd dist && sha256sum "$FILE"); echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.FILE }}
           path: dist/${{ env.FILE }}
           archive: false
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
@@ -495,24 +486,72 @@ jobs:
           { echo 'digests<<EOF'; (cd dist && sha256sum "$APPIMAGE" "$DEB"); echo EOF; } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.APPIMAGE }}
           path: dist/${{ env.APPIMAGE }}
           archive: false
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: ${{ env.DEB }}
           path: dist/${{ env.DEB }}
           archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  web:
+    needs: meta
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      digests: ${{ steps.dist.outputs.digests }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: app/pr3-web/package-lock.json
+      - name: Pinned toolchain with the browser target
+        run: |
+          stable="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$stable" --profile minimal --target wasm32-unknown-unknown
+          echo "RUSTUP_TOOLCHAIN=$stable" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: browser
+      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - name: Build and check the browser app
+        working-directory: app/pr3-web
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm test
+      - id: dist
+        run: |
+          printf '{"run_id":"%s","sha":"%s"}\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > app/pr3-web/dist/build.json
+          tar -C app/pr3-web/dist -czf pr3-web.tar.gz .
+          echo "digests=$(sha256sum pr3-web.tar.gz)" >> "$GITHUB_OUTPUT"
+          echo "Nightly run ID: \`$GITHUB_RUN_ID\` ($GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pr3-web.tar.gz
+          path: pr3-web.tar.gz
+          archive: false
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
 
   attest:
-    # Every file of a push to main or of a release, attested as built by this workflow
-    # from this commit; check one with: gh attestation verify <file> --repo
-    # PooyaEimandar/PR3. A platform whose build failed is left out, and the others are
-    # still attested.
-    needs: [meta, ios, android-sign, macos, windows, linux]
-    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.release) }}
+    # Bind each completed package and the checksum manifest to this main SHA.
+    needs: [meta, ios, android-sign, macos, windows, linux, web]
+    if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -523,7 +562,7 @@ jobs:
       # arrive unpacked, as PR3.app, and fail its digest check.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: pr3-${{ needs.meta.outputs.name }}-*
+          pattern: pr3-*
           merge-multiple: true
           path: dist
           skip-decompress: true
@@ -531,6 +570,7 @@ jobs:
         working-directory: dist
         env:
           DIGESTS: |
+            ${{ needs.web.result == 'success' && needs.web.outputs.digests || '' }}
             ${{ needs.ios.result == 'success' && needs.ios.outputs.digests || '' }}
             ${{ needs.android-sign.result == 'success' && needs.android-sign.outputs.digests || '' }}
             ${{ needs.macos.result == 'success' && needs.macos.outputs.digests || '' }}
@@ -549,59 +589,144 @@ jobs:
           for file in *; do
             grep -qxF -- "$file" ../expected.names || rm -f -- "$file"
           done
-          ls -l
+          mv ../expected.sha256 SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SHA256SUMS
+          path: dist/SHA256SUMS
+          archive: false
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
 
   release:
-    # A permanent GitHub release under release.yml's tag, with every platform's file,
-    # made only when every one of them built.
-    needs: [meta, ios, android-sign, macos, windows, linux, attest]
-    if: inputs.release
+    if: github.event_name == 'workflow_dispatch' && inputs.nightly_run_id != ''
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.candidate.outputs.tag }}
     permissions:
+      actions: read
+      attestations: read
       contents: write
     env:
-      TAG: ${{ needs.meta.outputs.tag }}
-      NAME: ${{ needs.meta.outputs.name }}
+      NIGHTLY: ${{ inputs.nightly_run_id }}
     steps:
-      # Each file as it was uploaded: without this, the iOS simulator's .zip would
-      # arrive unpacked, as PR3.app, and fail its digest check.
+      - name: Releases come from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Select main when running CD."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require a successful main nightly and CI at the same commit
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 script/delivery.py candidate
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: pr3-${{ needs.meta.outputs.name }}-*
+          github-token: ${{ github.token }}
+          run-id: ${{ env.NIGHTLY }}
+          name: SHA256SUMS
+          skip-decompress: true
+          path: dist
+      - name: Verify the manifest against the selected nightly's provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ steps.candidate.outputs.sha }}
+        run: |
+          gh attestation verify dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --source-ref refs/heads/main --source-digest "$SOURCE" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/cd.yml" --deny-self-hosted-runners
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.NIGHTLY }}
+          pattern: pr3-*
           merge-multiple: true
           path: dist
           skip-decompress: true
-      - name: Only the files the jobs that made them reported
-        working-directory: dist
-        env:
-          DIGESTS: |
-            ${{ needs.ios.outputs.digests }}
-            ${{ needs.android-sign.outputs.digests }}
-            ${{ needs.macos.outputs.digests }}
-            ${{ needs.windows.outputs.digests }}
-            ${{ needs.linux.outputs.digests }}
-        run: |
-          printf '%s\n' "$DIGESTS" | sed '/^[[:space:]]*$/d' > ../SHA256SUMS
-          sha256sum --check --strict ../SHA256SUMS
-          cut -c67- ../SHA256SUMS > ../expected.names
-          for file in *; do
-            grep -qxF -- "$file" ../expected.names || rm -f -- "$file"
-          done
-          mv ../SHA256SUMS .
-          ls -l
-      - name: Publish
+      - name: Verify packages, tag the selected commit and publish
         env:
           GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ steps.candidate.outputs.sha }}
+          TAG: ${{ steps.candidate.outputs.tag }}
+        run: python3 script/delivery.py publish
+
+  pages:
+    # Pages replaces the whole site. Resolve both builds inside the same
+    # queue so a late push or promotion cannot roll back the other channel.
+    needs: [web, release]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.web.result == 'success' || needs.release.result == 'success')
+    concurrency:
+      group: pr3-pages
+      queue: max
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}${{ github.event_name == 'push' && 'nightly/' || '' }}
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: script
+      - id: channels
+        name: Resolve the newest main web build and released version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROMOTED: ${{ needs.release.outputs.tag }}
+        run: python3 script/delivery.py channels
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.channels.outputs.nightly }}
+          name: pr3-web.tar.gz
+          skip-decompress: true
+          path: nightly
+      - name: Assemble the release at / and the nightly at /nightly/
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIGHTLY: ${{ steps.channels.outputs.nightly }}
+          SOURCE: ${{ steps.channels.outputs.sha }}
+          TAG: ${{ steps.channels.outputs.tag }}
+        run: python3 script/delivery.py site
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - name: Check the published project URLs against the staged builds
         run: |
-          cat > "$RUNNER_TEMP/notes.md" <<EOF
-          PR3 $NAME, built from $GITHUB_SHA by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). What changed: [the change log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/doc/changelog.md).
-
-          This is the \`dev\` channel: no security claims yet ([quality gates, Sec. 12]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/doc/quality-gates.md)). How to install each file, and where the model goes: [Dev builds]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/doc/development.md#dev-builds).
-
-          Check a download against \`SHA256SUMS\`, or that this workflow built it: \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
-          EOF
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "PR3 $NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          project="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          for build in nightly/build.json build.json; do
+            # The root has no build until the first promotion.
+            if [[ ! -f "site/$build" ]]; then continue; fi
+            url="${project,,}/$build"
+            for attempt in {1..12}; do
+              if curl --fail --silent --show-error --location --max-time 10 \
+                "$url?deployment=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt" | cmp -s "site/$build" -; then
+                echo "Verified $url"
+                break
+              fi
+              if [[ "$attempt" == 12 ]]; then
+                echo "::error::The expected build was not served at $url. Check Pages settings and the repository name."
+                exit 1
+              fi
+              sleep 5
+            done
+          done

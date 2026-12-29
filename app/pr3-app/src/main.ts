@@ -1,11 +1,11 @@
 // The webview only renders. All decisions live in the Rust runtime, and the types below
 // mirror what its commands send (src-tauri/src).
 import { isWorkbook, workbookQueue, type WorkbookAnswer } from "./workbook.ts";
-import { composerDraft } from "./composer.ts";
+import { composerDraft, fileDrops, preparingData, type FileDrop } from "./composer.ts";
 import { renderLicences } from "./licences.ts";
 import { photosToExcel, photoQueue, photoCommand, isPhoto, type Grid } from "./photos.ts";
 import { announcer } from "./announce.ts";
-import { researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
+import { documentQuotes, researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
 import { markdown, plain, withoutResultLines } from "./markdown.ts";
 import { parseCanvasApp } from "./canvas-app.ts";
 import { renderToolVisual } from "./tool-visual.ts";
@@ -451,8 +451,12 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
   const visual = renderToolVisual(t, play);
   if (visual) return visual;
   if (t.name === "search_documents" || t.name === "answer_documents") {
-    const status = t.name === "search_documents" ? "Checked your document library." : "Checked the quoted passages.";
-    return el("div", t.success ? status : t.output, t.success ? "msg tool" : "msg tool failed");
+    // Citation retries belong to the model. The final answer already shows
+    // the verified source, or says when no evidence could be found.
+    const row = el("div", "", "msg tool");
+    row.hidden = t.success || t.name === "answer_documents";
+    if (!row.hidden) row.textContent = "Couldn’t search the selected files.";
+    return row;
   }
   if (t.name === "recall" && t.success) {
     const details = el("details", undefined, "msg tool");
@@ -563,9 +567,9 @@ function setBusy(busy: boolean): void {
   }
   button.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall || note !== null;
   attachButton.disabled = button.disabled;
-  button.hidden = busy;
-  stopButton.hidden = !busy;
-  stopButton.disabled = busy && activeStop?.requested === true;
+  button.hidden = busy || attaching;
+  stopButton.hidden = !busy && !attaching;
+  stopButton.disabled = (busy && activeStop?.requested === true) || importController?.signal.aborted === true;
   stopButton.textContent = stopButton.disabled ? "Stopping…" : "Stop";
   talk.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
   input.disabled = storageLocked;
@@ -616,7 +620,11 @@ function beginStop(): ReturnType<typeof turnStop> {
   activeStop = control;
   return control;
 }
-stopButton.addEventListener("click", () => activeStop?.request());
+stopButton.addEventListener("click", () => {
+  if (!importController) return activeStop?.request();
+  importController.abort();
+  setBusy(answering);
+});
 
 async function retryTask(id: number, status: HTMLElement): Promise<void> {
   if (answering) return;
@@ -2296,6 +2304,7 @@ interface CallStatus extends FilesStatus {
 
 // What the call screen hears of a call (voice_call.rs's CallUpdate).
 type CallUpdate =
+  | { type: "hang_up" }
   | { type: "chat"; event: TurnEvent }
   | { type: "chat_reply"; text: string }
   | { type: "connected"; duplex: boolean }
@@ -2518,6 +2527,9 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
     return;
   }
   switch (update.type) {
+    case "hang_up":
+      void endVoiceCall(undefined, true);
+      break;
     case "chat": {
       const event = update.event;
       if (event.type === "task_opened") {
@@ -2619,7 +2631,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
   }
 }
 
-async function endVoiceCall(why?: string): Promise<void> {
+async function endVoiceCall(why?: string, alreadyEnded = false): Promise<void> {
   const ended = voiceCall;
   if (!ended) return;
   voiceCall = null;
@@ -2632,7 +2644,7 @@ async function endVoiceCall(why?: string): Promise<void> {
   callReturn.hidden = true;
   setBusy(answering);
   callButton.focus();
-  await invoke("end_voice_call").catch(() => {});
+  if (!alreadyEnded) await invoke("end_voice_call").catch(() => {});
   endingVoiceCall = false;
   setBusy(answering);
   refreshTaskAfterTurn();
@@ -2888,6 +2900,8 @@ function passageNode(hit: DocumentPassage): HTMLElement {
   return card;
 }
 function researchCitationIds(text: string): string[] {
+  const quotes = documentQuotes(text);
+  if (quotes) return [...new Set(quotes.map(q => q.source))];
   if (!/^(Research findings|All \d+ documents open with|Documents and their opening lines|These (are byte-for-byte duplicates|files differ)|The complete extracted text|From your documents)/.test(text)) return [];
   return [...new Set(text.match(/(?:document:[1-9][0-9]*:[1-9][0-9]*|research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*):[0-9a-f]{32}/g) ?? [])];
 }
@@ -2898,6 +2912,18 @@ function sourceDisplay(text: string): string {
 }
 // Present the same answer in the chat, in history and through speech.
 function presentReply(into: HTMLElement, question: string, raw: string, steps: HTMLElement[]): string {
+  const quotes = documentQuotes(raw);
+  if (quotes) {
+    into.replaceChildren();
+    const sources = researchCitationIds(raw);
+    for (const quote of quotes) {
+      const body = el("p", quote.text);
+      body.dir = "auto";
+      into.append(body, el("div", `${quote.location} [${sources.indexOf(quote.source) + 1}]`, "meta"));
+    }
+    documentSources(into, raw);
+    return quotes.map(q => q.text).join("\n");
+  }
   const report = researchReplyText(raw);
   const short = researchAnswer(question, report);
   const full = sourceDisplay(report);
@@ -2949,12 +2975,14 @@ function documentSources(into: HTMLElement, text: string): void {
     const index = references.indexOf(source);
     return index < 0 ? fallback : String(index + 1);
   };
-  const ids = cited(text, "document:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{32}").slice(0, 12);
+  const quoted = documentQuotes(text);
+  const ids = quoted ? references : cited(text, "document:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{32}").slice(0, 12);
   for (const source of ids) {
     into.append(sourcePreview(label(source, source.split(":").slice(0, 3).join(":")), async () => [
       passageNode(await invoke<DocumentPassage>("document_source", { source })),
     ]));
   }
+  if (quoted) return;
   const researchIds = cited(text, "research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*:[0-9a-f]{32}").slice(0, 8);
   for (const [i, source] of researchIds.entries()) {
     into.append(sourcePreview(label(source, String(i + 1)), async () => {
@@ -3024,28 +3052,40 @@ window.__TAURI__.event.listen<ScanProgress>("document-scan", ({payload}) => {
 
 // The native importer accepts one chunk stream at a time, across both pickers.
 let importQueue: Promise<unknown> = Promise.resolve();
-function importSelectedFile(file: File): Promise<LocalDocument> {
-  const next = importQueue.then(() => importChunks(file));
+function importSelectedFile(file: File, status: HTMLElement, signal: AbortSignal): Promise<LocalDocument> {
+  const progress = preparingData(status);
+  const next = importQueue.then(() => sendChunks<LocalDocument>(file, "import_document_chunk",
+    {name: file.name}, signal, progress));
   importQueue = next.catch(() => {});
   return next;
 }
-async function importChunks(file: File): Promise<LocalDocument> {
-  return sendChunks<LocalDocument>(file, "import_document_chunk", {name: file.name});
-}
 
-async function sendChunks<T>(file: Blob, command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+async function sendChunks<T>(file: Blob, command: string, args: Record<string, unknown>, signal?: AbortSignal, progress?: (page: number, total: number) => void): Promise<T> {
   if (file.size > 64 * 1024 * 1024) throw new Error("Maximum file size is 64 MiB");
   const key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
   const step = 192 * 1024;
-  const cancel = () => { void invoke("cancel_document_import", {key}).catch(() => {}); };
+  let reader: FileReader | undefined;
+  const cancel = () => {
+    reader?.abort();
+    void invoke("cancel_document_import", {key}).catch(() => {});
+  };
+  signal?.throwIfAborted();
   signal?.addEventListener("abort", cancel, {once:true});
+  let unlisten: (() => void) | undefined;
   try {
+    if (progress && /\.pdf$/i.test(String(args.name))) {
+      unlisten = await window.__TAURI__.event.listen<[string, number, number]>("pdf-progress", ({payload: [id, page, total]}) => {
+        if (id === key && !signal?.aborted) progress(page, total);
+      });
+    }
     for (let offset = 0; offset < file.size || offset === 0; offset += step) {
+      signal?.throwIfAborted();
       const chunk = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file.slice(offset, offset + step));
+        const part = reader = new FileReader();
+        part.onload = () => resolve(String(part.result).split(",")[1] ?? "");
+        part.onerror = () => reject(part.error);
+        part.onabort = () => reject(new Error("Import stopped"));
+        part.readAsDataURL(file.slice(offset, offset + step));
       });
       signal?.throwIfAborted();
       const doc = await invoke<T | null>(command, {...args, key, offset, total: file.size, chunk});
@@ -3056,6 +3096,7 @@ async function sendChunks<T>(file: Blob, command: string, args: Record<string, u
     await invoke("cancel_document_import", {key}).catch(() => {});
     throw err;
   } finally {
+    unlisten?.();
     signal?.removeEventListener("abort", cancel);
   }
 }
@@ -3096,6 +3137,7 @@ const attachButton = find("#attach-file", HTMLButtonElement);
 const attachPicker = find("#attachment-picker", HTMLInputElement);
 const attachStatus = find("#attach-status", HTMLElement);
 let attaching = false;
+let importController: AbortController | null = null;
 
 function drawChips(into: HTMLElement, files: Map<number, string>, changed: () => void): void {
   into.replaceChildren();
@@ -3111,10 +3153,13 @@ function drawAttachments(): void {
 }
 
 attachButton.addEventListener("click", () => attachPicker.click());
-attachPicker.addEventListener("change", async () => {
+attachPicker.addEventListener("change", () => {
   const files = Array.from(attachPicker.files ?? []);
   attachPicker.value = "";
-  if (!files.length || attaching || answering || voiceCall || endingVoiceCall) return;
+  void attachFiles(files);
+});
+async function attachFiles(files: File[]): Promise<void> {
+  if (!files.length || attachButton.disabled || attaching || answering || voiceCall || endingVoiceCall) return;
   if (workbooks.pending || files.some(isWorkbook)) {
     researchOnline.checked = false;
     attachStatus.textContent = "";
@@ -3133,20 +3178,39 @@ attachPicker.addEventListener("change", async () => {
   }
   if (files.length + attachments.size > 12) { attachStatus.textContent = "Attach up to 12 files."; return; }
   attaching = true;
+  const controller = new AbortController();
+  importController = controller;
   setBusy(answering);
   const errors: string[] = [];
-  for (const file of files) {
-    attachStatus.textContent = `Adding ${file.name}…`;
-    try {
-      const doc = await importSelectedFile(file);
-      attachments.set(doc.id, doc.name);
-      researchOnline.checked = false;
-      void renderResearchScope();
-    } catch (err) { errors.push(`${file.name}: ${String(err)}`); }
+  try {
+    for (const file of files) {
+      if (controller.signal.aborted) break;
+      try {
+        const doc = await importSelectedFile(file, attachStatus, controller.signal);
+        attachments.set(doc.id, doc.name);
+        researchOnline.checked = false;
+      } catch (err) {
+        if (!controller.signal.aborted) errors.push(`${file.name}: ${String(err)}`);
+      }
+    }
+  } finally {
+    importController = null;
+    attaching = false;
+    attachStatus.textContent = errors.join(" · ");
+    drawAttachments();
   }
-  attaching = false;
-  attachStatus.textContent = errors.join(" · ");
-  drawAttachments();
+}
+
+let libraryDrop: (() => FileDrop | undefined) | undefined;
+fileDrops(() => {
+  if (storageLocked) return;
+  if (showing("documents")) return libraryDrop?.();
+  if (!settings.hidden || !tasksSection.hidden || attachButton.disabled) return;
+  return {
+    label: "Drop to attach",
+    add: attachFiles,
+    error: message => { attachStatus.textContent = message; },
+  };
 });
 
 let refreshFileResults: (() => Promise<void>) | undefined;
@@ -3155,17 +3219,31 @@ async function renderDocuments(): Promise<void> {
   const status = el("p", "", "meta"); status.setAttribute("role", "status");
   const picker = el("input"); picker.type = "file"; picker.multiple = true;
   picker.setAttribute("aria-label", "Add documents");
-  picker.addEventListener("change", async () => {
-    const files = Array.from(picker.files ?? []); picker.disabled = true;
+  let importing: AbortController | undefined;
+  const stopImport = makeButton("Stop", () => importing?.abort(), "secondary");
+  stopImport.hidden = true;
+  picker.addEventListener("change", () => void addDocuments(Array.from(picker.files ?? [])));
+  libraryDrop = () => !picker.isConnected || picker.disabled ? undefined : {
+    label: "Drop to add to Files",
+    add: addDocuments,
+    error: message => { status.textContent = message; },
+  };
+  async function addDocuments(files: File[]): Promise<void> {
+    if (!files.length || picker.disabled) return;
+    picker.disabled = true;
     const messages: string[] = [];
+    importing = new AbortController();
+    stopImport.hidden = false;
     for (const file of files) {
-      try { await importSelectedFile(file); messages.push(`Added ${file.name}.`); }
+      if (importing.signal.aborted) break;
+      try { await importSelectedFile(file, status, importing.signal); messages.push(`Added ${file.name}.`); }
       catch (err) { messages.push(`${file.name}: ${String(err)}`); }
     }
-    status.textContent = messages.join(" ");
+    stopImport.hidden = true;
+    status.textContent = importing.signal.aborted ? "Import stopped" : messages.join(" ");
     picker.disabled = false; picker.value = "";
     if (picker.isConnected && submitted) await refresh();
-  });
+  }
   const search = el("form", undefined, "document-search");
   const query = el("input"); query.type = "search"; query.placeholder = "Search filenames or contents"; query.setAttribute("aria-label", "Search documents"); query.maxLength = 512;
   const submit = el("button", "Search"); submit.type = "submit";
@@ -3236,7 +3314,7 @@ async function renderDocuments(): Promise<void> {
     finally { choose.disabled = false; }
   }, "secondary small");
   folders.append(choose);
-  documentsPane.append(search, selection, results, picker, status, folders);
+  documentsPane.append(search, selection, results, picker, stopImport, status, folders);
   try {
     const info = await invoke<FolderStatus>("document_folder_status");
     if (info.folders.length) {

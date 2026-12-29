@@ -37,3 +37,66 @@ export function composerDraft(field: HTMLTextAreaElement): (value: string) => vo
     fit();
   };
 }
+
+/** The label stays still while the reader works through a document. */
+export function preparingData(status: HTMLElement): (page: number, total: number) => void {
+  const bar = document.createElement("progress");
+  bar.className = "file-progress";
+  bar.setAttribute("aria-label", "Preparing data");
+  status.replaceChildren("Preparing data", bar);
+  return (page, total) => {
+    bar.max = total;
+    if (page > 1) bar.value = page - 1;
+  };
+}
+
+export interface FileDrop {
+  label: string;
+  add: (files: File[]) => void;
+  error: (message: string) => void;
+}
+
+/** Use the WebView's File objects, just like the picker. Never accept paths or
+ * URLs as grants to read a file. The active destination can change mid-drag. */
+export function fileDrops(destination: () => FileDrop | undefined): void {
+  const hint = document.createElement("div");
+  hint.className = "file-drop";
+  hint.hidden = true;
+  const label = document.createElement("span");
+  hint.append(label);
+  document.body.append(hint);
+  const clear = () => { hint.hidden = true; };
+  const target = () => document.querySelector("dialog[open]") ? undefined : destination();
+  const hover = (event: DragEvent) => {
+    const data = event.dataTransfer;
+    if (!data?.types.includes("Files")) return;
+    event.preventDefault();
+    const active = target();
+    data.dropEffect = active ? "copy" : "none";
+    if (!active) return clear();
+    if (label.textContent !== active.label) label.textContent = active.label;
+    hint.hidden = false;
+  };
+  window.addEventListener("dragenter", hover);
+  window.addEventListener("dragover", hover);
+  window.addEventListener("dragleave", event => {
+    if (!event.relatedTarget) clear();
+  });
+  window.addEventListener("dragend", clear);
+  window.addEventListener("blur", clear);
+  window.addEventListener("drop", event => {
+    clear();
+    const data = event.dataTransfer;
+    if (!data || (!data.types.includes("Files") && !data.files.length)) return;
+    event.preventDefault();
+    const active = target();
+    if (!active) return;
+    if (Array.from(data.items).some(item => item.webkitGetAsEntry?.()?.isDirectory)) {
+      active.error("Drop individual files instead of folders.");
+      return;
+    }
+    const files = Array.from(data.files);
+    if (files.length) active.add(files);
+    else active.error("Couldn’t read the dropped file. Try the file picker.");
+  });
+}

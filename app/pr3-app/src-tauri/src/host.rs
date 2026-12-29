@@ -1194,7 +1194,9 @@ impl Host {
             (|| {
                 controls.validate().map_err(HostError::Host)?;
                 // Resolve the previous local selection before replacing the retry record.
-                let lookup = if self.tools.contains_key(pr3_tool::documents::SEARCH) {
+                let lookup = if self.tools.contains_key(pr3_tool::documents::SEARCH)
+                    && !speech.as_ref().is_some_and(SpokenTurn::bypass_documents)
+                {
                     self.document_lookup(session, &text, controls)
                 } else {
                     Ok(None)
@@ -1873,7 +1875,7 @@ impl Host {
             spoken_advice,
             controls,
             research: mut research_turn,
-            documents,
+            mut documents,
             mut deep,
         } = routing;
         let web = controls.as_ref().is_some_and(|c| c.allows_web(utterance));
@@ -1991,18 +1993,36 @@ impl Host {
                             }
                         });
                         if ready {
-                            request.messages.push(Message::new(Role::System, "Use answer_documents now. Include only exact quotations that directly answer the latest question. Cite each distinct requirement once. If evidence is insufficient, return empty citations.".into(), now()));
+                            let can_select_lines = documents
+                                .as_ref()
+                                .is_some_and(|scope| !scope.retrieved.is_empty());
+                            let selection = if can_select_lines {
+                                "Prefer a matching labelled row for a field or the full relevant paragraph for a rule. Supply source and line (the first relevant line number), plus last_line for a range. PR3 copies these lines verbatim. Include conditions and exceptions. For a shorter excerpt supply source and an exact quote instead. Line number prefixes are not part of the text."
+                            } else {
+                                "Supply source and an exact quote from each relevant passage."
+                            };
+                            request.messages.push(Message::new(Role::System, format!("Use answer_documents now. Select only evidence that directly answers the latest question. {selection} Cite each distinct requirement once. If evidence is insufficient, return empty citations."), now()));
                             if let Some(spec) = request.tools.first_mut() {
                                 spec.description = "Report the exact answer from retrieved passages, or report missing evidence with an empty citations array.".into();
                                 let mut schema: Value = serde_json::from_str(&spec.parameters)
                                     .map_err(|e| HostError::Host(e.to_string()))?;
-                                schema["properties"]["citations"]["description"] = serde_json::json!(
-                                    "Use [] when the requested fact is absent. Otherwise supply 1 to 3 exact quotations with their source IDs."
+                                let citations = &mut schema["properties"]["citations"];
+                                citations["description"] = serde_json::json!(
+                                    "Use [] when the requested fact is absent. Otherwise supply 1 to 3 citations."
                                 );
-                                schema["properties"]["citations"]["items"] = serde_json::json!({
+                                citations["items"] = serde_json::json!({
                                     "type":"object", "properties":{"source":{"type":"string","enum":document_hits},"quote":{"type":"string"}},
                                     "required":["source","quote"],"additionalProperties":false
                                 });
+                                if can_select_lines {
+                                    citations["items"]["properties"]["line"] = serde_json::json!({
+                                        "type":"integer","description":"First relevant line in this result. For a single row use first_line."
+                                    });
+                                    citations["items"]["properties"]["last_line"] = serde_json::json!({
+                                        "type":"integer","description":"Last line to include from the same passage, at most 800 bytes in total. Omit for one line."
+                                    });
+                                    citations["items"]["required"] = serde_json::json!(["source"]);
+                                }
                                 spec.parameters = schema.to_string();
                             }
                         }
@@ -2472,15 +2492,21 @@ impl Host {
                         .core()
                         .ok()
                         .and_then(|core| core.tool_sources(&call.name, &sources));
-                    if documents.is_some() && call.name == pr3_tool::documents::SEARCH {
+                    let mut for_model = None;
+                    if let Some(scope) = &mut documents
+                        && call.name == pr3_tool::documents::SEARCH
+                    {
                         document_hits = Some(sources.clone());
-                        if let (Some(scope), Ok(output)) = (&documents, &result)
-                            && let Some(answer) =
+                        scope.retrieved.clear();
+                        if let Ok(output) = &result {
+                            for_model = scope.evidence(output);
+                            if let Some(answer) =
                                 scope.passage_answer(output, self.research_store.as_ref())
-                        {
-                            match answer {
-                                Ok(call) => document_citations = Some(call),
-                                Err(reason) => document_answer = Some(reason),
+                            {
+                                match answer {
+                                    Ok(call) => document_citations = Some(call),
+                                    Err(reason) => document_answer = Some(reason),
+                                }
                             }
                         }
                     }
@@ -2499,7 +2525,6 @@ impl Host {
                     }
                     // The chat shows and keeps the program; the model is told of it, as
                     // the code would fill its context.
-                    let mut for_model = None;
                     if success
                         && call.name == pr3_tool::canvas::NAME
                         && let Some((title, code)) = pr3_tool::canvas::parse(&output)
@@ -2893,11 +2918,16 @@ impl Host {
                         .into();
                 }
             };
-            Arc::from(pr3_tool::documents::selected(
+            Arc::from(pr3_tool::documents::selected_with_ranges(
                 db.clone(),
                 answer,
                 scope.ids.clone(),
                 scope.inspection,
+                if answer {
+                    scope.retrieved.clone()
+                } else {
+                    scope.rows.clone()
+                },
             ))
         } else {
             tool

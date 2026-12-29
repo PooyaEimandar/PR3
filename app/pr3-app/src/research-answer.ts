@@ -4,6 +4,27 @@ const header = "Research findings\n\n";
 const legacyHeader = header + "The analysis below is model-generated. The attached quotations are checked against saved sources.\n\n";
 const citation = /^Source: [^\n]* \[((?:document:[1-9]\d*:[1-9]\d*|research:[1-9]\d*:[0-9a-f]{32}:[1-9]\d*):[0-9a-f]{32})\]$/u;
 
+/** Current and saved document replies retain their source IDs. Display the
+ * quotation as text, so a PDF's punctuation never turns into chat markup. */
+export function documentQuotes(raw: string) {
+  const text = raw.replace(/^From your documents:\n\n/u, "");
+  if (!text.startsWith("> ")) return null;
+  const blocks = text.split("\n\n");
+  const quotes: { text: string; location: string; source: string }[] = [];
+  for (let i = 0; i < blocks.length; i += 2) {
+    const lines = blocks[i]!.split("\n");
+    const label = blocks[i + 1] ?? "";
+    const source = citation.exec(label)?.[1];
+    if (!source?.startsWith("document:") || !lines.every(line => line.startsWith("> "))) return null;
+    quotes.push({
+      text: lines.map(line => line.slice(2)).join(" "),
+      location: label.slice("Source: ".length, -(source.length + 3)),
+      source,
+    });
+  }
+  return quotes;
+}
+
 export interface ResearchAnswer {
   paragraphs: { text: string; sources: string[] }[];
   caveats: string[];

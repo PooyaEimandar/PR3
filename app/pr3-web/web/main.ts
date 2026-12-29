@@ -1,12 +1,13 @@
 import { messageOf, type LocalModel, type View } from "./contracts.ts";
 import { byId } from "./elements.ts";
 import { isWorkbook, workbookQueue } from "./workbook.ts";
-import { composerDraft } from "./composer.ts";
+import { composerDraft, fileDrops, preparingData } from "./composer.ts";
 import { photosToExcel, photoQueue } from "./photos.ts";
+import { askPdf, preview, type Pdf } from "./pdf.ts";
 import { photoAdapter } from "./photo-adapter.ts";
 import { openSession, runTurn } from "./host.ts";
 import { markdown } from "./markdown.ts";
-import { closeHistory } from "./navigation.ts";
+import { closeHistory, updateModelNotice } from "./navigation.ts";
 import { modelLibrary, previousModel, rememberModel } from "./model-library.ts";
 import { resetWeb, searchForTurn } from "./search.ts";
 import type { BrowserCore } from "./core/pr3_web.js";
@@ -24,7 +25,7 @@ const workbooks = workbookQueue({
                 if (answer.title === "Workbook question") answer.notes.push("Load a local model in Settings for open-ended questions.");
             } else {
                 try {
-                    answer.reply = await model.workbookReply(answer.prompt, signal);
+                    answer.reply = await model.fileReply("Workbook", answer.prompt, signal);
                 } catch {
                     signal.throwIfAborted();
                     answer.notes.push("No supported model answer was available. Try a more specific question.");
@@ -47,6 +48,8 @@ const clearChat = byId("clear", HTMLButtonElement);
 const attachFile = byId("attach-file", HTMLButtonElement);
 let core: BrowserCore;
 let model: LocalModel | null = null;
+let pdf: Pdf | null = null;
+const pdfChip = byId("pdf-attachment");
 // The open model's file, to go back to when another will not load.
 let modelSource: { file: File; sha: string | null } | null = null;
 let turn: AbortController | null = null;
@@ -56,8 +59,10 @@ const libraryControls = modelLibrary(loadModel, () => !busy, () => model?.digest
 function controls() {
     libraryControls();
     message.disabled = busy;
-    attachFile.disabled = busy || workbooks.busy;
-    message.placeholder = turn || workbooks.busy ? "PR3 is answering…" : workbooks.pending ? "Ask about this workbook…" : "Ask PR3…";
+    attachFile.disabled = busy || workbooks.busy || !!pdf;
+    const remove = pdfChip.querySelector("button");
+    if (remove) remove.disabled = busy;
+    message.placeholder = turn || workbooks.busy ? "PR3 is answering…" : workbooks.pending ? "Ask about this workbook…" : pdf ? "Ask about this PDF…" : "Ask PR3…";
     sendButton.disabled = busy || workbooks.busy || !message.value.trim();
     sendButton.hidden = Boolean(turn);
     clearChat.disabled = busy || (!chat.childElementCount && !photoFiles.pending && !workbooks.pending);
@@ -67,7 +72,7 @@ function controls() {
     unload.hidden = !model;
     unload.disabled = busy;
     byId("stop").hidden = !turn;
-    byId("research-online", HTMLInputElement).disabled = busy || photoFiles.pending || workbooks.pending;
+    byId("research-online", HTMLInputElement).disabled = busy || photoFiles.pending || workbooks.pending || !!pdf;
     byId("research-websites", HTMLInputElement).disabled = busy;
 }
 
@@ -174,7 +179,7 @@ async function send(text: string) {
         return;
     }
     let search;
-    try { search = searchForTurn(text); }
+    try { if (!pdf) search = searchForTurn(text); }
     catch (error) {
         byId("message-sources", HTMLDetailsElement).open = true;
         byId("chat-sources", HTMLDetailsElement).open = true;
@@ -191,7 +196,15 @@ async function send(text: string) {
     byId("status").textContent = "Running…";
     byId("status").classList.remove("ready");
     try {
-        await runTurn(core, text, model, turn.signal, show, search);
+        if (pdf) {
+            const answer = await askPdf(pdf, text, model, turn.signal);
+            turn.signal.throwIfAborted();
+            // Only the model's prose is Markdown. Preserve literal text from the file.
+            if (model) entry("reply", "PDF answer", answer);
+            else entry("pdf", "Matching passages", answer);
+        } else {
+            await runTurn(core, text, model, turn.signal, show, search);
+        }
     } catch (error) {
         entry("error", "Turn ended", messageOf(error));
     } finally {
@@ -221,6 +234,9 @@ clearChat.addEventListener("click", async () => {
         chat.replaceChildren();
         photoFiles.clear();
         workbooks.clear();
+        pdf = null;
+        photos.clearPdf();
+        pdfChip.replaceChildren();
         resetWeb();
         closeHistory();
         setDraft("");
@@ -231,11 +247,55 @@ clearChat.addEventListener("click", async () => {
     }
 });
 
+async function openPdf(file: File) {
+    busy = true;
+    const controller = new AbortController();
+    turn = controller;
+    const status = byId("status");
+    status.classList.remove("ready");
+    const progress = preparingData(status);
+    controls();
+    try {
+        const documentText = await photos.pdf(file, controller.signal, progress);
+        controller.signal.throwIfAborted();
+        const block = entry("pdf", "PDF", file.name);
+        block.append(preview(documentText));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "file-chip";
+        remove.textContent = file.name + " ×";
+        remove.setAttribute("aria-label", "Deselect " + file.name);
+        remove.onclick = () => { pdf = null; pdfChip.replaceChildren(); controls(); };
+        pdf = documentText;
+        pdfChip.replaceChildren(remove);
+    } catch (error) {
+        if (!controller.signal.aborted) entry("error", "PDF", messageOf(error));
+    } finally {
+        turn = null;
+        busy = false;
+        status.textContent = "Ready";
+        status.classList.add("ready");
+        controls();
+        message.focus();
+    }
+}
+
 const attachments = byId("attachment-picker", HTMLInputElement);
 attachments.onchange = () => {
     const files = Array.from(attachments.files ?? []);
     attachments.value = "";
-    if (busy || !files.length) return;
+    attachFiles(files);
+};
+fileDrops(() => {
+    if (attachFile.disabled || !byId("settings").hidden || !byId("tasks").hidden) return;
+    return {
+        label: "Drop to attach",
+        add: attachFiles,
+        error: message => { entry("error", "Files", message); },
+    };
+});
+function attachFiles(files: File[]) {
+    if (busy || pdf || attachFile.disabled || !files.length) return;
     if (files.length === 1 && files[0] && /\.gguf$/i.test(files[0].name) && !photoFiles.pending && !workbooks.pending) {
         void loadModel(files[0]);
         return;
@@ -243,13 +303,21 @@ attachments.onchange = () => {
     const online = byId("research-online", HTMLInputElement);
     online.checked = false;
     online.dispatchEvent(new Event("change"));
+    if (files.some(file => /\.pdf$/i.test(file.name) || file.type === "application/pdf")) {
+        if (workbooks.pending || photoFiles.pending || files.length !== 1 || !files[0]) {
+            entry("error", "PDF", "Choose one PDF separately from other files.");
+        } else {
+            void openPdf(files[0]);
+        }
+        return;
+    }
     if (workbooks.pending || files.some(isWorkbook)) {
         workbooks.attach(files, photoFiles.pending);
     } else {
         photoFiles.attach(files);
     }
     message.focus();
-};
+}
 chooseModel.onclick = () => picker.click();
 picker.addEventListener("change", async () => {
     const file = picker.files?.[0];
@@ -259,10 +327,13 @@ async function loadModel(file: File, sha: string | null = null) {
     if (busy) return;
     busy = true;
     controls();
+    updateModelNotice(file.name, true);
     byId("model-status").textContent = "Loading " + file.name + "…";
     try {
         const { openModel, requireModelFile } = await import("./model.ts");
-        await requireModelFile(file);
+        // A replacement must pass validation before closing the current model.
+        // openModel also checks the header for an initial load or restore.
+        if (model) await requireModelFile(file);
         // Two models rarely fit in a tab, so the open one makes room first.
         const previous = modelSource;
         if (model) { await model.close(); model = null; modelSource = null; }
@@ -288,6 +359,7 @@ async function loadModel(file: File, sha: string | null = null) {
         byId("model-status").textContent = "Model load failed. " + messageOf(error)
             + (model ? " Still using " + model.name + "." : "");
     } finally {
+        updateModelNotice(model?.name ?? null);
         picker.value = "";
         busy = false;
         controls();
@@ -305,6 +377,7 @@ unload.addEventListener("click", async () => {
         model = null;
         modelSource = null;
         rememberModel(null);
+        updateModelNotice(null);
         byId("mode").textContent = "No model loaded";
         byId("model-help").textContent = "Download a model or open a GGUF file.";
         busy = false;
@@ -313,13 +386,15 @@ unload.addEventListener("click", async () => {
 });
 
 try {
-    core = await openSession();
-    const previous = await previousModel().catch(() => null);
+    const [session, previous] = await Promise.all([openSession(), previousModel().catch(() => null)]);
+    core = session;
     busy = false;
     if (previous) await loadModel(previous.file, previous.sha);
+    else updateModelNotice(null);
     controls();
     byId("status").textContent = "Ready";
     byId("status").classList.add("ready");
 } catch (error) {
+    updateModelNotice(null);
     byId("status").textContent = "Could not start PR3. " + messageOf(error);
 }

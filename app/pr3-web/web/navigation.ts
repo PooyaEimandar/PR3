@@ -6,6 +6,8 @@ const history = byId("tasks");
 const log = byId("log");
 const messageSources = byId("message-sources", HTMLDetailsElement);
 const settingsTrigger = byId("settings-button");
+const modelsTrigger = byId("open-models");
+let settingsOpener = settingsTrigger;
 
 function settingsPane(name?: string) {
     for (const pane of settings.querySelectorAll<HTMLElement>(".pane")) pane.hidden = pane.id !== name;
@@ -13,23 +15,28 @@ function settingsPane(name?: string) {
     byId("settings-back").hidden = !name;
     byId("settings-heading").hidden = Boolean(name);
     settings.classList.toggle("detail", Boolean(name));
+    modelsTrigger.setAttribute("aria-expanded", String(name === "models"));
     if (name) byId(name).dispatchEvent(new Event("pane-open"));
 }
 
 function closeSettings(restoreFocus = true) {
     settings.hidden = true;
     settingsTrigger.setAttribute("aria-expanded", "false");
-    if (restoreFocus) settingsTrigger.focus();
+    modelsTrigger.setAttribute("aria-expanded", "false");
+    if (restoreFocus) (settingsOpener.getClientRects().length ? settingsOpener : settingsTrigger).focus();
 }
 
-function openSettings() {
+function openSettings(pane?: "models") {
     messageSources.open = false;
-    settingsPane();
+    settingsOpener = pane ? modelsTrigger : settingsTrigger;
     settings.hidden = false;
+    settingsPane(pane);
     settingsTrigger.setAttribute("aria-expanded", "true");
-    settings.querySelector<HTMLElement>("[data-tab]")?.focus();
+    if (pane) byId("settings-back").focus();
+    else settings.querySelector<HTMLElement>("[data-tab]")?.focus();
 }
 
+modelsTrigger.onclick = () => openSettings("models");
 settingsTrigger.onclick = () => {
     if (settings.hidden) openSettings();
     else closeSettings();
@@ -86,7 +93,8 @@ byId("tasks-button").onclick = () => {
 
 document.addEventListener("click", ({ target }) => {
     if (!(target instanceof Node)) return;
-    if (!settings.hidden && !settings.contains(target) && !settingsTrigger.contains(target)) closeSettings(false);
+    if (!settings.hidden && !settings.contains(target) && !settingsTrigger.contains(target)
+        && !modelsTrigger.contains(target)) closeSettings(false);
     if (messageSources.open && !messageSources.contains(target)) messageSources.open = false;
 });
 document.addEventListener("keydown", event => {
@@ -114,12 +122,25 @@ for (const radio of themes) radio.onchange = () => {
     try { localStorage.setItem("pr3.theme", radio.value); } catch { /* This page still uses the choice. */ }
 };
 
-const notice = byId("privacy-note");
-try { notice.hidden = sessionStorage.getItem("pr3.privacyDismissed") === "1"; }
-catch { notice.hidden = false; }
-byId("privacy-close").onclick = () => {
-    notice.hidden = true;
-    try { sessionStorage.setItem("pr3.privacyDismissed", "1"); } catch { /* Dismiss for this page. */ }
-    const next = history.hidden ? byId("attach-file", HTMLButtonElement) : byId("tasks-button");
-    next.focus({ preventScroll: true });
-};
+function setupNotice(name: "privacy" | "model") {
+    const panel = byId(name + "-note");
+    const key = "pr3." + name + "Dismissed";
+    try { panel.hidden = sessionStorage.getItem(key) === "1"; }
+    catch { panel.hidden = false; }
+    byId(name + "-close").onclick = () => {
+        panel.hidden = true;
+        try { sessionStorage.setItem(key, "1"); } catch { /* Dismiss for this page. */ }
+        const attach = byId("attach-file", HTMLButtonElement);
+        const next = !history.hidden ? byId("tasks-button") : attach.disabled ? settingsTrigger : attach;
+        next.focus({ preventScroll: true });
+    };
+}
+
+setupNotice("privacy");
+setupNotice("model");
+
+export function updateModelNotice(name: string | null, loading = false) {
+    byId("model-state").textContent = loading ? `Loading ${name}…`
+        : name ? `${name} is loaded.` : "No model is currently loaded.";
+    byId("model-note").toggleAttribute("data-loaded", !!name && !loading);
+}

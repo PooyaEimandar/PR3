@@ -43,7 +43,7 @@ export interface LocalModel extends ChatModel {
     name: string;
     digest: string | null;
     close(): Promise<void>;
-    workbookReply(prompt: WorkbookPrompt, signal: AbortSignal): Promise<string>;
+    fileReply(kind: "Workbook" | "PDF", prompt: WorkbookPrompt, signal: AbortSignal): Promise<string>;
 }
 type Display =
     | { type: "reply"; content: string }

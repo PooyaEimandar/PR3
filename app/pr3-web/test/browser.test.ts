@@ -186,7 +186,9 @@ test("the privacy notice sits above the composer and stays dismissed on reload",
     for (const [width, height] of [[390, 844], [1280, 800]] as const) {
         await page.setViewportSize({ width, height });
         const banner = await bounds(note);
+        const model = await bounds(page.locator("#model-note"));
         const composer = await bounds(page.locator("#composer"));
+        assert.ok(model.y + model.height <= banner.y && model.x === banner.x && model.width === banner.width);
         assert.ok(banner.y + banner.height <= composer.y && composer.y + composer.height <= height);
         assert.ok(banner.y > height / 2 && banner.x >= 0 && banner.x + banner.width <= width);
     }
@@ -202,6 +204,25 @@ test("the privacy notice sits above the composer and stays dismissed on reload",
     await page.reload();
     await page.getByText("Ready", { exact: true }).waitFor();
     assert.equal(await page.locator("html").getAttribute("data-palette"), "white");
+});
+
+test("model status opens Models directly and dismisses independently of privacy", async t => {
+    const page = await open(t);
+    const note = page.getByRole("complementary", { name: "Model status" });
+    const shortcut = note.getByRole("button", { name: "Open Models" });
+    assert.ok(await note.isVisible());
+    assert.equal(await note.getByRole("status").textContent(), "No model is currently loaded.");
+    await shortcut.click();
+    await page.locator("#models").waitFor();
+    assert.ok(await page.locator("#settings-home").isHidden());
+    await page.locator("#model-catalog option").first().waitFor({ state: "attached" });
+    await page.keyboard.press("Escape");
+    assert.ok(await shortcut.evaluate(el => el === document.activeElement));
+    await note.getByRole("button", { name: "Close model status" }).click();
+    await page.reload();
+    await page.getByText("Ready", { exact: true }).waitFor();
+    assert.equal(await note.isVisible(), false);
+    assert.ok(await page.locator("#privacy-note").isVisible());
 });
 
 test("stopping a tool and rejecting a bad model leave the next turn usable", async t => {
@@ -223,6 +244,8 @@ test("stopping a tool and rejecting a bad model leave the next turn usable", asy
     });
     await page.getByText(/Model load failed/).waitFor();
     await page.getByRole("button", { name: "Close settings" }).click();
+    assert.ok(await page.locator("#model-note").isVisible());
+    assert.equal(await page.locator("#model-state").textContent(), "No model is currently loaded.");
     await send(page, "6*7");
     assert.equal(await page.locator(".reply .content").last().textContent(), "42");
 });
@@ -241,7 +264,10 @@ test("a user-selected local GGUF answers a chat with real token usage", {
         null, { timeout: 120000 });
     assert.equal(await page.locator("#model-status").textContent(), "Model ready");
     await page.getByRole("button", { name: "Close settings" }).click();
+    assert.ok(await page.locator("#model-note").isVisible());
+    assert.equal(await page.locator("#model-state").textContent(), basename(modelFile()) + " is loaded.");
     await send(page, "Count colors. " + "blue red ".repeat(1250));
+    assert.ok(await page.locator("#model-note").isHidden());
     await page.getByText(/too long for the model’s context window/).waitFor();
     assert.equal(await page.locator("details.trace").count(), 0);
     await send(page, "What is the capital of France? Answer in one word.");
@@ -300,6 +326,8 @@ test("a user-selected local GGUF answers a chat with real token usage", {
     await openModels(page);
     await page.getByRole("button", { name: "Unload model" }).click();
     await page.getByText("Model unloaded", { exact: true }).waitFor();
+    assert.ok(await page.locator("#model-note").isVisible());
+    assert.equal(await page.locator("#model-state").textContent(), "No model is currently loaded.");
     assert.deepEqual(external, ["https://api.tavily.com/search"]);
 });
 
@@ -496,6 +524,76 @@ for (const kind of ["prose", "timetable"]) {
         }
     });
 }
+
+test("PDF text and OCR pages stay offline and searchable without a model", { timeout: 90000 }, async t => {
+    const page = await open(t);
+    await page.locator('#composer[data-photos-ready="true"]').waitFor();
+    const requests: string[] = [];
+    page.on("request", request => requests.push(request.url()));
+    await page.context().setOffline(true);
+    const buffer = await readFile(new URL("../../../crate/pr3-pdf/tests/mixed.pdf", import.meta.url));
+    const dropped = await page.evaluate((bytes) => {
+        const data = new DataTransfer();
+        data.items.add(new File([new Uint8Array(bytes)], "scan.pdf", { type: "application/pdf" }));
+        const log = document.getElementById("log")!;
+        const drag = (type: string) => log.dispatchEvent(new DragEvent(type, {
+            bubbles: true, cancelable: true, dataTransfer: data,
+        }));
+        drag("dragover");
+        const hint = document.querySelector<HTMLElement>(".file-drop")!;
+        const shown = !hint.hidden;
+        const accepted = !drag("drop");
+        return shown && accepted && hint.hidden;
+    }, Array.from(buffer));
+    assert.ok(dropped);
+    await page.getByText("Preparing data", { exact: true }).waitFor();
+    const chip = page.getByRole("button", { name: "Deselect scan.pdf" });
+    await chip.waitFor({ timeout: 60000 }).catch(async e => { throw Error(String(e) + await page.locator("#log").textContent()); });
+    assert.equal(await page.locator("#research-online").isDisabled(), true);
+    await page.getByText("Read pages", { exact: true }).click();
+    await page.locator("#log details[open] section").first().waitFor();
+    assert.match(await page.locator("#log").textContent() ?? "", /Sample holdings.*Page 3.*Asset/s);
+    await send(page, "Amount");
+    assert.match(await page.getByLabel("Matching passages").textContent() ?? "", /Page 3.*0.01234567/s);
+    await send(page, "btc");
+    assert.match(await page.getByLabel("Matching passages").last().textContent() ?? "", /Page 3.*BTC/s);
+    await send(page, "tc");
+    assert.match(await page.getByLabel("Matching passages").last().textContent() ?? "", /No matching text/);
+    await chip.click();
+    assert.equal(await page.locator("#research-online").isEnabled(), true);
+    // A second attachment can use the existing preview, but a changed file
+    // with the same name and length must still be parsed.
+    await page.locator("#attachment-picker").setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer });
+    await chip.waitFor();
+    await chip.click();
+    await page.locator("#attachment-picker").setInputFiles({
+        name: "scan.pdf", mimeType: "application/pdf", buffer: Buffer.alloc(buffer.length),
+    });
+    await page.locator("#log .error").last().waitFor();
+    assert.ok(await chip.isHidden());
+    assert.deepEqual(requests, []);
+});
+
+test("the local model can answer from an offline scan without running a tool", {
+    skip: !process.env.PR3_BROWSER_MODEL, timeout: 180000,
+}, async t => {
+    const page = await open(t);
+    await openModels(page);
+    await page.locator("#model-file").setInputFiles(modelFile());
+    await page.getByText("Model ready", { exact: true }).waitFor({ timeout: 90000 });
+    await page.getByRole("button", { name: "Close settings" }).click();
+    const requests: string[] = [];
+    page.on("request", request => requests.push(request.url()));
+    await page.context().setOffline(true);
+    await page.locator("#attachment-picker").setInputFiles(
+        fileURLToPath(new URL("../../../crate/pr3-pdf/tests/mixed.pdf", import.meta.url)));
+    await page.getByRole("button", { name: "Deselect mixed.pdf" }).waitFor({ timeout: 60000 });
+    await send(page, "Which asset has the price 2168.99 in the table on page 3?");
+    assert.ok(await page.locator('.msg.assistant.reply[aria-label="PDF answer"] .content > *').first().isVisible());
+    assert.match(await page.getByLabel("PDF answer").textContent() ?? "", /ETH/i);
+    assert.equal(await page.locator("#log .trace").count(), 0);
+    assert.deepEqual(requests, []);
+});
 
 test("Photos to Excel reviews two screenshots and exports without network or a chat model", { timeout: 120000 }, async t => {
     const page = await open(t);

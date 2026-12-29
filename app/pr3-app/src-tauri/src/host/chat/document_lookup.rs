@@ -7,6 +7,8 @@ pub(crate) struct Lookup {
     pub inspection: Option<Inspection>,
     pub ids: Vec<i64>,
     pub query: String,
+    pub rows: Vec<pr3_tool::documents::SourceRange>,
+    pub retrieved: Vec<pr3_tool::documents::SourceRange>,
     attachments: bool,
     field: Option<String>,
     cell: Option<table::Question>,
@@ -133,12 +135,16 @@ impl Host {
         };
         let answering_group = choice.is_some();
         let cell = choice.or_else(|| table::Question::parse(subject.unwrap_or(q)));
-        if inspection.is_none()
+        // A follow-up may omit a file reference. Only inherit a selection
+        // from the immediately preceding document turn, and require evidence
+        // in those same files before taking an ordinary question out of chat.
+        let implicit = prefix.is_none()
+            && inspection.is_none()
             && !followup
             && subject.is_none()
             && cell.is_none()
-            && controls.document_ids.is_empty()
-        {
+            && controls.document_ids.is_empty();
+        if implicit && (controls.web || q.len() > 512) {
             return Ok(None);
         }
         let previous = chat
@@ -169,6 +175,9 @@ impl Host {
                 _ => None,
             })
             .flatten();
+        if implicit && previous.is_none() {
+            return Ok(None);
+        }
         let named = q
             .split_whitespace()
             .any(|w| matches!(w, "documents" | "files" | "forms"));
@@ -201,7 +210,7 @@ impl Host {
         // immutable references against this device before using local row IDs.
         if ids.is_empty()
             && prefix.is_none()
-            && (answering_group || subject.is_some() || !q.contains("my "))
+            && (implicit || answering_group || subject.is_some() || !q.contains("my "))
             && (previous.is_some() || file_reference)
         {
             let Some(store) = &self.research_store else {
@@ -263,7 +272,56 @@ impl Host {
         } else {
             field.unwrap_or(subject).chars().take(128).collect()
         };
+        let mut rows = Vec::new();
+        if !ids.is_empty()
+            && inspection.is_none()
+            && !followup
+            && cell.is_none()
+            && let Some(library) = &self.research_store
+        {
+            let passages = library
+                .lock()
+                .map_err(|_| HostError::Host("Document library unavailable".into()))?
+                .selected_pdf_passages(&ids)
+                .map_err(|e| HostError::Host(e.to_string()))?;
+            let fields = pr3_pdf::FieldQuery::new(&query);
+            let mut matches = Vec::new();
+            for hit in &passages {
+                for (offset, line) in hit.text.lines().enumerate() {
+                    let score = fields.score(line);
+                    if score > 0 {
+                        matches.push((
+                            std::cmp::Reverse(score),
+                            &hit.source,
+                            hit.first_line + offset,
+                        ));
+                    }
+                }
+            }
+            matches.sort_by_key(|m| m.0);
+            rows.extend(
+                matches
+                    .into_iter()
+                    .take(6)
+                    .map(|(_, id, line)| (id.clone(), line..=line)),
+            );
+        }
+        if implicit && rows.is_empty() {
+            let Some(library) = &self.research_store else {
+                return Ok(None);
+            };
+            let hits = library
+                .lock()
+                .map_err(|_| HostError::Host("Document library unavailable".into()))?
+                .search_selected_content(&query, &ids)
+                .map_err(|e| HostError::Host(e.to_string()))?;
+            if hits.is_empty() {
+                return Ok(None);
+            }
+        }
         Ok(Some(Lookup {
+            rows,
+            retrieved: Vec::new(),
             inspection,
             ids,
             query,
@@ -277,6 +335,33 @@ impl Host {
 // Explicit instructions and directly requested form fields use the same quotation verifier.
 // Keep whole passages so wrapped conditions and exclusions stay attached.
 impl Lookup {
+    /// Only the current search results can be cited by position. Line numbers
+    /// are a display aid for the model, never part of the stored passage.
+    pub(in crate::host) fn evidence(&mut self, output: &str) -> Option<String> {
+        self.retrieved.clear();
+        if self.ids.is_empty() || self.inspection.is_some() {
+            return None;
+        }
+        let mut hits: Vec<pr3_memory_sqlite::documents::Passage> =
+            serde_json::from_str(output).ok()?;
+        for hit in &mut hits {
+            self.retrieved
+                .push((hit.source.clone(), hit.first_line..=hit.last_line));
+            if hit.first_line != hit.last_line {
+                hit.text = hit
+                    .text
+                    .lines()
+                    .enumerate()
+                    .map(|(offset, text)| format!("{}|{text}", hit.first_line + offset))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+            }
+        }
+        serde_json::to_string(&hits)
+            .ok()
+            .filter(|output| output.len() <= 7000)
+    }
+
     pub(in crate::host) fn passage_answer(
         &self,
         output: &str,

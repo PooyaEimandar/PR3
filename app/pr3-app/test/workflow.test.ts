@@ -443,6 +443,26 @@ async function attachPermit() {
   await textIncludes('#attachments', 'permit.txt');
 }
 
+test('file drops follow the open chat or Files picker without sending a message', { timeout: 60000 }, async () => {
+  const drop = (name: string) => browser().execute((filename: string) => {
+    const data = new DataTransfer();
+    data.items.add(new File(['Guide for ' + filename], filename, {type: 'text/plain'}));
+    const event = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: data });
+    document.body.dispatchEvent(event);
+    return event.defaultPrevented;
+  }, name);
+  assert.equal(await drop('first.txt'), true);
+  await textIncludes('#attachments', 'first.txt');
+  await settings('documents');
+  await browser().$('#documents input[type=file]').waitForEnabled();
+  assert.equal(await drop('second.txt'), true);
+  await textIncludes('#documents', 'Added second.txt');
+  assert.equal((await invoke('list_documents')).length, 2);
+  await click('#settings-close');
+  assert.doesNotMatch(await browser().$('#attachments').getText(), /second\.txt/);
+  assert.equal((await browser().$$('#log .msg.user')).length, 0);
+});
+
 test('composer attachments and search-result removal use the selected file', { timeout: 60000 }, async () => {
   await addDocument('other.txt', 'Other application fee: 90 euros.');
   await click('#settings-close');
@@ -605,6 +625,34 @@ test('a long reply stays in chat and keeps its response time after restart', { t
   await stop(); await launch();
   await browser().$(footer).waitForExist();
   assert.equal(await browser().$(footer).getText(), elapsed);
+});
+
+test('multi-chunk PDF can be stopped and retried with searchable OCR page numbers', { timeout: 90000 }, async () => {
+  const fixture = (await readFile(resolve('../../crate/pr3-pdf/tests/mixed.pdf'))).toString('base64');
+  const attach = () => browser().execute((encoded: string) => {
+    const pdf = atob(encoded);
+    const trailer = pdf.lastIndexOf('startxref');
+    const bytes = Uint8Array.from(pdf, c => c.charCodeAt(0));
+    const field = document.querySelector<HTMLInputElement>('#attachment-picker')!;
+    const data = new DataTransfer();
+    // Keep xref offsets intact while exercising a phone-sized upload.
+    data.items.add(new File([bytes.slice(0, trailer), ' '.repeat(17 * 1024 * 1024),
+      bytes.slice(trailer)], 'scan.pdf', {type: 'application/pdf'}));
+    field.files = data.files;
+    field.dispatchEvent(new Event('change', {bubbles: true}));
+    return document.querySelector('#attach-status')!.textContent;
+  }, fixture);
+  assert.equal(await attach(), 'Preparing data');
+  await click('#stop-task');
+  await idle();
+  assert.equal((await invoke('list_documents')).length, 0);
+  await attach();
+  await textIncludes('#attachments', 'scan.pdf', 60000);
+  await idle();
+  assert.equal((await invoke('list_documents')).length, 1);
+  await searchFiles('Asset');
+  await textIncludes('#documents .document-passage', 'page 3');
+  await textIncludes('#documents .document-passage', 'Amount');
 });
 
 test('native PDF and Word imports retain page and table citations across restart', { timeout: 90000 }, async () => {

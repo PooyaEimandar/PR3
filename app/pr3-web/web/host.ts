@@ -1,4 +1,5 @@
 import initCore, { BrowserCore } from "./core/pr3_web.js";
+import { coreModule } from "./core-module.ts";
 import { runWasmTool } from "./tools/index.js";
 import {
     messageOf, type Action, type Answer, type ChatModel, type Hit, type Inference,
@@ -19,7 +20,7 @@ specs.push({ name: "search_web", description: "Search the current user message f
     untrusted_output: true });
 
 export async function openSession() {
-    await initCore();
+    await initCore({ module_or_path: coreModule });
     return new BrowserCore(JSON.stringify(specs));
 }
 

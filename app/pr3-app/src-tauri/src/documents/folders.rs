@@ -403,7 +403,13 @@ fn scan(
                 if known.get(&entry.key) == Some(&stamp) {
                     return Ok(false);
                 }
-                let text = match extract::extract(&entry.name, &bytes) {
+                let text = match extract::extract_with_progress(&entry.name, &bytes, |_, _| {
+                    if current() {
+                        Ok(())
+                    } else {
+                        Err("Scan stopped".into())
+                    }
+                }) {
                     Err(e)
                         if e == "Unsupported binary file"
                             || e == "No searchable text in this file" =>

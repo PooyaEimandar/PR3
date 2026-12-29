@@ -59,11 +59,81 @@ pub fn analysis_workbook(rows: &str) -> Result<Vec<u8>, String> {
     pr3_photos::report_workbook(&rows).map_err(String::from)
 }
 
-/// Called only by the local photo worker. Neither operation enters the chat.
+/// Keep the same document-derived ranking on the native hosts and in Wasm.
 #[wasm_bindgen]
-pub fn scan_photo(pixels: &[u8], width: u32, height: u32) -> Result<String, String> {
-    let grid = pr3_photos::Scanner::new()?.scan(pixels, width, height)?;
-    serde_json::to_string(&grid).map_err(|e| e.to_string())
+pub struct PdfFields {
+    fields: pr3_pdf::FieldQuery,
+    terms: Vec<(String, bool)>,
+}
+
+#[wasm_bindgen]
+impl PdfFields {
+    #[wasm_bindgen(constructor)]
+    pub fn new(query: &str) -> Self {
+        Self {
+            fields: pr3_pdf::FieldQuery::new(query),
+            terms: pr3_memory::retrieval::document_terms(query),
+        }
+    }
+    pub fn score(&self, line: &str) -> usize {
+        self.fields.score(line)
+    }
+    pub fn relevance(&self, text: &str) -> usize {
+        let words = text.split(|ch: char| !ch.is_alphanumeric());
+        self.terms
+            .iter()
+            .filter(|(term, prefix)| {
+                words.clone().any(|word| {
+                    if *prefix {
+                        word.starts_with(term)
+                    } else {
+                        word == term
+                    }
+                })
+            })
+            .count()
+    }
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(
+        typescript_type = "{ text(gray: Uint8Array, width: number, height: number): string }"
+    )]
+    pub type PageRecognizer;
+    #[wasm_bindgen(method, catch)]
+    fn text(this: &PageRecognizer, gray: &[u8], width: u32, height: u32)
+    -> Result<String, JsValue>;
+}
+
+/// The worker returns page text directly to the tab. It never enters a tool trace.
+#[wasm_bindgen]
+pub struct PdfReader(pr3_pdf::Reader);
+
+#[wasm_bindgen]
+impl PdfReader {
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: &[u8]) -> Result<Self, String> {
+        pr3_pdf::Reader::new(bytes).map(Self)
+    }
+    pub fn page_count(&self) -> u32 {
+        self.0.page_count()
+    }
+    pub fn next_scan(&self) -> Option<u32> {
+        self.0.next_scan()
+    }
+    pub fn scan_next(&mut self, recognizer: &PageRecognizer) -> Result<(), String> {
+        self.0.scan_next_with(|gray, width, height| {
+            recognizer.text(gray, width, height).map_err(|error| {
+                error
+                    .as_string()
+                    .unwrap_or_else(|| "Recognition failed".into())
+            })
+        })
+    }
+    pub fn finish(self) -> Result<String, String> {
+        serde_json::to_string(&self.0.finish()?).map_err(|e| e.to_string())
+    }
 }
 
 #[wasm_bindgen]

@@ -2,19 +2,17 @@
 use pr3_memory_sqlite::documents::MAX_DOCUMENT_BYTES;
 use std::io::{Cursor, Read};
 mod merged;
-mod pdf_grid;
-
-fn date_label(s: &str) -> bool {
-    s.split_whitespace().any(|w| {
-        ["date", "deadline", "due"]
-            .iter()
-            .any(|v| w.eq_ignore_ascii_case(v))
-    })
-}
-
-pub(super) const MAX_FILE: usize = 64 * 1024 * 1024;
+pub(super) const MAX_FILE: usize = pr3_pdf::MAX_FILE;
 
 pub fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
+    extract_with_progress(name, bytes, |_, _| Ok(()))
+}
+
+pub fn extract_with_progress(
+    name: &str,
+    bytes: &[u8],
+    progress: impl FnMut(u32, u32) -> Result<(), String>,
+) -> Result<String, String> {
     if bytes.len() > MAX_FILE {
         return Err("Maximum file size is 64 MiB".into());
     }
@@ -23,7 +21,7 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
         .map(|(_, s)| s.to_ascii_lowercase())
         .unwrap_or_default();
     let text = match ext.as_str() {
-        "pdf" => pdf(bytes)?,
+        "pdf" => pr3_pdf::read(bytes, progress)?.pages.join("\x0c"),
         "docx" => docx(bytes)?,
         _ => {
             if bytes.len() > MAX_DOCUMENT_BYTES {
@@ -50,42 +48,7 @@ pub fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
         return Err("Maximum extracted text is 8 MiB".into());
     }
     if text.trim().is_empty() {
-        return Err(if ext == "pdf" {
-            "No selectable text in this PDF. Scan-only pages need OCR."
-        } else {
-            "No searchable text in this file"
-        }
-        .into());
-    }
-    Ok(text)
-}
-
-fn pdf(bytes: &[u8]) -> Result<String, String> {
-    let doc = lopdf::Document::load_mem_with_options(
-        bytes,
-        lopdf::LoadOptions::with_max_decompressed_size(MAX_FILE),
-    )
-    .map_err(|e| format!("Could not read PDF: {e}"))?;
-    if doc.is_encrypted() {
-        return Err("Unlock the PDF before importing it".into());
-    }
-    let pages = doc.get_pages();
-    if pages.len() > 4096 {
-        return Err("Maximum PDF length is 4,096 pages".into());
-    }
-    let mut text = String::new();
-    for (page, id) in pages {
-        let plain = doc
-            .extract_text_with_limit(&[page], MAX_DOCUMENT_BYTES)
-            .map_err(|e| format!("Could not read PDF page {page}: {e}"))?;
-        let body = pdf_grid::page(&doc, id, &plain).unwrap_or(plain);
-        if !text.is_empty() || page > 1 {
-            text.push('\x0c');
-        }
-        if body.len() + text.len() > MAX_DOCUMENT_BYTES {
-            return Err("Maximum extracted text is 8 MiB".into());
-        }
-        text.push_str(body.replace('\x0c', "\n").trim_end());
+        return Err("No searchable text in this file".into());
     }
     Ok(text)
 }

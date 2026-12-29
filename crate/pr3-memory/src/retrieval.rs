@@ -123,6 +123,28 @@ pub fn comparison_request(query: &str) -> bool {
 }
 
 pub fn terms(query: &str) -> Vec<String> {
+    query_terms(query, stem)
+}
+
+/// Content words for a question about an attached file. Match the start
+/// of long alphabetic words to recall related inflections. Keep IDs, short
+/// words and numbers literal. Prefixes are only a search hint, never evidence.
+pub fn document_terms(query: &str) -> Vec<(String, bool)> {
+    query_terms(query, |word| word.to_string())
+        .into_iter()
+        .filter(|word| word.chars().count() >= 4 || word.chars().all(char::is_numeric))
+        .take(24)
+        .map(|mut word| {
+            let prefix = word.len() >= 8 && word.bytes().all(|b| b.is_ascii_alphabetic());
+            if prefix {
+                word.truncate((word.len() * 3 / 4).max(8));
+            }
+            (word, prefix)
+        })
+        .collect()
+}
+
+fn query_terms(query: &str, normalize: fn(&str) -> String) -> Vec<String> {
     let ranking = ranking_query(query);
     let mut words: Vec<_> = ranking
         .split("sources only:")
@@ -177,7 +199,7 @@ pub fn terms(query: &str) -> Vec<String> {
                     | "relevant"
             )
         })
-        .map(stem)
+        .map(normalize)
         .collect();
     words.sort();
     words.dedup();

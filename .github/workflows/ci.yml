@@ -2,7 +2,7 @@
 # macOS, Linux and Windows, the app's TypeScript type-checked, formatting, lints, the
 # no_std builds of the core crates, known-vulnerability checks, fuzzing, Miri and the
 # Verus proofs.
-# The app itself, for every platform, is built by app.yml.
+# CD packages all platforms and promotes a run only after this CI passes.
 # Real-model tests need multi-gigabyte models and stay manual (cargo test -- --ignored).
 name: CI
 
@@ -19,7 +19,7 @@ permissions:
 
 # A new push to a pull request cancels the run it replaces.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -143,6 +143,9 @@ jobs:
           cache-dependency-path: app/pr3-app/package-lock.json
       - name: Require TypeScript for handwritten scripts
         run: node ../../script/check-typescript.mts
+      - name: Check nightly selection and promotion safeguards
+        working-directory: script
+        run: python3 -m unittest test_delivery
       - run: npm ci
       - run: npm run check
       - run: npm test

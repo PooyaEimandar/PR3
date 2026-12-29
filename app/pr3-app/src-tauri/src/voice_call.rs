@@ -43,12 +43,12 @@ mod conversation;
 #[path = "../../../../bench/offline/voice.rs"]
 mod offline_voice;
 use crate::model_files::{FilesStatus, ModelFiles};
-use conversation::{Effort, Intent, Lookup, WebRoute, correction};
 pub(crate) use conversation::{
-    INTENT_GRAMMAR, INTENT_PROMPT, INTENT_REQUEST, OFFLINE_GRAMMAR, OFFLINE_PROMPT,
-    OFFLINE_REQUEST, READING_GRAMMAR, READING_PROMPT, READING_REQUEST, WEB_GRAMMAR, WEB_PROMPT,
-    WEB_REQUEST,
+    CALL_GRAMMAR, CALL_PROMPT, CALL_REQUEST, INTENT_GRAMMAR, INTENT_PROMPT, INTENT_REQUEST,
+    OFFLINE_GRAMMAR, OFFLINE_PROMPT, OFFLINE_REQUEST, READING_GRAMMAR, READING_PROMPT,
+    READING_REQUEST, WEB_GRAMMAR, WEB_PROMPT, WEB_REQUEST,
 };
+use conversation::{CallIntent, Effort, Intent, Lookup, WebRoute, correction};
 
 /// Event the UI listens to while the call model downloads.
 const CALL_MODEL: &str = "call-model";
@@ -345,6 +345,7 @@ pub struct CallLanguage {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallUpdate {
+    HangUp,
     #[cfg(target_os = "android")]
     AudioRoute {
         private_route: String,
@@ -512,6 +513,7 @@ impl VoiceCall {
         let writer = ChatWriter {
             context: Arc::new(VoiceContext::new(app, language)),
             lease,
+            generation,
             options,
             updates: updates.clone(),
             writing: self.writing.clone(),
@@ -546,8 +548,18 @@ impl VoiceCall {
     /// loading or opening the audio, which may wait on the microphone prompt, and
     /// drops the call once it connects; until then it holds [`VoiceCall::starting`].
     pub fn end(&self) {
-        let (_, ended) = lock(&self.call).advance();
+        self.end_session(None);
+    }
+
+    fn end_session(&self, generation: Option<u64>) -> bool {
+        let mut slot = lock(&self.call);
+        if generation.is_some_and(|id| !slot.current(id)) {
+            return false;
+        }
+        let (_, ended) = slot.advance();
+        drop(slot);
         drop(ended);
+        true
     }
 
     pub fn mute(&self, muted: bool) -> Result<(), String> {
@@ -1046,6 +1058,7 @@ struct CallOptions {
 struct ChatWriter {
     context: Arc<VoiceContext>,
     lease: std::sync::Weak<()>,
+    generation: u64,
     options: CallOptions,
     updates: Channel<CallUpdate>,
     // A user can interrupt before the cancelled tool worker finishes unwinding.
@@ -1063,6 +1076,7 @@ pub(crate) struct SpokenTurn {
     context: Arc<VoiceContext>,
     before: Vec<(String, String)>,
     need: Need,
+    social: bool,
 }
 
 /// Only the call owns this channel. A stored transcript, including a previous
@@ -1145,11 +1159,16 @@ impl SpokenTurn {
             context: Arc::new(VoiceContext::new(app, language)),
             before: Vec::new(),
             need,
+            social: false,
         }
     }
 
     pub(crate) fn repair_needed(&self, heard: &str) -> bool {
         self.need == Need::Clarify || conversation::spelling(heard).is_some()
+    }
+
+    pub(crate) fn bypass_documents(&self) -> bool {
+        self.call.is_some() && (self.social || self.need == Need::Clarify)
     }
 
     pub(crate) fn language(&self) -> String {
@@ -1173,7 +1192,7 @@ impl SpokenTurn {
         stop: &Arc<AtomicBool>,
     ) -> Result<(Option<String>, SpeechRoute), String> {
         self.context
-            .prepare(&self.before, heard, self.need, web, stop)
+            .prepare(&self.before, heard, self.need, self.social, web, stop)
     }
 }
 
@@ -1338,7 +1357,12 @@ impl VoiceContext {
 /// Read the validated content. Keep fenced programs, internal source keys
 /// and supporting excerpts for the written transcript.
 fn playback_text(text: &str) -> String {
+    let text = text
+        .strip_prefix("From your documents:\n\n")
+        .unwrap_or(text);
     let summary = text.starts_with("Research findings\n\nAnswer: ");
+    let document =
+        text.starts_with("> ") && text.contains("\n\nSource: ") && text.contains("[document:");
     let mut fenced = false;
     let mut lines = Vec::new();
     for line in text.lines().map(str::trim) {
@@ -1374,7 +1398,7 @@ fn playback_text(text: &str) -> String {
         let mut spoken = if summary {
             line.strip_prefix("Answer: ").unwrap_or(line)
         } else {
-            line
+            line.strip_prefix("> ").unwrap_or(line)
         }
         .to_owned();
         for prefix in ["[document:", "[research:"] {
@@ -1385,7 +1409,17 @@ fn playback_text(text: &str) -> String {
                 spoken.replace_range(start..=start + end, "");
             }
         }
-        lines.push(spoken);
+        // A physical line break in a scan is not a spoken sentence break.
+        if document
+            && line.starts_with("> ")
+            && let Some(previous) = lines.last_mut()
+            && !previous.is_empty()
+        {
+            previous.push(' ');
+            previous.push_str(&spoken);
+        } else {
+            lines.push(spoken);
+        }
     }
     pr3_speech::speakable(&lines.join("\n"))
 }
@@ -1478,17 +1512,41 @@ impl Writer for ChatWriter {
         let app = self.context.app.clone();
         #[cfg(target_os = "android")]
         let _answer = tauri::async_runtime::block_on(crate::android_answer::begin(&app));
+        let intent = conversation::call_intent(&*app.state::<Host>().backend(), heard, need, stop);
+        if stop.load(Ordering::Acquire) || self.lease.strong_count() == 0 {
+            return Ok(());
+        }
+        if intent == CallIntent::Disconnect {
+            // End even if the webview is suspended. Join the audio worker
+            // from a different thread and never close a replacement call.
+            let generation = self.generation;
+            let updates = self.updates.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if app.state::<VoiceCall>().end_session(Some(generation)) {
+                    let _ = updates.send(CallUpdate::HangUp);
+                }
+            });
+            return Ok(());
+        }
         let (tokens, chunks) = std::sync::mpsc::sync_channel(1);
         let speech = SpokenTurn {
             context: self.context.clone(),
             call: Some((self.lease.clone(), Arc::clone(stop))),
             live: Some(LiveAnswer::new(before, tokens)),
             before: before.to_vec(),
-            need,
+            need: if intent == CallIntent::Unclear {
+                Need::Clarify
+            } else {
+                need
+            },
+            social: intent == CallIntent::Social,
         };
         let updates = self.updates.clone();
         let cancelled = stop.clone();
-        let controls = self.options.controls.clone();
+        let mut controls = self.options.controls.clone();
+        if speech.bypass_documents() {
+            controls.document_ids.clear();
+        }
         let offset = self.options.offset;
         let heard = heard.to_owned();
         let task = tauri::async_runtime::spawn(async move {
@@ -1557,6 +1615,7 @@ impl VoiceContext {
         before: &[(String, String)],
         heard: &str,
         need: Need,
+        social: bool,
         web: bool,
         stop: &Arc<AtomicBool>,
     ) -> Result<(Option<String>, SpeechRoute), String> {
@@ -1572,7 +1631,9 @@ impl VoiceContext {
         }
         // Only a complete social exchange can skip context and tool routing.
         // Preserve interrupted searches and uncertain transcripts.
-        let effort = if need == Need::Answer && previous.is_none() {
+        let effort = if social {
+            Effort::Social
+        } else if need == Need::Answer && previous.is_none() {
             conversation::effort(heard)
         } else {
             Effort::Full
@@ -1999,6 +2060,12 @@ mod tests {
 
     #[test]
     fn speech_keeps_the_answer_and_caveats_without_reading_evidence_keys_or_code() {
+        let document = "> Check the valve\n> before use.\n\nSource: guide.pdf · page 2, lines 3–4 [document:1:1:abc]";
+        assert_eq!(playback_text(document), "Check the valve before use.");
+        assert_eq!(
+            playback_text(&format!("From your documents:\n\n{document}")),
+            "Check the valve before use."
+        );
         assert_eq!(
             playback_text("**Here it is.**\n```rust\nfn main() {}\n```\nReady."),
             "Here it is. Ready."

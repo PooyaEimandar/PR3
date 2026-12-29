@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-rust-version.workspace = true
+rust-version = "1.92" # PDF renderer
 publish = false
 
 [lints]
@@ -37,6 +37,7 @@ parity = ["dep:llama-cpp-2"]
 [dependencies]
 pr3-llamacpp = { path = "../pr3-llamacpp", optional = true }
 pr3-workbook.workspace = true
+pr3-pdf.workspace = true
 pr3-photos = { workspace = true, features = ["decode"] }
 pr3-core = { workspace = true, features = ["std"] }
 pr3-hybrid = { path = "../pr3-hybrid" }

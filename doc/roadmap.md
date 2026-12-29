@@ -1,6 +1,8 @@
 # Roadmap
 
-Part of the [PR3 documentation](README.md). Reviewed 24 December 2026 against Rust [main at d093259](https://github.com/PooyaEimandar/pr3/tree/d09325931e010d9289bfe98ff372c2e8034206c6) and the pending voice, Android and workbook changes. Those changes still need testing on a physical phone.
+[Documentation](README.md) · [What works](#what-works-today) · [Priorities](#delivery-order) · [Open milestones](#milestone-register) · [Success criteria](#14-success-metrics--gono-go-gates)
+
+**Android evidence** · [24 December run](android-acceptance-2026-12-24.md) · [Build 1026 checks](android-acceptance-2026-12-26.md). Pending checks remain open.
 
 ## 11. Delivery Roadmap, Epics & Issues
 
@@ -13,7 +15,7 @@ Part of the [PR3 documentation](README.md). Reviewed 24 December 2026 against Ru
 | Workflow | Implemented in this tree | Evidence still needed |
 |---|---|---|
 | [Conversation](development.md#talking-with-pr3) | Call, push-to-talk and text share the current thread, tools and memory. The model can choose extra reasoning per request. Android protects an active reply while the app is in the background. | Timing through audible playback, recognition across speakers, interruptions, Bluetooth recovery and resuming a real in-flight request |
-| [Documents](development.md#local-documents) and [research](development.md#research) | Local PDF, DOCX, Markdown, source and text search, folder grants, inspectable passages, optional web lookup and saved evidence | Fresh questions, paraphrases, multilingual retrieval, conflicting sources, large libraries and live search latency. Scan-only PDFs still need OCR. |
+| [Documents](development.md#local-documents) and [research](development.md#research) | Local PDF with offline OCR, DOCX, Markdown, source and text search, folder grants, inspectable passages, optional web lookup and saved evidence | Fresh questions, paraphrases, multilingual retrieval, conflicting sources, large libraries and live search latency. Check scan accuracy and memory use on physical phones. |
 | [Photos](photos-to-excel.md) and [workbooks](excel-analysis.md) | Offline table extraction, inline questions, deterministic calculations, proposed edits and revised XLSX copies | Accuracy on varied photos, changes verified after reopening on a phone and in Excel, and clear handling of unsupported formulas. Workbook sessions are temporary. |
 | [Memory and tasks](continuity-checklist.md) | Inspect, correct and forget memories. Resume saved tasks, move one to a paired device and share selected memories with one peer in the foreground. | Interrupted transfers, deletion after reconnect, [key recovery](storage-recovery.md) and replacement-device recovery. Source files stay on the collecting device. |
 | [Inference and tools](development.md#models) | Local GGUF, a paired desktop, an SGLang [model server](development.md#running-pr3-node-with-sglang), browser chat, Canvas and bounded Wasm tools | End-to-end model-server selection in the app, comparable quality and cost across engines, and permissions for reusable third-party skills |
