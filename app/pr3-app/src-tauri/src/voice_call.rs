@@ -43,12 +43,12 @@ mod conversation;
 #[path = "../../../../bench/offline/voice.rs"]
 mod offline_voice;
 use crate::model_files::{FilesStatus, ModelFiles};
-use conversation::{Effort, Intent, Lookup, WebRoute, correction};
 pub(crate) use conversation::{
-    INTENT_GRAMMAR, INTENT_PROMPT, INTENT_REQUEST, OFFLINE_GRAMMAR, OFFLINE_PROMPT,
-    OFFLINE_REQUEST, READING_GRAMMAR, READING_PROMPT, READING_REQUEST, WEB_GRAMMAR, WEB_PROMPT,
-    WEB_REQUEST,
+    CALL_GRAMMAR, CALL_PROMPT, CALL_REQUEST, INTENT_GRAMMAR, INTENT_PROMPT, INTENT_REQUEST,
+    OFFLINE_GRAMMAR, OFFLINE_PROMPT, OFFLINE_REQUEST, READING_GRAMMAR, READING_PROMPT,
+    READING_REQUEST, WEB_GRAMMAR, WEB_PROMPT, WEB_REQUEST,
 };
+use conversation::{CallIntent, Effort, Intent, Lookup, WebRoute, correction};
 
 /// Event the UI listens to while the call model downloads.
 const CALL_MODEL: &str = "call-model";
@@ -206,6 +206,7 @@ impl PlaybackClock {
 pub struct VoiceCall {
     files: ModelFiles,
     call: Mutex<CallSlot>,
+    reading: Mutex<Option<(u32, Arc<AtomicBool>)>>,
     opening: AtomicUsize,
     /// Held by each call while it starts, until it is up or has failed, even when hung
     /// up meanwhile: it may still be loading the model or opening the audio. The next
@@ -345,6 +346,7 @@ pub struct CallLanguage {
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CallUpdate {
+    HangUp,
     #[cfg(target_os = "android")]
     AudioRoute {
         private_route: String,
@@ -393,6 +395,7 @@ impl VoiceCall {
         Self {
             files: ModelFiles::new("the call model", CALL_MODEL, "lfm3-omni", data_dir, files),
             call: Mutex::default(),
+            reading: Mutex::default(),
             opening: AtomicUsize::new(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -448,15 +451,7 @@ impl VoiceCall {
             )));
         }
         let (model, projector) = self.files.paths().ok_or(NOT_HERE)?;
-        let mut config = VoiceConfig::new(language, voice);
-        // Metal on Macs and iPhones; the iOS simulator and Android phones use the CPU.
-        config.gpu = cfg!(target_vendor = "apple") && !cfg!(target_abi = "sim");
-        if cfg!(target_os = "android") {
-            config.threads =
-                phone_threads(std::thread::available_parallelism().map_or(4, usize::from));
-            // The chat model runs on the same CPU: the two take turns.
-            config.writer_waits = true;
-        }
+        let mut config = voice_config(language, voice);
         config.writer = writer;
         // Leave space for the call model and its working memory. Android's
         // MemAvailable already accounts for the resident chat model.
@@ -512,6 +507,7 @@ impl VoiceCall {
         let writer = ChatWriter {
             context: Arc::new(VoiceContext::new(app, language)),
             lease,
+            generation,
             options,
             updates: updates.clone(),
             writing: self.writing.clone(),
@@ -546,8 +542,18 @@ impl VoiceCall {
     /// loading or opening the audio, which may wait on the microphone prompt, and
     /// drops the call once it connects; until then it holds [`VoiceCall::starting`].
     pub fn end(&self) {
-        let (_, ended) = lock(&self.call).advance();
+        self.end_session(None);
+    }
+
+    fn end_session(&self, generation: Option<u64>) -> bool {
+        let mut slot = lock(&self.call);
+        if generation.is_some_and(|id| !slot.current(id)) {
+            return false;
+        }
+        let (_, ended) = slot.advance();
+        drop(slot);
         drop(ended);
+        true
     }
 
     pub fn mute(&self, muted: bool) -> Result<(), String> {
@@ -598,6 +604,16 @@ fn call_audio(_app: &AppHandle, _updates: &Channel<CallUpdate>) -> Result<CallAu
     let microphone = pr3_speech::platform_microphone().ok_or(NO_AUDIO)?;
     let speaker = pr3_speech::platform_speaker().ok_or(NO_AUDIO)?;
     Ok((microphone, speaker))
+}
+
+fn voice_config(language: &str, voice: Gender) -> VoiceConfig {
+    let mut config = VoiceConfig::new(language, voice);
+    config.gpu = cfg!(target_vendor = "apple") && !cfg!(target_abi = "sim");
+    if cfg!(target_os = "android") {
+        config.threads = phone_threads(std::thread::available_parallelism().map_or(4, usize::from));
+        config.writer_waits = true;
+    }
+    config
 }
 
 /// The voice for a call in `language`, when calls speak it in that voice.
@@ -1046,6 +1062,7 @@ struct CallOptions {
 struct ChatWriter {
     context: Arc<VoiceContext>,
     lease: std::sync::Weak<()>,
+    generation: u64,
     options: CallOptions,
     updates: Channel<CallUpdate>,
     // A user can interrupt before the cancelled tool worker finishes unwinding.
@@ -1063,6 +1080,7 @@ pub(crate) struct SpokenTurn {
     context: Arc<VoiceContext>,
     before: Vec<(String, String)>,
     need: Need,
+    social: bool,
 }
 
 /// Only the call owns this channel. A stored transcript, including a previous
@@ -1145,11 +1163,16 @@ impl SpokenTurn {
             context: Arc::new(VoiceContext::new(app, language)),
             before: Vec::new(),
             need,
+            social: false,
         }
     }
 
     pub(crate) fn repair_needed(&self, heard: &str) -> bool {
         self.need == Need::Clarify || conversation::spelling(heard).is_some()
+    }
+
+    pub(crate) fn bypass_documents(&self) -> bool {
+        self.call.is_some() && (self.social || self.need == Need::Clarify)
     }
 
     pub(crate) fn language(&self) -> String {
@@ -1173,7 +1196,7 @@ impl SpokenTurn {
         stop: &Arc<AtomicBool>,
     ) -> Result<(Option<String>, SpeechRoute), String> {
         self.context
-            .prepare(&self.before, heard, self.need, web, stop)
+            .prepare(&self.before, heard, self.need, self.social, web, stop)
     }
 }
 
@@ -1338,7 +1361,12 @@ impl VoiceContext {
 /// Read the validated content. Keep fenced programs, internal source keys
 /// and supporting excerpts for the written transcript.
 fn playback_text(text: &str) -> String {
+    let text = text
+        .strip_prefix("From your documents:\n\n")
+        .unwrap_or(text);
     let summary = text.starts_with("Research findings\n\nAnswer: ");
+    let document =
+        text.starts_with("> ") && text.contains("\n\nSource: ") && text.contains("[document:");
     let mut fenced = false;
     let mut lines = Vec::new();
     for line in text.lines().map(str::trim) {
@@ -1374,7 +1402,7 @@ fn playback_text(text: &str) -> String {
         let mut spoken = if summary {
             line.strip_prefix("Answer: ").unwrap_or(line)
         } else {
-            line
+            line.strip_prefix("> ").unwrap_or(line)
         }
         .to_owned();
         for prefix in ["[document:", "[research:"] {
@@ -1385,7 +1413,17 @@ fn playback_text(text: &str) -> String {
                 spoken.replace_range(start..=start + end, "");
             }
         }
-        lines.push(spoken);
+        // A physical line break in a scan is not a spoken sentence break.
+        if document
+            && line.starts_with("> ")
+            && let Some(previous) = lines.last_mut()
+            && !previous.is_empty()
+        {
+            previous.push(' ');
+            previous.push_str(&spoken);
+        } else {
+            lines.push(spoken);
+        }
     }
     pr3_speech::speakable(&lines.join("\n"))
 }
@@ -1478,17 +1516,41 @@ impl Writer for ChatWriter {
         let app = self.context.app.clone();
         #[cfg(target_os = "android")]
         let _answer = tauri::async_runtime::block_on(crate::android_answer::begin(&app));
+        let intent = conversation::call_intent(&*app.state::<Host>().backend(), heard, need, stop);
+        if stop.load(Ordering::Acquire) || self.lease.strong_count() == 0 {
+            return Ok(());
+        }
+        if intent == CallIntent::Disconnect {
+            // End even if the webview is suspended. Join the audio worker
+            // from a different thread and never close a replacement call.
+            let generation = self.generation;
+            let updates = self.updates.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                if app.state::<VoiceCall>().end_session(Some(generation)) {
+                    let _ = updates.send(CallUpdate::HangUp);
+                }
+            });
+            return Ok(());
+        }
         let (tokens, chunks) = std::sync::mpsc::sync_channel(1);
         let speech = SpokenTurn {
             context: self.context.clone(),
             call: Some((self.lease.clone(), Arc::clone(stop))),
             live: Some(LiveAnswer::new(before, tokens)),
             before: before.to_vec(),
-            need,
+            need: if intent == CallIntent::Unclear {
+                Need::Clarify
+            } else {
+                need
+            },
+            social: intent == CallIntent::Social,
         };
         let updates = self.updates.clone();
         let cancelled = stop.clone();
-        let controls = self.options.controls.clone();
+        let mut controls = self.options.controls.clone();
+        if speech.bypass_documents() {
+            controls.document_ids.clear();
+        }
         let offset = self.options.offset;
         let heard = heard.to_owned();
         let task = tauri::async_runtime::spawn(async move {
@@ -1557,6 +1619,7 @@ impl VoiceContext {
         before: &[(String, String)],
         heard: &str,
         need: Need,
+        social: bool,
         web: bool,
         stop: &Arc<AtomicBool>,
     ) -> Result<(Option<String>, SpeechRoute), String> {
@@ -1572,7 +1635,9 @@ impl VoiceContext {
         }
         // Only a complete social exchange can skip context and tool routing.
         // Preserve interrupted searches and uncertain transcripts.
-        let effort = if need == Need::Answer && previous.is_none() {
+        let effort = if social {
+            Effort::Social
+        } else if need == Need::Answer && previous.is_none() {
             conversation::effort(heard)
         } else {
             Effort::Full
@@ -1822,6 +1887,85 @@ pub fn cancel_call_model(call: tauri::State<'_, VoiceCall>) {
     call.files.cancel();
 }
 
+impl VoiceCall {
+    fn stop_reading(&self, id: Option<u32>) {
+        if let Some((_, stop)) =
+            lock(&self.reading).take_if(|(current, _)| id.is_none_or(|id| id == *current))
+        {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn stop_reading(call: tauri::State<'_, VoiceCall>, id: u32) {
+    call.stop_reading(Some(id));
+}
+
+/// Send 24 kHz mono PCM to the webview's media output. No call session,
+/// communication route, speech recognizer or microphone is opened.
+#[tauri::command]
+pub async fn read_message(
+    app: AppHandle,
+    text: String,
+    language: String,
+    voice: String,
+    on_audio: Channel<tauri::ipc::Response>,
+) -> Result<usize, String> {
+    crate::storage::require_ready(&app)?;
+    if let Some(why) = cannot() {
+        return Err(why);
+    }
+    let config = voice_config(&language, chosen(&language, &voice)?);
+    let id = on_audio.id();
+    let stop = Arc::new(AtomicBool::new(false));
+    let state = app.state::<VoiceCall>();
+    if let Some((_, old)) = lock(&state.reading).replace((id, stop.clone())) {
+        old.store(true, Ordering::Relaxed);
+    }
+    let work = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let call = work.state::<VoiceCall>();
+        let _exclusive = lock(&call.starting);
+        if stop.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        if lock(&call.call).session.is_some() {
+            return Err("End the call before reading a message.".to_string());
+        }
+        let (model, projector) = call.files.paths().ok_or(NOT_HERE)?;
+        let mut clock = PlaybackClock::default();
+        let mut packets = 0;
+        pr3_llamacpp::voice::read_aloud(&model, &projector, config, &text, &stop, &mut |audio| {
+            // Bound queued audio even on a GPU generating much faster than playback.
+            while clock.playing(Instant::now() + Duration::from_secs(3)) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let pcm: Vec<u8> = audio
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect();
+            if on_audio.send(tauri::ipc::Response::new(pcm)).is_err() {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            clock.queued(Instant::now(), audio.len());
+            packets += 1;
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(packets)
+    })
+    .await;
+    state.stop_reading(Some(id));
+    result.map_err(|e| e.to_string())?
+}
+
 /// Removes the call model; a call under way ends first, which waits for it to let go of
 /// the model, and one still starting may be loading it, so this waits for that too, off
 /// the main thread. Removed under the call's lock, which a new call takes to start, so
@@ -1830,6 +1974,7 @@ pub fn cancel_call_model(call: tauri::State<'_, VoiceCall>) {
 pub async fn remove_call_model(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let call = app.state::<VoiceCall>();
+        call.stop_reading(None);
         call.end();
         let _started = lock(&call.starting);
         let slot = lock(&call.call);
@@ -1863,6 +2008,7 @@ pub fn start_voice_call(
     let generation = reserve(&app.state::<VoiceCall>().call, || {
         app.state::<Host>().hold_call_thread()
     })?;
+    app.state::<VoiceCall>().stop_reading(None);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<VoiceCall>();
         // A call hung up while it started may still be loading or opening the audio:
@@ -1999,6 +2145,12 @@ mod tests {
 
     #[test]
     fn speech_keeps_the_answer_and_caveats_without_reading_evidence_keys_or_code() {
+        let document = "> Check the valve\n> before use.\n\nSource: guide.pdf · page 2, lines 3–4 [document:1:1:abc]";
+        assert_eq!(playback_text(document), "Check the valve before use.");
+        assert_eq!(
+            playback_text(&format!("From your documents:\n\n{document}")),
+            "Check the valve before use."
+        );
         assert_eq!(
             playback_text("**Here it is.**\n```rust\nfn main() {}\n```\nReady."),
             "Here it is. Ready."

@@ -89,6 +89,7 @@ impl Shaped {
             // The speech recognition decision should be stable across retries.
             Mode::Grammar(
                 crate::voice_call::INTENT_GRAMMAR
+                | crate::voice_call::CALL_GRAMMAR
                 | crate::voice_call::OFFLINE_GRAMMAR
                 | crate::voice_call::WEB_GRAMMAR
                 | crate::voice_call::READING_GRAMMAR,
@@ -159,6 +160,9 @@ pub(crate) fn shape(request: &InferenceRequest) -> Shaped {
             }
             (crate::voice_call::INTENT_REQUEST, crate::voice_call::INTENT_PROMPT) => {
                 Some(crate::voice_call::INTENT_GRAMMAR)
+            }
+            (crate::voice_call::CALL_REQUEST, crate::voice_call::CALL_PROMPT) => {
+                Some(crate::voice_call::CALL_GRAMMAR)
             }
             (crate::voice_call::OFFLINE_REQUEST, crate::voice_call::OFFLINE_PROMPT) => {
                 Some(crate::voice_call::OFFLINE_GRAMMAR)
@@ -389,6 +393,11 @@ mod tests {
                 crate::voice_call::INTENT_GRAMMAR,
             ),
             (
+                crate::voice_call::CALL_REQUEST,
+                crate::voice_call::CALL_PROMPT,
+                crate::voice_call::CALL_GRAMMAR,
+            ),
+            (
                 crate::voice_call::OFFLINE_REQUEST,
                 crate::voice_call::OFFLINE_PROMPT,
                 crate::voice_call::OFFLINE_GRAMMAR,
@@ -426,6 +435,7 @@ mod tests {
             if matches!(
                 id,
                 crate::voice_call::INTENT_REQUEST
+                    | crate::voice_call::CALL_REQUEST
                     | crate::voice_call::OFFLINE_REQUEST
                     | crate::voice_call::WEB_REQUEST
                     | crate::voice_call::READING_REQUEST

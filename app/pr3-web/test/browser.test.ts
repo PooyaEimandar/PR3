@@ -131,6 +131,21 @@ test("chat drafts grow, scroll at the limit, shrink and respect mobile Return", 
     await page.locator(".reply").filter({ hasText: "37" }).waitFor();
     assert.equal(await draft.inputValue(), "");
     assert.equal((await bounds(draft)).width, initial.width);
+
+    // A short viewport must still fit the conversation, a long second draft
+    // and the send button. Both notices remain reachable without scrolling the page.
+    await page.setViewportSize({ width: 320, height: 380 });
+    await draft.fill("A".repeat(2000));
+    assert.ok((await bounds(page.locator("#log"))).height > 0);
+    for (const name of ["Close privacy note", "Close model status"]) {
+        const close = page.getByRole("button", { name });
+        await close.scrollIntoViewIfNeeded();
+        const rect = await bounds(close);
+        assert.ok(rect.y >= 0 && rect.y + rect.height <= (await bounds(draft)).y);
+        const send = await bounds(page.locator("#send"));
+        assert.ok(send.y + send.height <= 380 && send.x + send.width <= 320);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollHeight), 380);
+    }
 });
 
 test("desktop composer supports newlines, composition and a single Enter submission", async t => {
@@ -149,6 +164,52 @@ test("desktop composer supports newlines, composition and a single Enter submiss
     await page.locator(".reply").filter({ hasText: "16" }).waitFor();
     assert.equal(await page.locator(".msg.user").count(), 1);
     assert.equal((await bounds(draft)).height, first.height);
+});
+
+test("reply actions copy only the answer and let one offline voice read at a time", async t => {
+    const page = await open(t);
+    await page.evaluate(() => {
+        const data = document.body.dataset;
+        Object.defineProperty(navigator, "clipboard", { value: {
+            writeText: async (text: string) => { data.copied = text; },
+        } });
+        Object.defineProperty(window, "speechSynthesis", { value: {
+            getVoices: () => [
+                { localService: false, default: true, lang: "en-US" },
+                { localService: true, default: false, lang: "en-US" },
+            ],
+            speak: (line: SpeechSynthesisUtterance) => { data.spoken = line.voice?.localService ? line.text : "remote"; },
+            cancel: () => { data.spoken = ""; },
+        } });
+        Object.defineProperty(window, "SpeechSynthesisUtterance", { value: class {
+            text: string;
+            constructor(text: string) { this.text = text; }
+        } });
+    });
+    await send(page, "11 + 5");
+    await send(page, "6 * 7");
+    const first = page.locator(".reply").first();
+    const last = page.locator(".reply").last();
+    const copy = first.getByRole("button", { name: "Copy message" });
+    const play = first.getByRole("button", { name: "Read aloud" });
+    assert.equal(await page.locator(".user .message-actions").count(), 0);
+    for (const width of [320, 980]) {
+        await page.setViewportSize({ width, height: 750 });
+        const left = await bounds(copy);
+        const right = await bounds(play);
+        assert.ok(left.x + left.width <= right.x && right.x + right.width <= (await bounds(first.locator("time"))).x);
+        assert.ok(left.y >= (await bounds(first.locator(".content"))).y);
+    }
+    await copy.click();
+    await first.getByRole("button", { name: "Copied" }).waitFor();
+    assert.equal(await page.locator("body").getAttribute("data-copied"), "16");
+    await play.click();
+    assert.equal(await page.locator("body").getAttribute("data-spoken"), "16");
+    await last.getByRole("button", { name: "Read aloud" }).click();
+    assert.ok(await play.isVisible());
+    assert.equal(await page.locator("body").getAttribute("data-spoken"), "42");
+    await last.getByRole("button", { name: "Stop reading" }).click();
+    assert.equal(await page.locator("body").getAttribute("data-spoken"), "");
 });
 
 test("a real browser runs the core, calculator, approval preview and turn traces", async t => {
@@ -179,14 +240,18 @@ test("a real browser runs the core, calculator, approval preview and turn traces
     assert.equal(await page.locator("#log").textContent(), "");
 });
 
-test("the privacy notice sits above the composer and stays dismissed on reload", async t => {
+test("notices show apps, models and privacy in order above the composer and remember dismissal", async t => {
     const page = await open(t);
     const note = page.getByRole("complementary", { name: "Privacy note" });
     assert.equal(await note.locator("p").textContent(), "Clearing or reloading this tab erases chat and tool history.");
     for (const [width, height] of [[390, 844], [1280, 800]] as const) {
         await page.setViewportSize({ width, height });
         const banner = await bounds(note);
+        const model = await bounds(page.locator("#model-note"));
+        const apps = await bounds(page.locator("#downloads-note"));
         const composer = await bounds(page.locator("#composer"));
+        assert.ok(apps.y + apps.height <= model.y && apps.x === model.x && apps.width === model.width);
+        assert.ok(model.y + model.height <= banner.y && model.x === banner.x && model.width === banner.width);
         assert.ok(banner.y + banner.height <= composer.y && composer.y + composer.height <= height);
         assert.ok(banner.y > height / 2 && banner.x >= 0 && banner.x + banner.width <= width);
     }
@@ -202,6 +267,86 @@ test("the privacy notice sits above the composer and stays dismissed on reload",
     await page.reload();
     await page.getByText("Ready", { exact: true }).waitFor();
     assert.equal(await page.locator("html").getAttribute("data-palette"), "white");
+});
+
+test("Downloads opens from the notice and Settings and follows each deployment", async t => {
+    const page = await open(t);
+    const repo = "https://github.com/PooyaEimandar/PR3";
+    const nightly = repo + "/actions/runs/42/artifacts/";
+    const version = "2026.01.01.00005";
+    const release = repo + `/releases/download/v${version}/pr3-${version}-x86_64.exe`;
+    const expires = new Date(Date.now() + 86400000).toISOString();
+    const files = ["android", "macos", "windows", "appimage", "deb", "ios-simulator"].map((platform, i) =>
+        ({ platform, url: nightly + (i + 1), size: 25000000, expires }));
+    let updated = false;
+    await page.route("**/embed/downloads.json", route => route.fulfill({ json: updated
+        ? { channel: "release", version, packages: [{ platform: "windows", url: release, size: 30000000 }] }
+        : { channel: "nightly", version, packages: [...files,
+            { platform: "android", url: nightly + "7", size: 10000000, expires: "2000-01-01" },
+            { platform: "windows", url: "https://example.org/test.exe", size: 10000000, expires },
+            { platform: "windows", url: release, size: 10000000, expires }] } }));
+
+    const note = page.getByRole("complementary", { name: "Get the PR3 app" });
+    const shortcut = note.getByRole("button", { name: "Get the PR3 app", exact: true });
+    assert.equal(await note.getByRole("button").count(), 2);
+    const links = page.locator("#download-list a");
+    await shortcut.click();
+    await links.last().waitFor();
+    assert.match(await page.locator("#downloads-status").innerText(), /Nightly .*GitHub sign-in required.*expire/s);
+    assert.deepEqual(await links.evaluateAll(rows => rows.map(row => row.getAttribute("href"))), files.map(file => file.url));
+    assert.match(await page.locator("#download-list").innerText(),
+        /Android.*APK.*25 MB.*macOS.*DMG.*Windows.*EXE.*Linux.*AppImage.*Linux.*DEB.*iOS Simulator.*Apple silicon Mac/s);
+    assert.equal(await links.first().getAttribute("rel"), "noopener noreferrer");
+    assert.equal(await links.first().getAttribute("target"), "_blank");
+    await page.keyboard.press("Escape");
+    assert.ok(await shortcut.evaluate(el => el === document.activeElement));
+    await note.getByRole("button", { name: "Close downloads notice" }).click();
+    assert.ok(await page.locator("#settings").isHidden());
+    await page.reload();
+    await page.getByText("Ready", { exact: true }).waitFor();
+    assert.ok(await note.isHidden());
+    assert.ok(await page.locator("#privacy-note").isVisible());
+    updated = true;
+    await page.locator("#settings-button").click();
+    await page.locator("[data-tab=downloads]").click();
+    await links.waitFor();
+    assert.equal(await links.getAttribute("href"), release);
+    assert.equal(await page.locator("#downloads-status").innerText(), "Release " + version);
+    await page.locator("#settings-back").click();
+    assert.ok(await page.locator("[data-tab=downloads]").evaluate(el => el === document.activeElement));
+});
+
+test("Downloads offers GitHub links when the catalog is empty or offline", async t => {
+    const page = await open(t);
+    let offline = false;
+    await page.route("**/downloads.json", route => offline ? route.abort() : route.fulfill({ json: { packages: [] } }));
+    for (offline of [false, true]) {
+        await page.locator("#open-downloads").click();
+        await page.locator("#download-fallback").waitFor();
+        assert.equal(await page.locator("#download-list a").count(), 0);
+        assert.equal(await page.locator("#download-fallback a").count(), 2);
+        assert.match(await page.locator("#downloads-status").innerText(), offline ? /Couldn’t load/ : /No downloads/);
+        await page.keyboard.press("Escape");
+    }
+});
+
+test("model status opens Models directly and dismisses independently of privacy", async t => {
+    const page = await open(t);
+    const note = page.getByRole("complementary", { name: "Model status" });
+    const shortcut = note.getByRole("button", { name: "Open Models" });
+    assert.ok(await note.isVisible());
+    assert.equal(await note.getByRole("status").textContent(), "No model is currently loaded.");
+    await shortcut.click();
+    await page.locator("#models").waitFor();
+    assert.ok(await page.locator("#settings-home").isHidden());
+    await page.locator("#model-catalog option").first().waitFor({ state: "attached" });
+    await page.keyboard.press("Escape");
+    assert.ok(await shortcut.evaluate(el => el === document.activeElement));
+    await note.getByRole("button", { name: "Close model status" }).click();
+    await page.reload();
+    await page.getByText("Ready", { exact: true }).waitFor();
+    assert.equal(await note.isVisible(), false);
+    assert.ok(await page.locator("#privacy-note").isVisible());
 });
 
 test("stopping a tool and rejecting a bad model leave the next turn usable", async t => {
@@ -223,6 +368,8 @@ test("stopping a tool and rejecting a bad model leave the next turn usable", asy
     });
     await page.getByText(/Model load failed/).waitFor();
     await page.getByRole("button", { name: "Close settings" }).click();
+    assert.ok(await page.locator("#model-note").isVisible());
+    assert.equal(await page.locator("#model-state").textContent(), "No model is currently loaded.");
     await send(page, "6*7");
     assert.equal(await page.locator(".reply .content").last().textContent(), "42");
 });
@@ -241,7 +388,10 @@ test("a user-selected local GGUF answers a chat with real token usage", {
         null, { timeout: 120000 });
     assert.equal(await page.locator("#model-status").textContent(), "Model ready");
     await page.getByRole("button", { name: "Close settings" }).click();
+    assert.ok(await page.locator("#model-note").isVisible());
+    assert.equal(await page.locator("#model-state").textContent(), basename(modelFile()) + " is loaded.");
     await send(page, "Count colors. " + "blue red ".repeat(1250));
+    assert.ok(await page.locator("#model-note").isHidden());
     await page.getByText(/too long for the model’s context window/).waitFor();
     assert.equal(await page.locator("details.trace").count(), 0);
     await send(page, "What is the capital of France? Answer in one word.");
@@ -300,6 +450,8 @@ test("a user-selected local GGUF answers a chat with real token usage", {
     await openModels(page);
     await page.getByRole("button", { name: "Unload model" }).click();
     await page.getByText("Model unloaded", { exact: true }).waitFor();
+    assert.ok(await page.locator("#model-note").isVisible());
+    assert.equal(await page.locator("#model-state").textContent(), "No model is currently loaded.");
     assert.deepEqual(external, ["https://api.tavily.com/search"]);
 });
 
@@ -496,6 +648,76 @@ for (const kind of ["prose", "timetable"]) {
         }
     });
 }
+
+test("PDF text and OCR pages stay offline and searchable without a model", { timeout: 90000 }, async t => {
+    const page = await open(t);
+    await page.locator('#composer[data-photos-ready="true"]').waitFor();
+    const requests: string[] = [];
+    page.on("request", request => requests.push(request.url()));
+    await page.context().setOffline(true);
+    const buffer = await readFile(new URL("../../../crate/pr3-pdf/tests/mixed.pdf", import.meta.url));
+    const dropped = await page.evaluate((bytes) => {
+        const data = new DataTransfer();
+        data.items.add(new File([new Uint8Array(bytes)], "scan.pdf", { type: "application/pdf" }));
+        const log = document.getElementById("log")!;
+        const drag = (type: string) => log.dispatchEvent(new DragEvent(type, {
+            bubbles: true, cancelable: true, dataTransfer: data,
+        }));
+        drag("dragover");
+        const hint = document.querySelector<HTMLElement>(".file-drop")!;
+        const shown = !hint.hidden;
+        const accepted = !drag("drop");
+        return shown && accepted && hint.hidden;
+    }, Array.from(buffer));
+    assert.ok(dropped);
+    await page.getByText("Preparing data", { exact: true }).waitFor();
+    const chip = page.getByRole("button", { name: "Deselect scan.pdf" });
+    await chip.waitFor({ timeout: 60000 }).catch(async e => { throw Error(String(e) + await page.locator("#log").textContent()); });
+    assert.equal(await page.locator("#research-online").isDisabled(), true);
+    await page.getByText("Read pages", { exact: true }).click();
+    await page.locator("#log details[open] section").first().waitFor();
+    assert.match(await page.locator("#log").textContent() ?? "", /Sample holdings.*Page 3.*Asset/s);
+    await send(page, "Amount");
+    assert.match(await page.getByLabel("Matching passages").textContent() ?? "", /Page 3.*0.01234567/s);
+    await send(page, "btc");
+    assert.match(await page.getByLabel("Matching passages").last().textContent() ?? "", /Page 3.*BTC/s);
+    await send(page, "tc");
+    assert.match(await page.getByLabel("Matching passages").last().textContent() ?? "", /No matching text/);
+    await chip.click();
+    assert.equal(await page.locator("#research-online").isEnabled(), true);
+    // A second attachment can use the existing preview, but a changed file
+    // with the same name and length must still be parsed.
+    await page.locator("#attachment-picker").setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer });
+    await chip.waitFor();
+    await chip.click();
+    await page.locator("#attachment-picker").setInputFiles({
+        name: "scan.pdf", mimeType: "application/pdf", buffer: Buffer.alloc(buffer.length),
+    });
+    await page.locator("#log .error").last().waitFor();
+    assert.ok(await chip.isHidden());
+    assert.deepEqual(requests, []);
+});
+
+test("the local model can answer from an offline scan without running a tool", {
+    skip: !process.env.PR3_BROWSER_MODEL, timeout: 180000,
+}, async t => {
+    const page = await open(t);
+    await openModels(page);
+    await page.locator("#model-file").setInputFiles(modelFile());
+    await page.getByText("Model ready", { exact: true }).waitFor({ timeout: 90000 });
+    await page.getByRole("button", { name: "Close settings" }).click();
+    const requests: string[] = [];
+    page.on("request", request => requests.push(request.url()));
+    await page.context().setOffline(true);
+    await page.locator("#attachment-picker").setInputFiles(
+        fileURLToPath(new URL("../../../crate/pr3-pdf/tests/mixed.pdf", import.meta.url)));
+    await page.getByRole("button", { name: "Deselect mixed.pdf" }).waitFor({ timeout: 60000 });
+    await send(page, "Which asset has the price 2168.99 in the table on page 3?");
+    assert.ok(await page.locator('.msg.assistant.reply[aria-label="PDF answer"] .content > *').first().isVisible());
+    assert.match(await page.getByLabel("PDF answer").textContent() ?? "", /ETH/i);
+    assert.equal(await page.locator("#log .trace").count(), 0);
+    assert.deepEqual(requests, []);
+});
 
 test("Photos to Excel reviews two screenshots and exports without network or a chat model", { timeout: 120000 }, async t => {
     const page = await open(t);

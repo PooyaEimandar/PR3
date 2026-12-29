@@ -43,6 +43,33 @@ pub struct DocumentOpening {
 }
 
 impl SqliteMemory {
+    /// Reuse an immutable manual snapshot only when it still exists and the
+    /// selected file matches exactly. A folder grant alone is not a manual import.
+    pub fn manual_snapshot(
+        &self,
+        id: i64,
+        name: &str,
+        digest: &[u8; 32],
+    ) -> Result<Option<Document>, MemoryError> {
+        self.conn
+            .query_row(
+                "SELECT octet_length(text) FROM documents
+             WHERE id=?1 AND name=?2 AND file_sha256=?3 AND manual=1",
+                params![id, name, digest],
+                |row| {
+                    Ok(Document {
+                        id,
+                        name: name.to_owned(),
+                        bytes: row.get::<_, u32>(0)? as usize,
+                        archived: false,
+                        has_fingerprint: true,
+                    })
+                },
+            )
+            .optional()
+            .map_err(error)
+    }
+
     pub fn documents(&self) -> Result<Vec<Document>, MemoryError> {
         self.matching_file_rows("", &[])
     }
@@ -223,27 +250,59 @@ impl SqliteMemory {
         query: &str,
         ids: &[i64],
     ) -> Result<Vec<Passage>, MemoryError> {
-        let selection = selection_json(ids)?;
-        if !ids.is_empty() {
-            self.check_active_ids(ids, &selection)?;
+        if query.len() > 512 {
+            return Err(MemoryError("Search is limited to 512 bytes".into()));
+        }
+        // Treat FTS syntax as data, never an expression supplied by a model/user.
+        let expression = query
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .take(24)
+            .map(|s| format!("\"{s}\""))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        self.document_matches(expression, ids)
+    }
+
+    /// A follow-up can refer to prose anywhere in the selected files, even
+    /// when no layout hints exist. Never widen an absent selection to all files.
+    pub fn search_selected_content(
+        &self,
+        query: &str,
+        ids: &[i64],
+    ) -> Result<Vec<Passage>, MemoryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
         if query.len() > 512 {
             return Err(MemoryError("Search is limited to 512 bytes".into()));
         }
-        let tokens: Vec<_> = query
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .take(24)
-            .collect();
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Treat FTS syntax as data, never an expression supplied by a model/user.
-        let expression = tokens
-            .iter()
-            .map(|s| format!("\"{s}\""))
+        let expression = pr3_memory::retrieval::document_terms(query)
+            .into_iter()
+            .map(|(term, prefix)| {
+                if prefix {
+                    format!("\"{term}\"*")
+                } else {
+                    format!("\"{term}\"")
+                }
+            })
             .collect::<Vec<_>>()
             .join(" OR ");
+        self.document_matches(expression, ids)
+    }
+
+    fn document_matches(
+        &self,
+        expression: String,
+        ids: &[i64],
+    ) -> Result<Vec<Passage>, MemoryError> {
+        let selection = selection_json(ids)?;
+        if !ids.is_empty() {
+            self.check_active_ids(ids, &selection)?;
+        }
+        if expression.is_empty() {
+            return Ok(Vec::new());
+        }
         self.conn.prepare("SELECT p.document,p.ordinal,d.name,p.first_line,p.last_line,p.text,p.page FROM document_fts f JOIN document_passages p ON p.id=f.rowid JOIN documents d ON d.id=p.document WHERE document_fts MATCH ?1 AND (?2='[]' OR d.id IN (SELECT value FROM json_each(?2))) AND (d.manual OR EXISTS(SELECT 1 FROM document_files WHERE document=d.id)) ORDER BY bm25(document_fts),p.document,p.ordinal LIMIT 5").map_err(error)?
             .query_map(params![expression, selection], passage_row).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)
     }
@@ -282,6 +341,29 @@ impl SqliteMemory {
             ));
         }
         Ok(rows)
+    }
+
+    /// Bounded layout evidence supplements keyword search for selected PDFs.
+    /// Only current snapshots qualify. Never scan the entire library for a typo.
+    pub fn selected_pdf_passages(&self, ids: &[i64]) -> Result<Vec<Passage>, MemoryError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let selection = selection_json(ids)?;
+        self.check_active_ids(ids, &selection)?;
+        self.conn
+            .prepare_cached(
+                "SELECT p.document,p.ordinal,d.name,p.first_line,p.last_line,p.text,p.page
+             FROM documents d JOIN document_passages p ON p.document=d.id
+             WHERE d.id IN (SELECT value FROM json_each(?1))
+             AND p.page IS NOT NULL AND p.ordinal <= 64
+             ORDER BY p.ordinal, p.document LIMIT 96",
+            )
+            .map_err(error)?
+            .query_map([selection], passage_row)
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)
     }
 
     /// The first passages of one physical PDF page, or the opening of a text document.
@@ -426,6 +508,38 @@ fn passage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Passage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_needs_the_same_live_snapshot_and_file() {
+        let mut db = SqliteMemory::open_in_memory().unwrap();
+        let doc = db
+            .index_file_snapshot("a.pdf", "body", b"one", None)
+            .unwrap();
+        let hash = Sha256::digest(b"one").into();
+        assert_eq!(
+            db.manual_snapshot(doc.id, "a.pdf", &hash)
+                .unwrap()
+                .unwrap()
+                .bytes,
+            4
+        );
+        assert!(
+            db.manual_snapshot(doc.id, "b.pdf", &hash)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.manual_snapshot(doc.id, "a.pdf", &[0; 32])
+                .unwrap()
+                .is_none()
+        );
+        db.remove_document(doc.id).unwrap();
+        assert!(
+            db.manual_snapshot(doc.id, "a.pdf", &hash)
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn legacy_openings_and_original_file_identity_survive_migration_and_restart() {
         let path =

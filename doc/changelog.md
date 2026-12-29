@@ -1,12 +1,28 @@
 # Change log
 
-Part of the [PR3 documentation](README.md). Newest first; each version records what changed in the design and why.
+[Documentation](README.md) · [Downloads](../README.md#downloads) · [Roadmap](roadmap.md)
+
+## Unreleased
+
+- **Delivery** · [CD](development.md#promote-a-nightly) deploys the WASM nightly and promotes selected builds to GitHub Releases and the browser app.
+- **Files** · [Scanned PDFs](development.md#local-documents) use offline OCR with page numbers, progress and cancellation.
+- **Desktop** · [Deep work](#unreleased---deep-work) lets Qwen4 spend more time on complex tasks. It starts off.
+- **Tools** · [Longer tasks](#unreleased---longer-tasks) can continue after a repeated tool request is refused.
+- **Verification** · [Verus checks](quality-gates.md) cover the approval and synchronization rules.
+- **Mobile** · [Android replies](#unreleased---android-replies), [Excel in chat](#unreleased---excel-in-chat) and [voice conversations](#unreleased---voice-conversations).
+
+The [product-building workflow](rfc/004-abilities.md#15-how-pr3-builds-a-product) is a proposal.
+
+<details>
+<summary>Design proposal · Building a product</summary>
 
 ## Unreleased - Building a product (proposed)
 
 - [RFC-004](rfc/004-abilities.md), Sec. 15 proposes how PR3 will build whole products: research, one page for the product, numbered requirements, architecture, then small slices with tests, clean-up and CI. PR3's program enforces the stages, and the owner approves them.
 - All of it happens in one conversation, in a terminal panel in the app or with the command `pr3` in any shell: the plan, changes, approvals, tests and playing the game.
 - The first product is a small 2D game, and 3D follows. The section lists what is missing for each. Nothing of this is built yet.
+
+</details>
 
 ## Unreleased - Proven rules for approvals and sync
 
@@ -40,6 +56,9 @@ Part of the [PR3 documentation](README.md). Newest first; each version records w
 - `ToolSpec` has a new `read_only` field, false by default. The calculator, clock, recall, web page, document and research tools set it.
 - [bench/hard](../bench/hard/README.md): 36 tasks scored by a program, to compare PR3's limits on one model.
 
+<details>
+<summary>Detailed fixes from the last two reviews</summary>
+
 ## Unreleased - Review fixes
 
 - **Android:** saving a workbook over an older, longer file replaces all of it. If Android's voice service fails to start, the next reply tries it again.
@@ -59,6 +78,8 @@ Part of the [PR3 documentation](README.md). Newest first; each version records w
 - The sync status no longer reads every task for each shared one, and it no longer runs on the thread that draws the window.
 - Folder indexing removes replaced copies that no kept conversation or research cites, so changing files no longer fill the library.
 - Web pages can no longer lead PR3 to a private address through a network's own NAT64 range (`64:ff9b:1::/48`) or the old site-local range (`fec0::/10`).
+
+</details>
 
 ## Unreleased - Adaptive reasoning
 
@@ -101,6 +122,13 @@ Part of the [PR3 documentation](README.md). Newest first; each version records w
 - On Android with echo cancellation, interrupting PR3 stops playback and gives the caller extra time to finish speaking.
 - Greetings vary across calls and use a confirmed first name when available.
 - Automatic searches check for public intent even when the question mentions prices. Current answers exclude stale or future-dated results. A partial microphone frame recorded while muted stays silent after unmuting.
+
+## Earlier entries
+
+These notes describe the builds tested at the time. See [platform support](deployment.md#65-what-ships-where) for current availability.
+
+<details>
+<summary>December 2026 · Calls, research, documents and memory</summary>
 
 ## Unreleased (17 December 2026) - Quiet pauses in voice calls
 
@@ -289,6 +317,11 @@ Groundwork for connecting a model on the user's own server (such as a Qwen model
 
 - Import selectable-text PDFs with page citations, Word paragraphs and tables, Markdown/MDX, source code, and other UTF-8 or Latin-1 text.
 - Grant a folder in Settings → Documents for incremental local indexing. Removed and replaced files retain inspectable historical citations. Stopping access ends future scans of that folder.
+
+</details>
+
+<details>
+<summary>November 2026 · Research, task history, storage and retired connectors</summary>
 
 ## Unreleased (16 November 2026) - Tavily search option
 
@@ -500,6 +533,11 @@ Groundwork for connecting a model on the user's own server (such as a Qwen model
 - Invalid configuration disables web reading as well as actions, and switching web reading off blocks cached pages too.
 - Approval warnings use the final response host after redirects. Sources travel separately from page text and stay attached to each result until it leaves conversation history.
 - Regression tests cover malformed nesting, parser cutoff boundaries, hostile content-type headers through the host's approval flow, config fallback, cached reads, redirected sources and source expiry.
+
+</details>
+
+<details>
+<summary>October 2026 · Design history, v1.40 through v1.2</summary>
 
 ## v1.40 (31 October 2026) - PR3 reads the web pages the user links
 
@@ -762,3 +800,5 @@ v1.2 is an engineering revision over v1.1. Sections [Sec. 9](applications.md#9-d
 7. **Mobile, desktop and hybrid confirmed as the product.** The hybrid's role on mobile is restated: the always-on node does the proactive work phones cannot do in the background ([Sec. 6.1](deployment.md#61-fully-offline-mobile)–6.3).
 8. **Testing and CI rewritten for Rust:** `#![forbid(unsafe_code)]` enforced in CI, cargo-fuzz on every parser, Miri on core, a no_std check target, a panic-symbol check on the staticlib, and a pinned-emsdk job for the C client ([Sec. 7.2](security.md#72-required-controls), [Sec. 12](quality-gates.md#12-build-cicd--quality-gates)).
 9. **ZeroClaw added as a comparable, not a base.** It enters the competitive landscape ([Sec. 2.1](overview.md#21-landscape-and-related-work)), the benchmark program for tool-reliability and security scenarios ([Sec. 8.1](benchmarks.md#81-equal-conditions-openjarvis-comparison)), and the reuse review at the adapter layer ([Sec. 5.1](related-work.md#51-zeroclaw-reuse-candidates-at-the-adapter-layer)). Building PR3 on ZeroClaw was evaluated and rejected ([ADR-001](adr/001-core-language.md), [the ADRs](adr)).
+
+</details>

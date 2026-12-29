@@ -18,19 +18,34 @@ impl Scanner {
         .map_err(|e| e.to_string())
     }
 
-    pub fn scan(&self, gray: &[u8], width: u32, height: u32) -> Result<Grid, String> {
+    fn recognize(
+        &self,
+        gray: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<Option<ocrs::TextLine>>, String> {
         check_image(gray, width, height)?;
         let image = ImageSource::from_bytes(gray, (width, height)).map_err(|e| e.to_string())?;
         let input = self.0.prepare_input(image).map_err(|e| e.to_string())?;
         let boxes = self.0.detect_words(&input).map_err(|e| e.to_string())?;
         if boxes.len() > 4096 {
-            return Err("Too many words. Crop to a smaller table.".into());
+            return Err("Too many words in one image.".into());
         }
         let lines = self.0.find_text_lines(&input, &boxes);
-        let text = self
-            .0
+        self.0
             .recognize_text(&input, &lines)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// A page can have several independently detected runs on one physical
+    /// row. Retain label/value alignment before discarding the image geometry.
+    pub fn text(&self, gray: &[u8], width: u32, height: u32) -> Result<String, String> {
+        let lines = self.recognize(gray, width, height)?;
+        Ok(page_text(lines.into_iter().flatten().collect()))
+    }
+
+    pub fn scan(&self, gray: &[u8], width: u32, height: u32) -> Result<Grid, String> {
+        let text = self.recognize(gray, width, height)?;
         let mut words = Vec::new();
         for line in text.iter().flatten() {
             for word in line.words() {
@@ -100,4 +115,81 @@ impl Scanner {
         }
         self.scan(&grey, grey.width(), grey.height())
     }
+}
+
+// OCR may return a tight run for a cell and a broad, partially overlapping
+// run spanning its neighbours. Prefer the tight reading only in the shared
+// region. Never infer a spelling or a value from another row.
+fn page_text(lines: Vec<ocrs::TextLine>) -> String {
+    struct Run {
+        index: usize,
+        top: i32,
+        bottom: i32,
+        left: i32,
+        right: i32,
+    }
+
+    let mut runs: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let rect = line.bounding_rect();
+            Run {
+                index,
+                top: rect.top(),
+                bottom: rect.bottom(),
+                left: rect.left(),
+                right: rect.right(),
+            }
+        })
+        .collect();
+    runs.sort_by_key(|r| r.top + r.bottom);
+    let mut rows: Vec<Vec<Run>> = Vec::new();
+    for run in runs {
+        if let Some(row) = rows.last_mut()
+            && let Some(anchor) = row.first()
+            && (run.top + run.bottom - anchor.top - anchor.bottom).abs()
+                <= (run.bottom - run.top).min(anchor.bottom - anchor.top)
+        {
+            row.push(run);
+        } else {
+            rows.push(vec![run]);
+        }
+    }
+    let mut text = String::new();
+    for mut row in rows {
+        row.sort_by_key(|run| run.right - run.left);
+        let mut words = Vec::new();
+        for (i, run) in row.iter().enumerate() {
+            for word in lines[run.index].words() {
+                let rect = word.bounding_rect();
+                let center = (rect.left() + rect.right()) / 2;
+                if row[..i]
+                    .iter()
+                    .any(|previous| (previous.left..previous.right).contains(&center))
+                {
+                    continue;
+                }
+                words.push((rect, word));
+            }
+        }
+        words.sort_by_key(|(rect, _)| rect.left());
+        let mut end = None;
+        for (rect, word) in words {
+            if let Some(right) = end {
+                // Wide unprinted gaps separate cells. Spaces within a printed
+                // value stay spaces, including multi-word names.
+                text.push(if rect.left() - right > rect.bottom() - rect.top() {
+                    '\t'
+                } else {
+                    ' '
+                });
+            } else if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&word.to_string());
+            end = Some(rect.right());
+        }
+    }
+    text
 }

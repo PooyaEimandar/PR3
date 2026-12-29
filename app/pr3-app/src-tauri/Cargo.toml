@@ -6,7 +6,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-rust-version.workspace = true
+rust-version = "1.92" # PDF renderer
 publish = false
 
 [lints]
@@ -34,7 +34,7 @@ tauri-build = { version = "2.7.3", features = [] }
 [dependencies]
 pr3-workbook = {workspace = true, features = ["local-model"] }
 pr3-photos = { workspace = true, features = ["ocr"] }
-lopdf = { version = "0.47", default-features = false }
+pr3-pdf.workspace = true
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 roxmltree = "0.20"
 base64 = "0.22"

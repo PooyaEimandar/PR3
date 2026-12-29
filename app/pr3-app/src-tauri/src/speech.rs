@@ -464,6 +464,11 @@ pub fn quiet(app: &AppHandle) {
 }
 
 #[tauri::command]
+pub async fn is_speaking(app: AppHandle) -> Result<bool, String> {
+    blocking(app, |speech| Ok(speech.current().voice()?.speaking())).await
+}
+
+#[tauri::command]
 pub async fn stop_speaking(app: AppHandle) -> Result<(), String> {
     blocking(app, |speech| {
         speech.current().voice()?.stop();

@@ -13,7 +13,7 @@ val tauriProperties = Properties().apply {
         propFile.inputStream().use { load(it) }
     }
 }
-// A CI build's version (script/version.py, .github/workflows/app.yml): the name, such
+// A CD build's version (script/version.py, .github/workflows/cd.yml): the name, such
 // as 2026.10.27.30184-dev+fd9a2875dc06, and the code, which grows with every commit so
 // each build installs over the last. A local build takes Tauri's, from Cargo.toml.
 val ciVersionCode = System.getenv("PR3_ANDROID_VERSION_CODE")?.let { value ->

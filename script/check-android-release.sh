@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks that an Android APK is fit to publish as a release: not debuggable, which would
 # let anyone with adb read the app's data folder, and with plain HTTP not allowed. The
-# release job in .github/workflows/app.yml runs it before signing.
+# Android job in .github/workflows/cd.yml runs it before signing.
 #
 # Usage: script/check-android-release.sh <apk>
 set -euo pipefail

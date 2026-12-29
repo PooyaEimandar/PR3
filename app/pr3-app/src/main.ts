@@ -1,17 +1,19 @@
 // The webview only renders. All decisions live in the Rust runtime, and the types below
 // mirror what its commands send (src-tauri/src).
 import { isWorkbook, workbookQueue, type WorkbookAnswer } from "./workbook.ts";
-import { composerDraft } from "./composer.ts";
+import { composerDraft, fileDrops, preparingData, type FileDrop } from "./composer.ts";
 import { renderLicences } from "./licences.ts";
 import { photosToExcel, photoQueue, photoCommand, isPhoto, type Grid } from "./photos.ts";
 import { announcer } from "./announce.ts";
-import { researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
+import { documentQuotes, researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
 import { markdown, plain, withoutResultLines } from "./markdown.ts";
 import { parseCanvasApp } from "./canvas-app.ts";
 import { renderToolVisual } from "./tool-visual.ts";
 import { turnStop } from "./turn-stop.ts";
 import { type DeepStep, deepLine, stepAnnouncer } from "./deep-work.ts";
 import { speechQueue } from "./speech-queue.ts";
+import { localSpeech, messageActions } from "./message-actions.ts";
+import { readAloud } from "./read-aloud.ts";
 import { type CallOutput, changeCallOutput, sentencesOf, voiceNote } from "./call.ts";
 import { type VoiceLanguage, base, byLanguage, callLanguageFor, hasLanguage, nextLanguage, parseLanguages } from "./language.ts";
 
@@ -178,11 +180,12 @@ function addToLog(node: Node): void {
 }
 
 // A message's time, at its bottom right: "1:57 PM", as the device writes times.
-function timed<T extends HTMLElement>(node: T, at = Date.now(), responseMs?: number): T {
+function timed<T extends HTMLElement>(node: T, at = Date.now(), responseMs?: number, spoken?: string): T {
   node.dataset.at = String(at);
   const time = el("time", new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }), "at");
   time.dateTime = new Date(at).toISOString();
   const footer = el("div", undefined, "message-meta");
+  if (node.classList.contains("assistant")) replies.add(node, footer, spoken);
   if (responseMs !== undefined) footer.append(responseTime(responseMs));
   footer.append(time);
   node.append(footer);
@@ -451,8 +454,12 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
   const visual = renderToolVisual(t, play);
   if (visual) return visual;
   if (t.name === "search_documents" || t.name === "answer_documents") {
-    const status = t.name === "search_documents" ? "Checked your document library." : "Checked the quoted passages.";
-    return el("div", t.success ? status : t.output, t.success ? "msg tool" : "msg tool failed");
+    // Citation retries belong to the model. The final answer already shows
+    // the verified source, or says when no evidence could be found.
+    const row = el("div", "", "msg tool");
+    row.hidden = t.success || t.name === "answer_documents";
+    if (!row.hidden) row.textContent = "Couldn’t search the selected files.";
+    return row;
   }
   if (t.name === "recall" && t.success) {
     const details = el("details", undefined, "msg tool");
@@ -563,9 +570,9 @@ function setBusy(busy: boolean): void {
   }
   button.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall || note !== null;
   attachButton.disabled = button.disabled;
-  button.hidden = busy;
-  stopButton.hidden = !busy;
-  stopButton.disabled = busy && activeStop?.requested === true;
+  button.hidden = busy || attaching;
+  stopButton.hidden = !busy && !attaching;
+  stopButton.disabled = (busy && activeStop?.requested === true) || importController?.signal.aborted === true;
   stopButton.textContent = stopButton.disabled ? "Stopping…" : "Stop";
   talk.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
   input.disabled = storageLocked;
@@ -616,7 +623,11 @@ function beginStop(): ReturnType<typeof turnStop> {
   activeStop = control;
   return control;
 }
-stopButton.addEventListener("click", () => activeStop?.request());
+stopButton.addEventListener("click", () => {
+  if (!importController) return activeStop?.request();
+  importController.abort();
+  setBusy(answering);
+});
 
 async function retryTask(id: number, status: HTMLElement): Promise<void> {
   if (answering) return;
@@ -764,7 +775,7 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
         // Only PR3's own result line is read out as one, after the reply.
         replyToSpeak = withoutResultLines(presentReply(bubble, text, action.content, trials.steps));
         keptFindings(bubble, action.content, currentTask);
-        timed(bubble);
+        timed(bubble, Date.now(), undefined, replyToSpeak);
         follow();
       } else if (action.type === "failed") {
         failed = true;
@@ -915,21 +926,38 @@ function taskAnswer(line: string, cards: TaskCard[], pick: (id: number) => void,
   return timed(reply, Date.now(), responseMs);
 }
 
-// Every `speak` goes through here, so PR3 says things in the order it was asked to.
+// Automatic replies and speaker taps share the call's voice and language.
+// Without the call model, keep the device's multilingual speech support.
 const voiceOut = speechQueue(() => invoke("stop_speaking"));
-
-function speak(text: string): void {
-  announce(text);
-  if (!speech.speak || !speakReplies) return;
-  // A reply in more than one of the user's languages is said a run of sentences at a
-  // time, each by a voice for its language.
+const hasCallVoice = () => !!(callStatus?.available && callStatus.installed);
+const replies = messageActions(async (text, signal) => {
+  if (voiceCall || endingVoiceCall || note) throw Error("Finish speaking first.");
+  if (hasCallVoice()) return readAloud(text, callChoice(), signal);
+  if (!speech.speak) {
+    if (callStatus?.available) return openCallSettings();
+    return localSpeech(text, signal);
+  }
   const runs = byLanguage(sentencesOf(text), speakingLanguages(), listeningLanguage());
+  signal.addEventListener("abort", voiceOut.stop, { once: true });
+  let failure: unknown;
   runs.forEach((run, i) => {
     voiceOut.say(
       () => invoke("speak", { text: run.text, queue: i > 0, language: run.language }),
-      (err) => show("error", String(err)),
+      (err) => { failure = err; },
     );
   });
+  await voiceOut.sent();
+  // The system voice acknowledges a command when queued, before playback ends.
+  while (!signal.aborted && await invoke<boolean>("is_speaking")) {
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  if (failure) throw failure;
+});
+
+function speak(text: string): void {
+  announce(text);
+  if (!speakReplies || (!speech.speak && !hasCallVoice()) || voiceCall || endingVoiceCall || note) return;
+  void replies.automatic(text).catch(err => show("error", String(err)));
 }
 
 // A confirmation card that was waiting when the app closed is shown again: the trusted
@@ -1105,10 +1133,11 @@ async function setUpSpeech(): Promise<void> {
 
 // Why PR3 cannot listen here, if it cannot.
 function renderVoiceStatus(): void {
+  const canSpeak = speech.speak || hasCallVoice();
   talk.hidden = !speech.listen && !speech.speak;
-  speakToggle.disabled = !speech.speak;
-  speakToggle.setAttribute("aria-pressed", String(speech.speak && speakReplies));
-  speakToggle.title = !speech.speak ? "Spoken replies unavailable" : speakReplies ? "Disable voice" : "Enable voice";
+  speakToggle.disabled = !canSpeak;
+  speakToggle.setAttribute("aria-pressed", String(canSpeak && speakReplies));
+  speakToggle.title = !canSpeak ? "Spoken replies unavailable" : speakReplies ? "Disable voice" : "Enable voice";
   const listening = listeningLanguage();
   const pack = listening && packCanHear(listening) ? " Install the speech pack to listen." : "";
   voiceUnavailable.textContent = speech.listen ? "" : (speech.why_not || "PR3 cannot listen here.") + pack;
@@ -1119,7 +1148,7 @@ speakToggle.addEventListener("click", () => {
   speakReplies = !speakReplies;
   renderVoiceStatus();
   remember("pr3.speakReplies", speakReplies ? "on" : "off");
-  if (!speakReplies) voiceOut.stop();
+  if (!speakReplies) replies.stopAutomatic();
 });
 
 // The user's languages (Settings, Voice): PR3 listens in one of those that are on at a
@@ -1334,7 +1363,7 @@ function holdMic(source: Hold["source"]): void {
     show("error", speech.why_not || "PR3 cannot listen here.");
     return;
   }
-  voiceOut.stop();
+  replies.stop();
   const onEvent = new Channel<Hearing>();
   const current: Hold = {
     source, draft: input.value, workbook: workbooks.pending, releasing: false,
@@ -2296,6 +2325,7 @@ interface CallStatus extends FilesStatus {
 
 // What the call screen hears of a call (voice_call.rs's CallUpdate).
 type CallUpdate =
+  | { type: "hang_up" }
   | { type: "chat"; event: TurnEvent }
   | { type: "chat_reply"; text: string }
   | { type: "connected"; duplex: boolean }
@@ -2331,6 +2361,7 @@ const callsView: FilesView = {
     let problem: string | undefined;
     try {
       await endVoiceCall();
+      replies.stop();
       await invoke("remove_call_model");
     } catch (err) {
       problem = String(err);
@@ -2353,6 +2384,7 @@ async function refreshCalls(problem?: string): Promise<void> {
 function renderCalls(problem?: string): void {
   const c = callStatus;
   callsSection.hidden = !c?.offered;
+  renderVoiceStatus();
   renderCallButton();
   if (!c?.offered) return;
   callsUnavailable.hidden = c.available;
@@ -2463,20 +2495,25 @@ function renderCallOutput(current: VoiceCall): void {
   callOutput.parentElement!.dataset.output = current.output === "phone" ? current.privateRoute : current.output;
 }
 
+function openCallSettings(): void {
+  showSettings(true);
+  openTab("voice");
+  callsSection.scrollIntoView({ block: "start" });
+  focusSettings(callsView.choices.querySelector("button") ?? undefined);
+  announce("Download the call model to use PR3’s voice.");
+}
+
 // The model is downloaded in Settings first; the button takes the user there.
 async function startVoiceCall(): Promise<void> {
   if (endingVoiceCall || voiceCall || answering || storageLocked || attaching || workbooks.pending || photoFiles.pending) return;
   const c = callStatus;
   if (!c?.available) return;
   if (!c.installed) {
-    showSettings(true);
-    openTab("voice");
-    callsSection.scrollIntoView({ block: "start" });
-    focusSettings(callsView.choices.querySelector("button") ?? undefined);
-    announce("Download the call model to call PR3.");
+    openCallSettings();
     return;
   }
   if (note) return;
+  replies.stop();
   const phone = document.body.classList.contains("android") || document.body.classList.contains("ios");
   if (phone && !callOutput.querySelector('option[value="phone"]')) {
     callOutput.add(new Option("In phone", "phone"), 0);
@@ -2518,6 +2555,9 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
     return;
   }
   switch (update.type) {
+    case "hang_up":
+      void endVoiceCall(undefined, true);
+      break;
     case "chat": {
       const event = update.event;
       if (event.type === "task_opened") {
@@ -2545,7 +2585,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       refreshKeptFindings();
       callCaption.textContent = presentReply(bubble, current.question, update.text, current.tools.steps);
       keptFindings(bubble, update.text, currentTask);
-      timed(bubble);
+      timed(bubble, Date.now(), undefined, callCaption.textContent);
       if (current.result) addReplyResult(bubble, current.result, current.question);
       follow();
       break;
@@ -2599,6 +2639,9 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       setCallState(current, current.output === "mute" ? "Replying" : "Speaking");
       break;
     case "answered":
+      if (current.reply && !current.canonical && current.replyText && !current.reply.classList.contains("pending")) {
+        timed(current.reply, Date.now(), undefined, plain(current.replyText));
+      }
       current.tools.end(update.stopped);
       current.tools = turnTools(addToLog);
       current.pending.length = 0;
@@ -2619,7 +2662,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
   }
 }
 
-async function endVoiceCall(why?: string): Promise<void> {
+async function endVoiceCall(why?: string, alreadyEnded = false): Promise<void> {
   const ended = voiceCall;
   if (!ended) return;
   voiceCall = null;
@@ -2632,7 +2675,7 @@ async function endVoiceCall(why?: string): Promise<void> {
   callReturn.hidden = true;
   setBusy(answering);
   callButton.focus();
-  await invoke("end_voice_call").catch(() => {});
+  if (!alreadyEnded) await invoke("end_voice_call").catch(() => {});
   endingVoiceCall = false;
   setBusy(answering);
   refreshTaskAfterTurn();
@@ -2888,6 +2931,8 @@ function passageNode(hit: DocumentPassage): HTMLElement {
   return card;
 }
 function researchCitationIds(text: string): string[] {
+  const quotes = documentQuotes(text);
+  if (quotes) return [...new Set(quotes.map(q => q.source))];
   if (!/^(Research findings|All \d+ documents open with|Documents and their opening lines|These (are byte-for-byte duplicates|files differ)|The complete extracted text|From your documents)/.test(text)) return [];
   return [...new Set(text.match(/(?:document:[1-9][0-9]*:[1-9][0-9]*|research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*):[0-9a-f]{32}/g) ?? [])];
 }
@@ -2898,6 +2943,18 @@ function sourceDisplay(text: string): string {
 }
 // Present the same answer in the chat, in history and through speech.
 function presentReply(into: HTMLElement, question: string, raw: string, steps: HTMLElement[]): string {
+  const quotes = documentQuotes(raw);
+  if (quotes) {
+    into.replaceChildren();
+    const sources = researchCitationIds(raw);
+    for (const quote of quotes) {
+      const body = el("p", quote.text);
+      body.dir = "auto";
+      into.append(body, el("div", `${quote.location} [${sources.indexOf(quote.source) + 1}]`, "meta"));
+    }
+    documentSources(into, raw);
+    return quotes.map(q => q.text).join("\n");
+  }
   const report = researchReplyText(raw);
   const short = researchAnswer(question, report);
   const full = sourceDisplay(report);
@@ -2949,12 +3006,14 @@ function documentSources(into: HTMLElement, text: string): void {
     const index = references.indexOf(source);
     return index < 0 ? fallback : String(index + 1);
   };
-  const ids = cited(text, "document:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{32}").slice(0, 12);
+  const quoted = documentQuotes(text);
+  const ids = quoted ? references : cited(text, "document:[1-9][0-9]*:[1-9][0-9]*:[0-9a-f]{32}").slice(0, 12);
   for (const source of ids) {
     into.append(sourcePreview(label(source, source.split(":").slice(0, 3).join(":")), async () => [
       passageNode(await invoke<DocumentPassage>("document_source", { source })),
     ]));
   }
+  if (quoted) return;
   const researchIds = cited(text, "research:[1-9][0-9]*:[0-9a-f]{32}:[1-9][0-9]*:[0-9a-f]{32}").slice(0, 8);
   for (const [i, source] of researchIds.entries()) {
     into.append(sourcePreview(label(source, String(i + 1)), async () => {
@@ -3024,28 +3083,40 @@ window.__TAURI__.event.listen<ScanProgress>("document-scan", ({payload}) => {
 
 // The native importer accepts one chunk stream at a time, across both pickers.
 let importQueue: Promise<unknown> = Promise.resolve();
-function importSelectedFile(file: File): Promise<LocalDocument> {
-  const next = importQueue.then(() => importChunks(file));
+function importSelectedFile(file: File, status: HTMLElement, signal: AbortSignal): Promise<LocalDocument> {
+  const progress = preparingData(status);
+  const next = importQueue.then(() => sendChunks<LocalDocument>(file, "import_document_chunk",
+    {name: file.name}, signal, progress));
   importQueue = next.catch(() => {});
   return next;
 }
-async function importChunks(file: File): Promise<LocalDocument> {
-  return sendChunks<LocalDocument>(file, "import_document_chunk", {name: file.name});
-}
 
-async function sendChunks<T>(file: Blob, command: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+async function sendChunks<T>(file: Blob, command: string, args: Record<string, unknown>, signal?: AbortSignal, progress?: (page: number, total: number) => void): Promise<T> {
   if (file.size > 64 * 1024 * 1024) throw new Error("Maximum file size is 64 MiB");
   const key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
   const step = 192 * 1024;
-  const cancel = () => { void invoke("cancel_document_import", {key}).catch(() => {}); };
+  let reader: FileReader | undefined;
+  const cancel = () => {
+    reader?.abort();
+    void invoke("cancel_document_import", {key}).catch(() => {});
+  };
+  signal?.throwIfAborted();
   signal?.addEventListener("abort", cancel, {once:true});
+  let unlisten: (() => void) | undefined;
   try {
+    if (progress && /\.pdf$/i.test(String(args.name))) {
+      unlisten = await window.__TAURI__.event.listen<[string, number, number]>("pdf-progress", ({payload: [id, page, total]}) => {
+        if (id === key && !signal?.aborted) progress(page, total);
+      });
+    }
     for (let offset = 0; offset < file.size || offset === 0; offset += step) {
+      signal?.throwIfAborted();
       const chunk = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file.slice(offset, offset + step));
+        const part = reader = new FileReader();
+        part.onload = () => resolve(String(part.result).split(",")[1] ?? "");
+        part.onerror = () => reject(part.error);
+        part.onabort = () => reject(new Error("Import stopped"));
+        part.readAsDataURL(file.slice(offset, offset + step));
       });
       signal?.throwIfAborted();
       const doc = await invoke<T | null>(command, {...args, key, offset, total: file.size, chunk});
@@ -3056,6 +3127,7 @@ async function sendChunks<T>(file: Blob, command: string, args: Record<string, u
     await invoke("cancel_document_import", {key}).catch(() => {});
     throw err;
   } finally {
+    unlisten?.();
     signal?.removeEventListener("abort", cancel);
   }
 }
@@ -3096,6 +3168,7 @@ const attachButton = find("#attach-file", HTMLButtonElement);
 const attachPicker = find("#attachment-picker", HTMLInputElement);
 const attachStatus = find("#attach-status", HTMLElement);
 let attaching = false;
+let importController: AbortController | null = null;
 
 function drawChips(into: HTMLElement, files: Map<number, string>, changed: () => void): void {
   into.replaceChildren();
@@ -3111,10 +3184,13 @@ function drawAttachments(): void {
 }
 
 attachButton.addEventListener("click", () => attachPicker.click());
-attachPicker.addEventListener("change", async () => {
+attachPicker.addEventListener("change", () => {
   const files = Array.from(attachPicker.files ?? []);
   attachPicker.value = "";
-  if (!files.length || attaching || answering || voiceCall || endingVoiceCall) return;
+  void attachFiles(files);
+});
+async function attachFiles(files: File[]): Promise<void> {
+  if (!files.length || attachButton.disabled || attaching || answering || voiceCall || endingVoiceCall) return;
   if (workbooks.pending || files.some(isWorkbook)) {
     researchOnline.checked = false;
     attachStatus.textContent = "";
@@ -3133,20 +3209,39 @@ attachPicker.addEventListener("change", async () => {
   }
   if (files.length + attachments.size > 12) { attachStatus.textContent = "Attach up to 12 files."; return; }
   attaching = true;
+  const controller = new AbortController();
+  importController = controller;
   setBusy(answering);
   const errors: string[] = [];
-  for (const file of files) {
-    attachStatus.textContent = `Adding ${file.name}…`;
-    try {
-      const doc = await importSelectedFile(file);
-      attachments.set(doc.id, doc.name);
-      researchOnline.checked = false;
-      void renderResearchScope();
-    } catch (err) { errors.push(`${file.name}: ${String(err)}`); }
+  try {
+    for (const file of files) {
+      if (controller.signal.aborted) break;
+      try {
+        const doc = await importSelectedFile(file, attachStatus, controller.signal);
+        attachments.set(doc.id, doc.name);
+        researchOnline.checked = false;
+      } catch (err) {
+        if (!controller.signal.aborted) errors.push(`${file.name}: ${String(err)}`);
+      }
+    }
+  } finally {
+    importController = null;
+    attaching = false;
+    attachStatus.textContent = errors.join(" · ");
+    drawAttachments();
   }
-  attaching = false;
-  attachStatus.textContent = errors.join(" · ");
-  drawAttachments();
+}
+
+let libraryDrop: (() => FileDrop | undefined) | undefined;
+fileDrops(() => {
+  if (storageLocked) return;
+  if (showing("documents")) return libraryDrop?.();
+  if (!settings.hidden || !tasksSection.hidden || attachButton.disabled) return;
+  return {
+    label: "Drop to attach",
+    add: attachFiles,
+    error: message => { attachStatus.textContent = message; },
+  };
 });
 
 let refreshFileResults: (() => Promise<void>) | undefined;
@@ -3155,17 +3250,31 @@ async function renderDocuments(): Promise<void> {
   const status = el("p", "", "meta"); status.setAttribute("role", "status");
   const picker = el("input"); picker.type = "file"; picker.multiple = true;
   picker.setAttribute("aria-label", "Add documents");
-  picker.addEventListener("change", async () => {
-    const files = Array.from(picker.files ?? []); picker.disabled = true;
+  let importing: AbortController | undefined;
+  const stopImport = makeButton("Stop", () => importing?.abort(), "secondary");
+  stopImport.hidden = true;
+  picker.addEventListener("change", () => void addDocuments(Array.from(picker.files ?? [])));
+  libraryDrop = () => !picker.isConnected || picker.disabled ? undefined : {
+    label: "Drop to add to Files",
+    add: addDocuments,
+    error: message => { status.textContent = message; },
+  };
+  async function addDocuments(files: File[]): Promise<void> {
+    if (!files.length || picker.disabled) return;
+    picker.disabled = true;
     const messages: string[] = [];
+    importing = new AbortController();
+    stopImport.hidden = false;
     for (const file of files) {
-      try { await importSelectedFile(file); messages.push(`Added ${file.name}.`); }
+      if (importing.signal.aborted) break;
+      try { await importSelectedFile(file, status, importing.signal); messages.push(`Added ${file.name}.`); }
       catch (err) { messages.push(`${file.name}: ${String(err)}`); }
     }
-    status.textContent = messages.join(" ");
+    stopImport.hidden = true;
+    status.textContent = importing.signal.aborted ? "Import stopped" : messages.join(" ");
     picker.disabled = false; picker.value = "";
     if (picker.isConnected && submitted) await refresh();
-  });
+  }
   const search = el("form", undefined, "document-search");
   const query = el("input"); query.type = "search"; query.placeholder = "Search filenames or contents"; query.setAttribute("aria-label", "Search documents"); query.maxLength = 512;
   const submit = el("button", "Search"); submit.type = "submit";
@@ -3236,7 +3345,7 @@ async function renderDocuments(): Promise<void> {
     finally { choose.disabled = false; }
   }, "secondary small");
   folders.append(choose);
-  documentsPane.append(search, selection, results, picker, status, folders);
+  documentsPane.append(search, selection, results, picker, stopImport, status, folders);
   try {
     const info = await invoke<FolderStatus>("document_folder_status");
     if (info.folders.length) {
@@ -3557,10 +3666,10 @@ function entryNode(entry: Entry, taskId: number | null, question: string, steps:
       return timed(el("div", entry.text, "msg user"), entry.at);
     case "reply": {
       const reply = el("div", undefined, "msg assistant");
-      presentReply(reply, question, entry.text, steps);
+      const spoken = withoutResultLines(presentReply(reply, question, entry.text, steps));
       keptFindings(reply, entry.text, taskId);
       if (entry.result && showRecordedResult(question, entry.result)) reply.append(resultNode(entry.result));
-      return timed(reply, entry.at, entry.response_ms);
+      return timed(reply, entry.at, entry.response_ms, spoken);
     }
     case "tool":
       return toolNode(entry, taskId);
@@ -3878,6 +3987,7 @@ async function startNewTopic(): Promise<void> {
 
 // History holds previous threads. A follow-up keeps a link to its parent.
 function clearConversation(from?: Element): void {
+  replies.stop();
   if (workbooks.pending) workbooks.clear();
   for (const node of [...log.children]) {
     if (node === from) break;

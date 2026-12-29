@@ -5,9 +5,9 @@ use base64::Engine;
 use pr3_memory_sqlite::documents::{Document, Passage};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
 };
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 pub struct Library(pub pr3_tool::documents::Library);
 fn library(app: &tauri::AppHandle) -> Result<pr3_tool::documents::Library, String> {
     crate::storage::require_ready(app)?;
@@ -45,10 +45,33 @@ struct Upload {
 #[derive(Default)]
 pub struct Uploads {
     file: Mutex<Option<Upload>>,
-    workbook: Mutex<Option<(String, Arc<AtomicBool>)>>,
+    processing: Mutex<Option<(String, Arc<AtomicBool>)>>,
+    // Only IDs produced by this running reader are eligible for reuse.
+    last_pdf: AtomicI64,
 }
 
 impl Uploads {
+    fn start(&self, key: &str) -> Result<Arc<AtomicBool>, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some((_, prev)) = self
+            .processing
+            .lock()
+            .map_err(|_| "File importer is unavailable")?
+            .replace((key.to_owned(), stop.clone()))
+        {
+            prev.store(true, Ordering::Release);
+        }
+        Ok(stop)
+    }
+
+    fn finish(&self, key: &str) {
+        if let Ok(mut active) = self.processing.lock()
+            && active.as_ref().is_some_and(|(id, _)| id == key)
+        {
+            active.take();
+        }
+    }
+
     fn append(
         &self,
         key: String,
@@ -88,7 +111,7 @@ impl Uploads {
 
 #[tauri::command]
 pub fn cancel_document_import(state: State<'_, Uploads>, key: String) -> Result<(), String> {
-    if let Ok(active) = state.workbook.lock()
+    if let Ok(active) = state.processing.lock()
         && let Some((id, stop)) = active.as_ref()
         && id == &key
     {
@@ -195,16 +218,8 @@ pub async fn analyze_workbook_chunk(
     let Some(file) = uploads.append(key.clone(), "workbook".into(), offset, total, &bytes)? else {
         return Ok(None);
     };
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = uploads.start(&key)?;
     let backend = app.state::<crate::Host>().backend();
-    if let Some((_, prev)) = uploads
-        .workbook
-        .lock()
-        .map_err(|_| "Workbook is busy")?
-        .replace((key.clone(), stop.clone()))
-    {
-        prev.store(true, Ordering::Release);
-    }
     let result = tauri::async_runtime::spawn_blocking(move || {
         let book = pr3_workbook::read(&file.bytes)?;
         let mut result = pr3_workbook::ask(
@@ -232,11 +247,7 @@ pub async fn analyze_workbook_chunk(
         Ok::<_, String>(Some(result))
     })
     .await;
-    if let Ok(mut active) = uploads.workbook.lock()
-        && active.as_ref().is_some_and(|(id, _)| id == &key)
-    {
-        active.take();
-    }
+    uploads.finish(&key);
     result.map_err(|e| e.to_string())?
 }
 
@@ -304,23 +315,60 @@ pub async fn import_document_chunk(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(chunk)
         .map_err(|_| "Invalid document bytes")?;
-    let Some(file) = app
-        .state::<Uploads>()
-        .append(key, name, offset, total, &bytes)?
-    else {
+    let uploads = app.state::<Uploads>();
+    let Some(file) = uploads.append(key.clone(), name, offset, total, &bytes)? else {
         return Ok(None);
     };
-    tauri::async_runtime::spawn_blocking(move || {
-        let text = extract::extract(&file.name, &file.bytes)?;
-        library
+    let stop = uploads.start(&key)?;
+    let events = app.clone();
+    let previous = uploads.last_pdf.load(Ordering::Relaxed);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let check = || {
+            if stop.load(Ordering::Acquire) {
+                Err("Import stopped".to_owned())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let pdf = file.name.to_ascii_lowercase().ends_with(".pdf");
+        if pdf && previous > 0 {
+            use sha2::{Digest, Sha256};
+            // Hash outside the library lock, including for a changed file.
+            let digest = Sha256::digest(&file.bytes).into();
+            let cached = library
+                .lock()
+                .map_err(|_| "Document library is unavailable")?
+                .manual_snapshot(previous, &file.name, &digest)
+                .map_err(|e| e.to_string())?;
+            check()?;
+            if cached.is_some() {
+                return Ok(cached);
+            }
+        }
+        let text = extract::extract_with_progress(&file.name, &file.bytes, |page, total| {
+            check()?;
+            let _ = events.emit("pdf-progress", (&file.key, page, total));
+            Ok(())
+        })?;
+        let mut db = library
             .lock()
-            .map_err(|_| "Document library is unavailable")?
+            .map_err(|_| "Document library is unavailable")?;
+        check()?;
+        let doc = db
             .index_file_snapshot(&file.name, &text, &file.bytes, None)
-            .map(Some)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if pdf {
+            events
+                .state::<Uploads>()
+                .last_pdf
+                .store(doc.id, Ordering::Relaxed);
+        }
+        Ok(Some(doc))
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await;
+    uploads.finish(&key);
+    result.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 pub fn search_documents(

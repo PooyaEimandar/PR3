@@ -131,7 +131,30 @@ header svg, #attach-file svg, #deep-work svg, #settings .settings-row svg, .comp
   text-align: right;
 }
 
-.response-time::after { content: " · "; }
+.msg > .message-meta:has(.message-actions) {
+  display: flex; align-items: center; justify-content: flex-end;
+}
+.message-actions {
+  position: relative; display: inline-flex; flex: none; order: -1;
+  margin: 0 auto 0 -10px; padding-right: 8px;
+}
+.message-actions button {
+  display: grid; place-items: center; padding: 0; width: 40px; height: 40px;
+  background: transparent; color: var(--muted);
+}
+.message-actions button:is(:hover, :focus-visible, .reading) { background: var(--hover); color: var(--accent); }
+.message-actions svg {
+  width: 18px; height: 18px; fill: none; stroke: currentColor;
+  stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+.message-actions .reading svg { fill: currentColor; }
+.message-actions [role="status"]:not(:empty) {
+  position: absolute; bottom: 100%; left: 8px; z-index: 1; width: max-content;
+  max-width: min(240px, 65vw); padding: 6px 10px; border-radius: 8px;
+  background: var(--text); color: var(--bg); font-size: 13px; text-align: left;
+}
+.copy-buffer { position: fixed; left: -10000px; top: 0; opacity: 0; }
+.response-time::after { content: " · "; white-space: pre; }
 
 /* The day, above its first message: "Today", "24 October". */
 .day {
@@ -973,6 +996,16 @@ body.ios::before {
 #photo-attachments:not(:empty), #photo-hint:not(:empty), #attachments:not(:empty), #attach-status:not(:empty) { margin: 4px 4px 8px; }
 .file-chip { padding: 5px 9px; max-width: 100%; overflow-wrap: anywhere; background: var(--hover); color: var(--accent); font-size: 13px; }
 #attach-status { font-size: 13px; color: var(--muted); }
+progress.file-progress { display: block; width: 100%; height: 4px; margin-top: 4px; accent-color: var(--accent); }
+.file-drop {
+  position: fixed; inset: 12px; z-index: 1000; pointer-events: none;
+  display: grid; place-items: center; border-radius: 20px;
+  border: 2px dashed var(--accent); background: color-mix(in srgb, var(--bg) 82%, transparent);
+}
+.file-drop span {
+  padding: 12px 20px; border-radius: 16px; background: var(--panel);
+  color: var(--accent); font-weight: 600; box-shadow: 0 4px 24px #0002;
+}
 #documents .document-search { margin: 6px 0; }
 #file-results section { margin-bottom: 12px; }
 #documents .document-row input[type=checkbox] { flex: none; }
@@ -1163,7 +1196,7 @@ body.ios::before {
 .workbook-table progress.negative::-webkit-progress-value { background: var(--error); }
 .workbook-turn button { min-height: 40px; }
 .workbook-reply, .workbook-description { white-space: pre-wrap; line-height: 1.5; margin: 8px 0 12px; }
-.workbook-reply { font-size: 16px; }
+.workbook-reply { font-size: 16px; white-space: normal; }
 .workbook-description { font-size: 15px; }
 .workbook-reply + .workbook-description { color: var(--muted); font-size: 14px; }
 .workbook-draft:not(:empty) { margin-top: 12px; padding-top: 4px; border-top: 1px solid var(--line); }

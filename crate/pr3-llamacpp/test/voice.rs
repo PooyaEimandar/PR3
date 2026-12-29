@@ -30,6 +30,42 @@ fn folder() -> PathBuf {
     )
 }
 
+#[test]
+#[ignore = "requires the local call model"]
+fn read_aloud_uses_the_call_voice_and_honors_stop() {
+    let dir = folder();
+    let stop = AtomicBool::new(false);
+    let mut samples = Vec::new();
+    let mut config = VoiceConfig::new("en", Gender::Female);
+    config.seed = Some(42);
+    pr3_llamacpp::voice::read_aloud(
+        &dir.join(MODEL),
+        &dir.join(PROJECTOR),
+        config.clone(),
+        "The morning train leaves at nine. Bring your ticket.",
+        &stop,
+        &mut |audio| samples.extend(audio),
+    )
+    .unwrap();
+    assert!(samples.len() > SPOKEN_RATE as usize);
+    assert!(samples.iter().all(|sample| sample.is_finite()));
+    assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+    let mut packets = 0;
+    pr3_llamacpp::voice::read_aloud(
+        &dir.join(MODEL),
+        &dir.join(PROJECTOR),
+        config,
+        "The morning train leaves at nine. Bring your ticket.",
+        &stop,
+        &mut |_| {
+            stop.store(true, Ordering::SeqCst);
+            packets += 1;
+        },
+    )
+    .unwrap();
+    assert_eq!(packets, 1);
+}
+
 /// `text` said by the Mac's `voice`, as 16 kHz mono samples.
 fn said(voice: &str, text: &str) -> Vec<f32> {
     // Tests run side by side, so each recording gets a file of its own.

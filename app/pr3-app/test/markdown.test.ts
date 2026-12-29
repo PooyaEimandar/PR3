@@ -33,6 +33,7 @@ function printed(node: Made | { text: string }): string {
 const shown = (text: string) => printed(markdown(text) as unknown as Made);
 
 test('the subset renders and everything else stays text', () => {
+  assert.equal(shown('**Citation:** page 2'), '<p><strong>Citation:</strong> page 2</p>');
   assert.equal(shown('**bold**, *it*, ~~gone~~ and `code`'), '<p><strong>bold</strong>, <em>it</em>, <s>gone</s> and <code>code</code></p>');
   assert.equal(shown('# Title ##'), '<p.heading>Title</p>');
   assert.equal(shown('- one\n- two'), '<ul><li>one</li><li>two</li></ul>');

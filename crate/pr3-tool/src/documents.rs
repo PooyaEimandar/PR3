@@ -31,15 +31,31 @@ pub fn selected(
     ids: Vec<i64>,
     inspection: Option<Inspection>,
 ) -> Box<dyn Tool> {
+    selected_with_ranges(library, answer, ids, inspection, vec![])
+}
+
+/// For search, the host supplies matching form rows. For an answer, only
+/// ranges actually returned by the search may be selected by line number.
+pub type SourceRange = (String, std::ops::RangeInclusive<usize>);
+
+pub fn selected_with_ranges(
+    library: Library,
+    answer: bool,
+    ids: Vec<i64>,
+    inspection: Option<Inspection>,
+    ranges: Vec<SourceRange>,
+) -> Box<dyn Tool> {
     Box::new(Documents {
         library,
         answer,
         ids,
         inspection,
+        ranges,
     })
 }
 
 struct Documents {
+    ranges: Vec<SourceRange>,
     library: Library,
     answer: bool,
     ids: Vec<i64>,
@@ -235,13 +251,51 @@ impl Tool for Documents {
                     .and_then(Value::as_str)
                     .ok_or("query is required")?;
                 let mut hits = db
-                    .search_documents_in(query, ids)
+                    .search_selected_content(query, ids)
                     .map_err(|e| e.to_string())?;
+                if hits.is_empty() {
+                    hits = db
+                        .search_documents_in(query, ids)
+                        .map_err(|e| e.to_string())?;
+                }
+                // Whole-document frequency can push a form heading below
+                // repeated clauses. Offer compact, verbatim rows first.
+                let mut fields = Vec::new();
+                for (source, range) in self.ranges.iter().take(6) {
+                    let line = range.start();
+                    let Some(mut passage) =
+                        db.document_passage(source).map_err(|e| e.to_string())?
+                    else {
+                        continue;
+                    };
+                    if !ids.contains(&passage.document) {
+                        continue;
+                    }
+                    let Some(offset) = line.checked_sub(passage.first_line) else {
+                        continue;
+                    };
+                    let Some(value) = passage.text.lines().nth(offset) else {
+                        continue;
+                    };
+                    if value.is_empty() || value.len() > 800 {
+                        continue;
+                    }
+                    passage.text = value.to_owned();
+                    passage.first_line = *line;
+                    passage.last_line = *line;
+                    fields.push(passage);
+                }
+                fields.append(&mut hits);
+                let mut hits = fields;
                 // Leave room for the runtime's provenance envelope. Never cut JSON.
                 while serde_json::to_vec(&hits).map_err(|e| e.to_string())?.len() > 6500 {
                     hits.pop();
                 }
-                sources = hits.iter().map(|p| p.source.clone()).collect();
+                for hit in &hits {
+                    if !sources.contains(&hit.source) {
+                        sources.push(hit.source.clone());
+                    }
+                }
                 return serde_json::to_string(&hits).map_err(|e| e.to_string());
             }
             let citations = args
@@ -251,7 +305,11 @@ impl Tool for Documents {
             // An explicit abstention carries no source labels or model-written
             // text. Every nonempty answer still passes the quotation checks.
             if citations.is_empty() {
-                return Ok(NO_ANSWER.to_string());
+                return Ok(if ids.is_empty() {
+                    NO_ANSWER.to_string()
+                } else {
+                    "I couldn't find a verified answer in the selected files.".into()
+                });
             }
             if !(1..=3).contains(&citations.len()) {
                 return Err("Choose 1–3 source quotations".into());
@@ -265,10 +323,6 @@ impl Tool for Documents {
                     .get("source")
                     .and_then(Value::as_str)
                     .ok_or("source is required")?;
-                let quote = citation
-                    .get("quote")
-                    .and_then(Value::as_str)
-                    .ok_or("quote is required")?;
                 let passage = db
                     .document_passage(id)
                     .map_err(|e| e.to_string())?
@@ -278,26 +332,70 @@ impl Tool for Documents {
                         "The quotation must come from a currently selected document.".into(),
                     );
                 }
+                let number = |key: &str| {
+                    citation
+                        .get(key)
+                        .map(|number| {
+                            number
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or("Invalid source line.")
+                        })
+                        .transpose()
+                };
+                let line = number("line")?;
+                let end = number("last_line")?;
+                // Copy contiguous lines only from a single offered passage.
+                // Always verify supplied quotations, even alongside a line.
+                let excerpt;
+                let quote = match citation.get("quote") {
+                    Some(value) => value.as_str().ok_or("quote is required")?,
+                    None => {
+                        let first = line.ok_or("quote is required")?;
+                        let last = end.unwrap_or(first);
+                        if !ids.contains(&passage.document)
+                            || first > last
+                            || first < passage.first_line
+                            || last > passage.last_line
+                            || !self.ranges.iter().any(|(source, range)| {
+                                source == id && range.contains(&first) && range.contains(&last)
+                            })
+                        {
+                            return Err(
+                                "Choose lines from one retrieved passage or supply an exact quote."
+                                    .into(),
+                            );
+                        }
+                        excerpt = passage
+                            .text
+                            .lines()
+                            .skip(first - passage.first_line)
+                            .take(last - first + 1)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        excerpt.as_str()
+                    }
+                };
                 if quote.trim().is_empty() || quote.len() > 800 || !passage.text.contains(quote) {
                     return Err("The quotation does not match this source. Copy the exact relevant passage.".into());
                 }
-                let prefix = passage
+                // The model may include a quotation AND its location. Check
+                // both against the same occurrence, including repeated text.
+                let breaks = quote.bytes().filter(|c| *c == b'\n').count();
+                let first = passage
                     .text
-                    .split_once(quote)
-                    .map(|(prefix, _)| prefix)
-                    .unwrap_or("");
-                let first = if let Some(line) = citation.get("line") {
-                    let line = line.as_u64().and_then(|n| usize::try_from(n).ok());
-                    line.filter(|n| {
-                        n.checked_sub(passage.first_line)
-                            .and_then(|offset| passage.text.lines().nth(offset))
-                            .is_some_and(|text| text.contains(quote))
+                    .match_indices(quote)
+                    .find_map(|(offset, _)| {
+                        let n = passage.first_line
+                            + passage.text[..offset]
+                                .bytes()
+                                .filter(|c| *c == b'\n')
+                                .count();
+                        (line.is_none_or(|a| a == n) && end.is_none_or(|b| b == n + breaks))
+                            .then_some(n)
                     })
-                    .ok_or("The quotation does not match the cited line.")?
-                } else {
-                    passage.first_line + prefix.bytes().filter(|c| *c == b'\n').count()
-                };
-                let last = first + quote.bytes().filter(|c| *c == b'\n').count();
+                    .ok_or("The quotation does not match the cited lines.")?;
+                let last = first + breaks;
                 answer.push(format!(
                     "{}\n\nSource: {} · {}lines {}–{} [{}]",
                     quote
@@ -316,7 +414,7 @@ impl Tool for Documents {
                 ));
                 sources.push(passage.source);
             }
-            Ok(format!("From your documents:\n\n{}", answer.join("\n\n")))
+            Ok(answer.join("\n\n"))
         })();
         if result.is_err() {
             sources.clear();
@@ -380,6 +478,70 @@ mod tests {
         assert!(answer.result.is_err());
         assert!(answer.sources.is_empty());
     }
+    #[test]
+    fn form_row_selection_preserves_all_values_and_rejects_other_lines() {
+        let library = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+        let row = "Project lead\tA. Li & J. Silva";
+        let (id, source) = {
+            let mut db = library.lock().unwrap();
+            let doc = db
+                .import_document("brief.pdf", &format!("Summary\n{row}"))
+                .unwrap();
+            let hit = db.selected_pdf_passages(&[doc.id]).unwrap().remove(0);
+            (doc.id, hit.source)
+        };
+        let rows = vec![(source.clone(), 2..=2)];
+        let search = selected_with_ranges(library.clone(), false, vec![id], None, rows.clone());
+        let result = search
+            .run(json!({"query":"projcet"}).as_object().unwrap(), &ctx())
+            .unwrap();
+        let hits: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(hits[0]["text"], row);
+        assert_eq!(hits[0]["first_line"], 2);
+        let answer = selected_with_ranges(library, true, vec![id], None, rows);
+        let cite = |citation: Value| {
+            answer.run(json!({"citations":[citation]}).as_object().unwrap(), &ctx())
+        };
+        let result = cite(json!({"source":source,"line":2})).unwrap();
+        assert!(result.contains(row));
+        assert!(result.contains("page 1, lines 2–2"));
+        assert!(cite(json!({"source":source,"line":1})).is_err());
+        assert!(cite(json!({"source":source,"line":2,"quote":"invented"})).is_err());
+    }
+    #[test]
+    fn multiline_quote_stays_inside_one_retrieved_range() {
+        let library = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+        let source = {
+            let mut db = library.lock().unwrap();
+            db.import_document(
+                "guide.pdf",
+                "Header\nClose the lid\nbefore transport.\nFooter",
+            )
+            .unwrap();
+            db.search_documents("transport").unwrap().remove(0).source
+        };
+        let tool =
+            selected_with_ranges(library, true, vec![1], None, vec![(source.clone(), 2..=3)]);
+        let select = |start: usize, end: usize| {
+            let args = json!({"citations":[{"source":source, "line":start, "last_line":end}]});
+            tool.run(args.as_object().unwrap(), &ctx())
+        };
+        let answer = select(2, 3).unwrap();
+        assert!(answer.starts_with("> Close the lid"));
+        assert!(answer.contains("> Close the lid\n> before transport."));
+        assert!(answer.contains("page 1, lines 2–3"));
+        let quoted = |last| {
+            let args = json!({"citations":[{"source":source, "line":2, "last_line":last,
+                "quote":"Close the lid\nbefore transport."}]});
+            tool.run(args.as_object().unwrap(), &ctx())
+        };
+        assert_eq!(quoted(3).unwrap(), answer);
+        assert!(quoted(4).is_err());
+        for (first, last) in [(0, 2), (1, 2), (3, 2), (2, 4), (2, usize::MAX)] {
+            assert!(select(first, last).is_err());
+        }
+    }
+
     #[test]
     fn repeated_cell_text_is_verified_on_the_requested_line() {
         let library = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
@@ -447,6 +609,7 @@ mod tests {
             .source
             .clone();
         let tool = Documents {
+            ranges: vec![],
             library: db.clone(),
             answer: true,
             ids: vec![],

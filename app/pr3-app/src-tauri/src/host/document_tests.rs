@@ -523,6 +523,62 @@ fn selected_form_followups_keep_uncited_files_and_exclude_other_forms_after_rest
 }
 
 #[test]
+fn followup_can_find_prose_outside_the_previous_page_but_not_other_files() {
+    let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+    {
+        let mut db = db.lock().unwrap();
+        db.import_document("other.pdf", "Calibration process and warranty details.")
+            .unwrap();
+        db.import_document(
+            "guide.pdf",
+            "Device guide\x0cCalibrate the panel before\ninstalling the cover.",
+        )
+        .unwrap();
+    }
+    let host = setup(db.clone(), false);
+    tauri::async_runtime::block_on(host.send_chat(
+        "What is this file?".into(),
+        chat::ChatControls {
+            document_ids: vec![2],
+            ..Default::default()
+        },
+        0,
+        |_| {},
+    ))
+    .unwrap();
+    let question = "What is the calibration process?";
+    let (session, _) = host.tasks().unwrap().begin(question, now());
+    let local = chat::ChatControls::default();
+    let lookup = host
+        .document_lookup(session, question, &local)
+        .unwrap()
+        .unwrap();
+    assert_eq!(lookup.ids, [2]);
+    assert!(lookup.rows.is_empty());
+    let hits = db
+        .lock()
+        .unwrap()
+        .search_selected_content(&lookup.query, &lookup.ids)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].page, Some(2));
+    assert!(
+        host.document_lookup(session, "What is the warranty?", &local)
+            .unwrap()
+            .is_none()
+    );
+    let web = chat::ChatControls {
+        web: true,
+        ..Default::default()
+    };
+    assert!(
+        host.document_lookup(session, question, &web)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn attached_referent_and_page_title_stay_in_the_selected_pdf() {
     let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
     {

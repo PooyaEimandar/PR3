@@ -34,3 +34,22 @@ fn offline_without_config_and_never_overwrites_an_existing_file() {
     assert!(!out.exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn pdf_cli_reports_physical_pages_without_a_config() {
+    let result = Command::new(env!("CARGO_BIN_EXE_pr3-node"))
+        .env("PR3_NODE_CONFIG", "missing.toml")
+        .args(["read-pdf", "../pr3-pdf/tests/mixed.pdf"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(document["ocr_pages"], serde_json::json!([3]));
+    assert_eq!(document["pages"][1], "Sample holdings");
+    assert!(
+        document["pages"][2]
+            .as_str()
+            .unwrap()
+            .contains("0.01234567")
+    );
+}

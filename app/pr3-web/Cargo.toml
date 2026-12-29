@@ -4,7 +4,7 @@ description = "JavaScript bindings for PR3's browser host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.92" # PDF renderer
 publish = false
 
 [lib]
@@ -15,8 +15,10 @@ workspace = true
 
 [dependencies]
 pr3-workbook.workspace = true
+pr3-pdf.workspace = true
 pr3-photos = { workspace = true, features = ["ocr"] }
 pr3-core.workspace = true
+pr3-memory.workspace = true
 serde_json.workspace = true
 sha2 = { version = "0.10", default-features = false }
 wasm-bindgen = "=0.2.129"

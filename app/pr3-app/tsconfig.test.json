@@ -20,6 +20,7 @@
   "include": [
     "test/**/*.ts",
     "../../script/check-typescript.mts",
+    "../../bench/qwen-gpu/verify.mts",
     "../../crate/pr3-tool/test/wasm-browser.mts",
     "../../crate/pr3-tool/package-tools.mts",
     "src/tauri.d.ts"

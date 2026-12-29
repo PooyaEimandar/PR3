@@ -1,5 +1,6 @@
 //! Recover the columns of a ruled PDF table from its painted borders.
 //! Keep lopdf's decoded text. Unsupported drawing or text placement uses ordinary page extraction.
+use super::MAX_DOCUMENT_BYTES;
 use lopdf::{Document, Object, ObjectId, content::Content};
 
 type Point = (i32, i32);
@@ -39,11 +40,11 @@ fn bounds(edges: &[Edge], at: i32, across: i32) -> Option<(i32, i32)> {
 
 pub(super) fn page(doc: &Document, id: ObjectId, plain: &str) -> Option<String> {
     // Look only at prospective date tables. Plain and previously aligned pages keep their layout.
-    if !plain.lines().any(super::date_label) {
+    if !plain.lines().any(date_label) {
         return None;
     }
     let data = doc
-        .get_page_content_with_limit(id, super::MAX_DOCUMENT_BYTES)
+        .get_page_content_with_limit(id, MAX_DOCUMENT_BYTES)
         .ok()?;
     let ops = Content::decode(&data).ok()?.operations;
     let (mut vertical, mut horizontal, mut runs) = (Vec::new(), Vec::new(), Vec::new());
@@ -169,7 +170,7 @@ pub(super) fn page(doc: &Document, id: ObjectId, plain: &str) -> Option<String> 
     if !merged_header || indices.len() != last - first + 1 {
         return None;
     }
-    let table = super::merged::markdown(&grid)?;
+    let table = merged_table(&grid)?;
     Some(
         [
             plain
@@ -186,4 +187,57 @@ pub(super) fn page(doc: &Document, id: ObjectId, plain: &str) -> Option<String> 
         ]
         .join("\n\n"),
     )
+}
+
+fn date_label(s: &str) -> bool {
+    s.split_whitespace().any(|w| {
+        ["date", "deadline", "due"]
+            .iter()
+            .any(|v| w.eq_ignore_ascii_case(v))
+    })
+}
+
+/// Expand merged headings for the native Word reader and PDF table extractor.
+pub fn merged_table(rows: &[Vec<String>]) -> Option<String> {
+    let [groups, leaves, data @ ..] = rows else {
+        return None;
+    };
+    let width = groups.len();
+    if !(3..=64).contains(&width)
+        || data.is_empty()
+        || !groups[1..]
+            .windows(2)
+            .any(|p| !p[0].is_empty() && p[0] == p[1])
+        || rows
+            .iter()
+            .any(|r| r.len() != width || r.iter().any(|s| s.contains(['|', '\n', '\r'])))
+        || leaves[1..].iter().any(String::is_empty)
+        || !leaves[1..].iter().any(|s| date_label(s))
+        || groups[1..].iter().any(String::is_empty)
+    {
+        return None;
+    }
+    let mut out = String::new();
+    let header: Vec<_> = groups
+        .iter()
+        .zip(leaves)
+        .map(|(a, b)| match (a.is_empty(), b.is_empty()) {
+            (_, true) => a.clone(),
+            (true, _) => b.clone(),
+            _ => format!("{a} / {b}"),
+        })
+        .collect();
+    let divider = vec!["---".to_owned(); width];
+    for row in [&header, &divider].into_iter().chain(data) {
+        out.push('|');
+        for cell in row {
+            out.push_str(cell);
+            out.push('|');
+        }
+        out.push('\n');
+        if out.len() > MAX_DOCUMENT_BYTES {
+            return None;
+        }
+    }
+    Some(out)
 }

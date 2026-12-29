@@ -50,14 +50,14 @@ export async function openModel(file: File, digest: string | null): Promise<Loca
                 throw tooLong();
             }
         },
-        async workbookReply({ system, evidence, question }, signal) {
+        async fileReply(kind, { system, evidence, question }, signal) {
             // A single isolated, tool-free turn. Shorten only whole evidence
             // records, retaining the question and most relevant source rows.
             while (evidence.length) {
                 signal.throwIfAborted();
                 const messages: ChatCompletionMessage[] = [
                     { role: "system", content: system },
-                    { role: "user", content: "Workbook evidence (JSON lines)\n" + evidence.join("\n") + "\nLatest user question\n" + question },
+                    { role: "user", content: kind + " evidence (JSON lines)\n" + evidence.join("\n") + "\nLatest user question\n" + question },
                 ];
                 if (await fits(messages, [])) {
                     const response = await engine.createChatCompletion({
@@ -66,7 +66,7 @@ export async function openModel(file: File, digest: string | null): Promise<Loca
                     });
                     const reply = response.choices[0]?.message;
                     if (!reply?.content?.trim() || reply.tool_calls?.length) throw Error("No local reply.");
-                    if (!workbook_reply_supported(reply.content, JSON.stringify(evidence))) {
+                    if (kind === "Workbook" && !workbook_reply_supported(reply.content, JSON.stringify(evidence))) {
                         throw Error("Unverified workbook reference.");
                     }
                     return reply.content.trim() + (cut(response) ? "…" : "");

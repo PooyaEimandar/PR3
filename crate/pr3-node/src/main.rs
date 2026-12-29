@@ -17,6 +17,7 @@ Usage: pr3-node [--config FILE] COMMAND
 
 Commands:
   analyze-excel INPUT.xlsx [--sheet NAME] [--model FILE.gguf] [--output COPY.xlsx] [QUESTION]   offline analysis, JSON output
+  read-pdf INPUT.pdf                                extract pages as JSON with offline OCR
   photos-to-excel [--numbers] OUTPUT.xlsx IMAGE...   local PNG, JPEG or WebP conversion
   serve [--pair]   run the node (and print a pairing code once it listens)
   pair             a code to connect a phone or computer, from the running node
@@ -80,6 +81,22 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
     }
     let command = args.next().ok_or_else(|| USAGE.to_string())?;
     let rest: Vec<String> = args.collect();
+    if command == "read-pdf" {
+        use std::io::Read;
+        let [path] = rest.as_slice() else {
+            return Err("Usage: pr3-node read-pdf INPUT.pdf".into());
+        };
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| {
+                file.take(pr3_pdf::MAX_FILE as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|e| format!("Could not read file: {e}"))?;
+        let document = pr3_pdf::read(&bytes, |_, _| Ok(()))?;
+        serde_json::to_writer(std::io::stdout().lock(), &document).map_err(|e| e.to_string())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if command == "analyze-excel" {
         workbook::run(&rest)?;
         return Ok(ExitCode::SUCCESS);

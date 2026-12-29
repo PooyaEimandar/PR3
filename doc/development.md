@@ -1,10 +1,19 @@
 # Development
 
-Part of the [PR3 documentation](README.md). How to build, run, configure and test PR3 today.
+[All guides](README.md) · [Downloads](../README.md#downloads) · [Supported platforms](deployment.md#65-what-ships-where)
+
+| Goal | Jump to |
+| --- | --- |
+| Set up PR3 | [Prerequisites](#prerequisites) · [Models](#models) · [Build and run](#build-and-run) · [Install a build](#dev-builds) · [Configuration](#configuration) |
+| Start a conversation | [Talk](#talking-with-pr3) · [Speech pack](#speech-pack) · [Calls](#calls) · [Tasks](#tasks) |
+| Check a source | [Local documents](#local-documents) · [Read a page](#reading-web-pages) · [Research](#research) |
+| Manage data | [Storage](#encrypted-local-storage) · [Memory](#memory) · [Corrections](#correcting-memory) · [Device pairing](#pairing-a-phone-with-a-computer) · [Continuity](#phonecomputer-continuity) |
+| Run another host | [Browser](#browser-workspace) · [Wasm tools](#portable-wasm-tools) · [SGLang server](#running-pr3-node-with-sglang) |
+| Contribute | [Repository layout](#repository-layout) · [Tests](#tests-and-checks) · [Benchmarks](#benchmarks) · [Offline evaluation](../bench/offline/README.md) |
 
 ## Prerequisites
 
-- **Rust.** rustup installs the pinned toolchain from `rust-toolchain.toml` on first use.
+- **Rust.** rustup installs the pinned toolchain from `rust-toolchain.toml` on first use. Hosts that include PDF rendering need Rust 1.92 or later.
 - **Tauri CLI 2:** `cargo install tauri-cli --version "^2"`.
 - **Node.js 24 or newer**, for the app's TypeScript: run `npm ci` in `app/pr3-app` once. It installs the pinned compiler (TypeScript 7) and the Tauri API's types; nothing from npm ships in the app.
 - **Python 3.11 or newer**, for `script/fetch-model.sh`; 3.12 for the AgentDojo harness.
@@ -24,6 +33,9 @@ Part of the [PR3 documentation](README.md). How to build, run, configure and tes
 
 Qwen4 requires all three GGUF files in the same directory (32.90 GB total). To use `PR3_MODEL`, point it to `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`. On upgrade, an explicit selection still takes priority. If Qwen4 is recommended and incomplete, PR3 can keep using an installed Qwen3.8 until Qwen4 is ready. Choose **Use** in Settings to switch a running app.
 
+<details>
+<summary>How adaptive reasoning and Deep work choose a budget</summary>
+
 **Adaptive reasoning.** For ordinary chat, including speech sent through chat, the bundled llama.cpp backend uses the selected model to classify the current request as simple or complex. It reads up to 1,024 characters of the current question and a short excerpt of each of the two preceding conversational messages. This check uses no tools or external services. A failed check defaults to a direct reply.
 
 For models whose template opens a reasoning block, a complex request allows up to 256 hidden tokens within the remaining context window. The visible answer keeps its usual allowance. The model can finish reasoning early. The streaming filter discards the hidden block before extracting tool calls. **Stop** applies during classification, reasoning and reply generation. No decision carries over to the next question.
@@ -32,13 +44,18 @@ Deep work skips that check. Its limits are `Config::deep_work` in `pr3-core` and
 
 An earlier tool exchange does not disable classification of a new question. The classifier skips tool calls and raw results. If the thread contains tool results, the planning pass stays private and only the guarded final answer can use extra reasoning. Social voice replies, summaries, specialized output formats, research reports and active tool continuations keep their existing generation paths. The standalone model server retains its configured reasoning policy.
 
-**In the app.** No build carries a model. Open Settings (the gear at the bottom left), then **Models**: it lists the models PR3 knows with their sizes, the one recommended for this device and the one in use.
+</details>
+
+**In the app.** No build carries a model. Open **••• → Settings → Models**. It lists the models PR3 knows with their sizes, the one recommended for this device and the one in use.
 
 - **Download** fetches a model over HTTPS from its pinned Hugging Face revision and shows its progress. **Cancel**, a lost connection or closing the app keeps what has arrived, and **Resume** carries on from there.
 - On a phone, a download waits for Wi-Fi, and one under way pauses when the phone moves to mobile data, then goes on by itself once Wi-Fi is back. **Download over mobile data**, at the top of the tab, lets downloads use mobile data instead; the choice is remembered. Low Data Mode on an iPhone, and a personal hotspot, count as mobile data. Computers download on any network. The file is named, and can be used, only once its SHA-256 matches the pin; a download that does not match is thrown away.
 - The first model downloaded while none is running is used at once. **Use** switches to another, and the choice is remembered.
 - **Delete** removes a model and **Discard** an unfinished download; both take a second tap.
 - A model that would take more than half of a phone's memory, or three quarters of a computer's, is marked too large and cannot be downloaded or used.
+
+<details>
+<summary>Model folders by platform</summary>
 
 Models live in the app's data folder, under `model/`, apart from the app itself: installing a new version keeps them, phone backups leave them out, and on a phone uninstalling PR3 removes them.
 
@@ -49,6 +66,8 @@ Models live in the app's data folder, under `model/`, apart from the app itself:
 | Linux | `~/.local/share/ai.pooya.pr3/model/` |
 | iOS | `Library/Application Support/ai.pooya.pr3/model/` in the app's container |
 | Android | `/data/user/0/ai.pooya.pr3/model/` |
+
+</details>
 
 **From the command line.** `script/fetch-model.sh` puts models in the repository's `model/` folder, where debug builds on the Mac and in the iOS simulator also look:
 
@@ -88,7 +107,9 @@ Run `script/verus.sh` after changing `crate/pr3-core/src/trusted/rule.rs` or `cr
 
 ## Dev builds
 
-[`.github/workflows/app.yml`](../.github/workflows/app.yml) builds the app for every platform on every push and pull request:
+[CD](../.github/workflows/cd.yml) builds native packages for pull requests and pushes to `main`. Each push also deploys the [WASM nightly](https://pooyaeimandar.github.io/pr3/nightly/).
+
+In the browser, **Get the PR3 app** opens **Settings → Downloads**. Each Pages deployment updates `downloads.json` for both channels. Release links point to the tagged assets. Nightly links point to that run’s artifacts and require GitHub sign-in. The menu hides expired files.
 
 | File | Platform | To install |
 |---|---|---|
@@ -98,16 +119,26 @@ Run `script/verus.sh` after changing `crate/pr3-core/src/trusted/rule.rs` or `cr
 | `pr3-<version>-x86_64.exe` | Windows x64 | run the installer. It is unsigned, so Windows asks first: **More info**, **Run anyway** |
 | `pr3-<version>-x86_64.AppImage`, `pr3-<version>-x86_64.deb` | Linux x64 | `chmod +x` the AppImage and run it, or `sudo apt install ./pr3-<version>-x86_64.deb` |
 
-- **Each push to `main`:** the files stay 7 days among the run's artifacts (Actions, the run, Artifacts; GitHub asks you to sign in to download). The APK is signed with the fixed dev key, so each build installs over the last and keeps its data, and every file is attested: `gh attestation verify <file> --repo PooyaEimandar/PR3` checks that this workflow built it from that commit.
-- **A pull request:** the same files for 7 days, but the APK carries the runner's throwaway debug key (`…-debug-key.apk`) and nothing is attested.
-- **A release:** Actions, **Release**, **Run workflow** from `main`, with nothing to fill in. [`release.yml`](../.github/workflows/release.yml) tags `main`'s newest commit with that commit's own time, builds every platform from it, and, once all of them have built, publishes them with `SHA256SUMS` as a permanent release on the [Releases](https://github.com/PooyaEimandar/PR3/releases) page. If a build fails, the tag stays without a release: rerun the failed jobs, or run Release again, which reuses the tag. `script/version.py --tag` shows the tag a commit would get.
+- **Nightlies** have a signed release APK. CD keeps the packages for seven days. Verify a download with `gh attestation verify <file> --repo PooyaEimandar/PR3`.
+- **Pull requests and manual runs with an empty run ID** build development packages with a temporary Android debug key. They never publish.
+
+### Promote a nightly
+
+1. Enable **Settings → Pages → Build and deployment → Source → GitHub Actions** once. Allow the `github-pages` environment to deploy from `main`.
+2. Copy the numeric run ID from a [successful CD push](https://github.com/PooyaEimandar/PR3/actions/workflows/cd.yml?query=branch%3Amain+event%3Apush) URL after `/runs/`. The current [nightly build information](https://pooyaeimandar.github.io/pr3/nightly/build.json) also lists it.
+3. Within seven days, open **Actions → CD → Run workflow**, select `main` and paste the ID into `nightly_run_id`. CI must have passed on that commit.
+
+CD verifies the attested checksums, tags the selected commit and publishes those files to [GitHub Releases](https://github.com/PooyaEimandar/PR3/releases). [PR3 in the browser](https://pooyaeimandar.github.io/pr3/) serves the same WASM files you tried. The nightly stays on the newest available browser build. Before the first promotion the root links to the nightly. If only deployment fails, rerun the failed Pages job.
+
+<details>
+<summary>Version numbers across platforms</summary>
 
 **Versions.** Every version comes from the time of the commit a build is made from ([`script/version.py`](../script/version.py)), so a later commit always has a larger one. A release is tagged `vYYYY.MM.DD.SSSSS`, the commit's UTC day and its seconds since midnight (00000-86399). For a commit `fd9a287…` made on 27 October 2026 at 08:23:04 UTC, released as `v2026.10.27.30184`:
 
 | Platform | Version | Build number |
 |---|---|---|
-| Android, dev build | `2026.10.27.30184-dev+fd9a2875dc06` | `25863784` |
-| Android, release | `2026.10.27.30184` | `25863784` |
+| Android, PR build | `2026.10.27.30184-dev+fd9a2875dc06` | `25863784` |
+| Android, nightly or release | `2026.10.27.30184` | `25863784` |
 | iOS and macOS | `2026.10.27` | `25863784` |
 | Windows and Linux | `2026.300.15092` (Windows shows `2026.300.15092.0`) | - |
 
@@ -115,11 +146,16 @@ Run `script/verus.sh` after changing `crate/pr3-core/src/trusted/rule.rs` or `cr
 - **The build number** is the seconds since 1 January 2026 UTC: Android's version code and Apple's `CFBundleVersion`. It stops at 2,100,000,000, Google Play's ceiling, about 66 years on.
 - **iOS and macOS** show at most three numbers, so the version is the day alone, without leading zeros (`2026.1.5`, not `2026.01.05`); the build number orders builds within a day.
 - **Windows** takes four numbers of at most 65535 each: the year, the day of the year, half the seconds since midnight, and 0. The Linux packages carry the first three.
-- **Newer, by at least two seconds.** Two commits that close together share Windows' half-second, and a commit whose clock ran behind gets a smaller version than the one before it. So Release refuses a commit less than two seconds after the newest release, and a build of `main` less than two seconds after the previous build of `main` (the commit its push replaced) warns that its APK will not install over that build without uninstalling it first; the next commit sets it right. `script/version.py --after <tag or commit>` runs the same check.
+- **Newer, by at least two seconds.** Two commits that close together share Windows' half-second, and a commit whose clock ran behind gets a smaller version than the one before it. So CD refuses a commit less than two seconds after the newest release, and a build of `main` less than two seconds after the previous build of `main` (the commit its push replaced) warns that its APK will not install over that build without uninstalling it first; the next commit sets it right. `script/version.py --after <tag or commit>` runs the same check.
 
-All builds are the `dev` channel ([quality-gates.md](quality-gates.md)): no security claims yet. The iOS simulator builds are debug builds, and so are the Android builds of pushes and pull requests, which are debuggable so the `adb` command above can put a model in their data folder. A release's APK is a release build: not debuggable, so nothing with `adb` reads its data folder, with plain HTTP refused and its code shrunk by R8; it gets its model from Settings. [`script/check-android-release.sh`](../script/check-android-release.sh) checks the first two before it is signed, and `script/build-android.sh --apk --target aarch64` makes one locally. No build carries a model: download one in Settings, **Models** ([Models](#models)). Until one is there, the app answers with a stand-in that names the file to download.
+</details>
+
+PR3 remains in development ([quality gates](quality-gates.md)). The iOS simulator uses a debug build. Android nightlies and releases use R8, disable debugging and refuse plain HTTP. CD [checks the manifest](../script/check-android-release.sh) before signing. Download the chat model in **Settings → Models**.
 
 llama.cpp in the Windows and Linux builds uses AVX2 and FMA, which x86 processors have had since 2013; left alone it would build for plain SSE2, several times slower. The Linux build runs on Ubuntu 22.04 so that it also runs on distributions as old as that.
+
+<details>
+<summary>Maintainers · Set up Android signing</summary>
 
 **Signing setup (once, by the repository owner).** The dev key that signs the APK lives only in the `app-dev` environment's secrets, which only the signing job reads. That job checks out nothing and runs nothing the build made, and takes the APK only if it matches the digest the build job reported. Make the key once and keep the file somewhere safe: losing it means every phone has to uninstall PR3 before the next build will install.
 
@@ -132,6 +168,8 @@ gh secret set ANDROID_DEV_KEYSTORE_PASSWORD --env app-dev --repo PooyaEimandar/P
 ```
 
 The environment's branch rule lets only `main` use the key; releases run from `main` too. Until the secrets exist, the signing job fails with a message that points here, and the other platforms are still built and attested.
+
+</details>
 
 ## Configuration
 
@@ -158,7 +196,21 @@ The native suite also exercises encryption, missing-key lockout, wrong-code reje
 
 [Excel analysis](excel-analysis.md) uses the same paperclip. Attach one workbook and ask a question. The native app, browser worker and local `pr3-node analyze-excel` command use the shared workbook reader and calculation engine.
 
-Settings → **Files** imports selectable-text PDFs, Word documents (.docx paragraphs and table cells), Markdown/MDX, source code, configuration files, CSV, and other text. Text files can use UTF-8 or Latin-1 and may have an unfamiliar extension or no extension. The native parsers run offline. The encrypted index accepts files up to 64 MiB, with 8 MiB of extracted text per file and 2,000 snapshots or 128 MiB of text per library. PDF citations include the physical page number. Image-only pages need OCR.
+Drop a file into chat or use the paperclip. To save a document for later, drop it into **Settings → Files** in the native app. PR3 stores the extracted text in its encrypted index. Open a citation to check the page.
+
+To discuss a document by voice, wait for its filename to appear above the message box, then start **Call**. The call keeps that selection until you hang up. Saying a file path does not grant access to it.
+
+| Host | Reading scans offline |
+| --- | --- |
+| Android, iOS, macOS, Windows and Linux | The same reader handles attachments and permitted folders. **Stop** cancels a manual import between chunks or pages. |
+| Browser | Attach one PDF, open **Read pages** or search for words. A loaded local model can answer from selected passages. Web stays off for the attachment. Reloading clears it. |
+| Server or embedded host with Rust `std` | Run `pr3-node read-pdf file.pdf` for JSON with `pages` and one-based `ocr_pages`, or call [`pr3_pdf::read`](../crate/pr3-pdf/src/lib.rs). Bare-metal devices need a host to render and recognize the pages. |
+
+PR3 keeps selectable text and renders image-only pages for the bundled OCR models. It also checks pages with a short text layer over a large scan. Check names, dates and numbers against the original. A citation verifies the extracted text. Recognition works best on clear printed Latin text.
+
+**Limits** · 64 MiB per file, 8 MiB of extracted text, 4,096 PDF pages, up to 64 pages for OCR and 24 megapixels per source image. Unlock encrypted PDFs before importing them.
+
+The native library also reads Word paragraphs and table cells (.docx), Markdown/MDX, source, configuration, CSV and other UTF-8 or Latin-1 text, including files without an extension. It holds up to 2,000 snapshots or 128 MiB of text.
 
 Choose **Allow a folder…** to grant read access to a directory and its descendants. PR3 checks granted folders on launch, every 15 minutes while running, and on **Scan now**. On a suspended phone scanning resumes when the OS lets PR3 run. The scanner skips hidden files, known credentials, dependency directories and filesystem symlinks. Edits create a new searchable snapshot. The one it replaces, or the last one of a file that disappears from a completed scan, becomes an archive accessible through existing citations. PR3 removes archives that no kept conversation or research cites before and after each scan, and when the library fills up during one, but never while it is answering. Manually imported copies remain searchable. **Stop access** removes the grant and keeps the last indexed copies. **Remove** deletes a snapshot and its dependent conversations. An unchanged file explicitly removed from PR3 stays out of subsequent scans.
 
@@ -166,7 +218,7 @@ Search by filename or contents to see matching snapshots and their passages. Sel
 
 **Remove** uses the red confirmation dialog. It removes the snapshot, its search index and dependent local conversations/follow-ups, so retained chat/summary text cannot resurrect it. Removal is refused while a task is running; original device files and previously exported copies are unchanged. Explicit diagnostic trace exports are separate plaintext copies and remain subject to their own retention. Document IDs include a content fingerprint, so a task shared with another device cannot silently resolve to an unrelated file with the same local row number. Document snapshots themselves are not synchronized.
 
-Email and contact sync are retired. Their tools, native permission declarations, Settings panel and handoff plugins are absent from the shipped app. Legacy `[actions]` configuration is ignored; it cannot restore a connector. The historical adapters were removed on 2026-12-07; they are in [git history](https://github.com/PooyaEimandar/pr3/blob/43b9e432548afdd88d58bac5f2e854df89e34439/bench/legacy-email/README.md), and their evidence stays in `bench/task/evidence`.
+Email and contact sync are retired. The legacy `[actions]` configuration has no effect.
 
 ## Reading web pages
 
@@ -180,25 +232,48 @@ Source labels follow their exchange when split into a new task and travel with e
 
 PR3 groups the conversation into tasks ([Sec. 4.8](architecture.md#48-tasks-and-conversation-continuity)). They are kept in `memory.sqlite` with their chats, so they survive closing the app.
 
-- A message continues the current task while PR3 is answering it or within 10 minutes of its last answer; after that, the next message opens a new task. Typing or saying "new topic", "new task" or "new job" on its own, in any case, starts one at once. The previous thread stays in History.
-- When a message within those 10 minutes seems to start something new - a question or a request of its own, none of whose words are in the task's title, first message or last exchange, and that does not point back ("send it to Alex instead") - PR3 answers it, then asks under the answer "Start a separate thread for this question?". **Start new thread** moves the message and its answer into a task of their own, and the conversation goes on there; **Keep here** leaves them in the task.
-- **History** in the header lists threads by their latest activity, grouped by date. Select a thread to read it, or choose **New thread**. Opening the currently running thread returns to its live response. **•••** opens the scrollable Settings list. Under **Theme**, select **System**, **White** or **Dark**.
-- Each message shows its time at its bottom right, and a line above the first message of each day names it: "Today", "24 October", or "15 November 2024" in another year; so does the conversation.
-- **Continue thread** brings an unfinished task back into the conversation, and **Follow up** starts a new task linked to a finished one. **More → Delete** asks "Delete thread?" first, and also erases what the runtime holds for that task. **Finish thread** marks it **Finished by you**, keeps its chat and clears any approval left by an earlier launch. Finishing does not execute pending work. These choices wait while PR3 is answering; answer any live approval first.
-- A follow-up starts from a summary of the task it follows, which the model writes as soon as you choose **Follow up** or say "carry on with" a finished task, if that task has none yet, and then reads, so that on a phone the follow-up's first answer starts within about a second. A long task is summed up too: once what the model would read again passes about 1,800 tokens, its older exchanges are folded into the summary right after PR3 answers, while you read the answer, and the last two stay as they were. On a phone with the 4B a summary takes about 15 seconds for a short task and a fold, or a long task's summary, a minute or more; a message sent before it is written waits for the rest. After every answer PR3 also reads the conversation ahead of your next message, so on that phone the next answer starts within about two seconds, unless the model looks something up first. Forgetting a memory in Settings erases every summary; each is written again from its task's chat when next needed.
-- **New thread** saves an empty conversation selection before clearing the screen. It stays empty across restarts until you send a message or explicitly return to a task; previous threads remain in History. A failed selection write reports an error and leaves the conversation selected so you can retry.
-- When PR3 opens again, the selected conversation comes back if its 10 minutes have not run out or it has a waiting approval; an explicitly chosen follow-up also survives restart. Deleting the selected task leaves an empty conversation rather than selecting another task. A confirmation card that was waiting in a selected task is shown again, to approve afresh; if it ran out while PR3 was closed, nothing was sent and the task is marked expired. An unselected waiting task remains available in History. A turn cut off by closing remains unfinished.
+### Start and resume a conversation
+
+Messages normally stay in the current thread for 10 minutes after the last answer. If PR3 suggests separating a new topic, choose **Start new thread** to move the exchange or **Keep here**.
+
+| In History | What happens |
+| --- | --- |
+| **New thread** or say “new topic” | Clears the composer and keeps earlier chats. An empty selection survives restart. |
+| **Continue thread** | Reopens an unfinished conversation. Selecting a running thread shows the live answer. |
+| **Finish thread** | Keeps the chat and clears stale approvals without running pending work. |
+| **Follow up** | Opens a linked thread using a summary. Preparing it can take a moment on a phone. |
+| **More → Delete** | Asks for confirmation, then removes the task and chat. |
+
+Wait for the reply or handle a live approval before changing tasks. After restart, PR3 restores a recent conversation, a waiting approval or an explicitly chosen follow-up.
+
+### Find and finish tasks by voice or text
+
 - Say or type, as the whole message: "what is still open?" to list open tasks; "carry on with the document review" (or "back to", "resume", "pick up") to go back to that task, or to follow it up if it is finished; "what happened with the trip?" to see where it stands; "export the trip" to export it. PR3 matches the words against each task's title and first message, and offers a choice when several unfinished tasks match. Words that name no task go to the model as usual.
 - To finish from a message, say "finish this task", "finish task about the trip", or "mark the trip as done". "This task" means the thread opened from History, or the current conversation. Several matches are offered for you to choose; an unknown name reports that no task matched. These commands never go to the model. An explicitly finished task stays finished after restart; **Follow up** opens a new linked task.
-- Replies and task histories show a **Recorded result** derived from runtime memory operations, drawn as a labelled box ("Recorded by PR3") that a reply's Markdown cannot draw; spoken, a reply's own "Recorded result" lines are left out, and in an export every reply line is quoted, so only PR3's line stands outside. Document answers carry verified quotation/source labels, and **View source** appears only for a source a reply cites in brackets, which the host checks, not for one it names in passing. A model assertion cannot establish a saved or completed action.
-- Memory-operation completion messages come from actual results. Document answers are assembled from validated quotations, not the model’s unverified final prose.
-- Android starts a [special-use foreground service](https://developer.android.com/develop/background-work/services/fgs/service-types#special-use) for an active answer. The last turn to finish or stop releases it. The notification opens PR3 and includes no message content. The service does not use the microphone. If Android denies startup, the answer continues at normal priority. Include the foreground service use case when submitting to Google Play.
-- A recreated webview checks the original task until it finishes, keeping **Stop** available. An app update, force stop or process kill can still interrupt a turn. Open the thread in History and choose **Continue thread** if needed. **Edit last request** recovers the text into an empty composer. Check recorded results and reattach files as needed before sending.
-- **Stop** replaces Send during a turn and is also available in the running task's More menu. It requests cancellation, closes any pending approval, and waits for an in-flight operation to report its actual result. A model/backend that cannot cancel promptly, a web read or a device check may take time to return. Stop does not undo saved memory or an action that already executed.
-- Failed and stopped tasks show **Needs attention** in thread details even when they are the current conversation. **Retry last request** reruns that request in the same task with fresh validation and approval. It is unavailable after a successful or uncertain consequential effect; inspect the recorded result and continue with a new message instead. Finishing a task remains a separate choice.
-- A declined/failed operation, or a recognized action request with no recorded operation, also remains in **Needs attention**. A model reply does not move it to Done. **Finish thread** is the user's way to close it when no further action is wanted.
-- Evaluation traces keep the model's bounded original generation separately from `runtime_content` when it is replaced. The trace's Respond step and final result reflect what the user actually received.
-- With task storage enabled, the host saves an execution checkpoint before the device check. If PR3 closes before the result is kept, the task returns as **Outcome unknown**, with no automatic approval or retry. Check the email app (sandbox outbox for test hosts) before continuing. Legacy interrupted turns are also excluded from one-click retry because they lack this checkpoint. Provider reconciliation and distributed recovery are still roadmap work.
+### Recorded results and interruptions
+
+Look for **Recorded by PR3** to confirm a memory change. Use **View source** to inspect a checked document quotation.
+
+| If you see… | What to do |
+| --- | --- |
+| A running answer | Choose **Stop** to cancel. PR3 waits for work already in progress to report its result. Saved changes remain. |
+| An interrupted conversation | Open **History → Continue thread**. **Edit last request** restores the words to an empty composer. Check results and reattach any files before sending. |
+| **Needs attention** | Use **Retry last request** for a fresh attempt with validation and approval. Choose **Finish thread** if you’re done. |
+| **Outcome unknown** | Check the destination before continuing. PR3 disables retry when an action may have executed. |
+
+<details>
+<summary>Background execution and recovery</summary>
+
+Android runs a [special-use foreground service](https://developer.android.com/develop/background-work/services/fgs/service-types#special-use) during an active reply. The notification opens PR3 without exposing message content. The service releases after the last turn and never uses the microphone. If Android denies startup, the answer continues at normal priority. Declare the use case when submitting to Google Play.
+
+A recreated webview follows the original task and keeps **Stop** available. Updates, force stops and process termination can interrupt work. PR3 records a checkpoint before a device check. An interruption before the result is saved prevents automatic approval and retry. Older interrupted turns lack a checkpoint and also require review.
+
+PR3 draws recorded results separately from the reply. Exports quote reply lines, and speech omits model-generated result labels. Evaluation traces keep the bounded generation separately from `runtime_content` when the runtime replaces it. The Respond step and final result show what the user received.
+
+</details>
+
+### Export and retention
+
 - **Export**, in a task's **More**, saves its chat as Markdown, each reply as a quote, and its record and hash-chained events as JSON (`pr3.task/2`, including explicit finish and recorded results): through the share sheet on iOS and Android, and a save dialog on a computer.
 - The default retention period for finished tasks is 30 days after their last change. Set `keep_days` under `[tasks]` to change it. Zero keeps finished tasks until the app closes. Unfinished tasks stay until they finish. Only the owner ages out shared tasks. A read-only replica remains until the owner's deletion arrives or the user deletes it explicitly. **Delete** on either device removes the shared task on the next exchange.
 
@@ -211,6 +286,9 @@ PR3 groups the conversation into tasks ([Sec. 4.8](architecture.md#48-tasks-and-
 - Semantic matching never uses a paired node or remote backend. It reads up to 1,000 recent live rows, compares at most 24 same-principal facts in at most four batches of eight, and bounds each JSON payload to 5,000 bytes. Expired/superseded memories are omitted, the model can return only ids actually supplied in that batch, and changed memory invalidates a slow comparison. A partial/invalid check is disclosed and does not silently save or confirm. If no local semantic backend is available, the existing wording check remains available and its limitation is reported. This is a bounded review mechanism, not a semantic index over the entire store.
 - Replacing retires the old fact and identical pending proposals and clears cached task summaries in the same database transaction; privacy, identity and retention remain attached to the corrected fact. Forgetting its newest version erases those earlier versions and proposal branches too. Stop cancels a chat comparison; its late result cannot save a fact. No model comparison grants approval for an action.
 
+<details>
+<summary>Run the multilingual correction tests</summary>
+
 The opt-in local-model regression uses the checked-in [synthetic corpus](../app/pr3-app/src-tauri/src/memory/semantic_cases.json):
 
 ```sh
@@ -218,6 +296,8 @@ cargo test -p pr3-app --lib --offline memory::semantic::tests::installed_model_m
 ```
 
 The test exercises the full review path at seeds 1, 2 and 7 and verifies that review does not change storage. On 4 November 2026, Qwen3.5-4B passed all 30 checks after adding constrained JSON output and stable ordering within batches; the pre-fix full-path check passed 25/30. The earlier 3 November direct-prompt seed-42 result (10/10) did not cover the production ordering or multiple seeds. The corpus includes English paraphrase, Persian, Arabic, Spanish negation, French/German, Chinese, Japanese, wrong-person/wrong-attribute negatives and an instruction inside a fact. It is development regression evidence, **not held-out accuracy or mobile latency evidence**. Larger stores, other models and broader language coverage still need evaluation. Grammar constrains syntax, not meaning; the host still validates ids, rejects partial output, and leaves replacement to the user.
+
+</details>
 
 ## Talking with PR3
 
@@ -227,6 +307,9 @@ Hold the microphone beside Send, speak and release to send one message. You can 
 
 Choose **Call** for hands-free conversation. Both controls use the same chat host, model, memory, tools and search permissions. Select the listening language before recording. Recognition and playback run on the device. The first use may prompt for microphone and speech recognition access. Approvals require an on-screen decision.
 
+<details>
+<summary>Language support and platform requirements</summary>
+
 Settings, **Voice**, keeps your languages. The list starts with the one in use; **Add a language** offers those this device hears or speaks (on Android 13 and later also those it downloads on first use), and Persian and Arabic. Each can be turned on or off, or removed, and each says what this device does in it. PR3 listens in one language at a time: pick it in **PR3 listens in**, or with the button beside the microphone, which shows the language's code once two that this device hears are on. A reply is spoken by a voice for the language it is written in, among those on; a reply in two languages is spoken a run of sentences at a time, and Persian and Arabic are told apart by letters only one of them writes. Turning off the language PR3 listens in moves it to the next one on. The choices are remembered.
 
 - **macOS and iOS:** the Speech framework's on-device recognition. If your language has none, turn on Dictation for it (System Settings, Keyboard on a Mac); its on-device model comes with it. Better voices download in the Spoken Content settings. `src-tauri/Info.plist` gives `cargo tauri dev` the usage strings macOS asks for.
@@ -234,22 +317,49 @@ Settings, **Voice**, keeps your languages. The list starts with the one in use; 
 - **Persian and Arabic:** on 4 December 2026 a Mac (macOS 27.2) had an Arabic voice (Maged) but no on-device Arabic recognizer, and neither for Persian; the Android emulator (API 36, Google's speech services) had neither for either. PR3's speech pack hears both ([below](#speech-pack)); the device's voices still speak the replies, so in a language with no voice here PR3 hears you and shows its answers.
 - **Simulator and emulator:** both hear through the Mac's microphone, so Simulator and the emulator need microphone access on the Mac (System Settings, Privacy & Security, Microphone). Without it the emulator records silence and the simulator's audio stalls until iOS ends the app. From the command line, start the emulator with `-allow-host-audio`. Some simulator runtimes ship a damaged on-device speech model ("Failed to initialize recognizer"); test transcription on a Mac or a phone instead.
 
+</details>
+
 ## Speech pack
 
-Settings, **Voice**, **Speech pack**, downloads PR3's own speech recognition: Qwen3-ASR-0.6B (Apache-2.0), the model and its audio projector, 0.70 GB together, pinned in `config/pr3.toml`'s `[speech.model]` and `[speech.projector]` like a model, kept in the data folder's `model/` and downloaded only on request (on a phone only on Wi-Fi, unless **Download over mobile data** is on under **Models**). It hears 30 languages, Persian and Arabic among them, and supports calls. For dictation it handles languages the device cannot recognize. The language row then says "Hears it with PR3's speech pack", and it can be picked in **PR3 listens in**. **Remove** deletes both files; a language only it heard is no longer heard.
+For offline recognition, open **Settings → Voice → Speech pack**. The optional Qwen3-ASR model and audio projector use 0.70 GB. Downloads on phones wait for Wi-Fi unless you enable **Download over mobile data** under **Models**.
+
+The pack supports 30 recognition languages, including Persian and Arabic. Pick one under **PR3 listens in**. Removing the pack deletes both files and leaves only the device’s own recognition languages. Calls have a separate list of spoken languages.
+
+<details>
+<summary>Audio capture, model files and recognition tests</summary>
+
+Qwen3-ASR-0.6B (Apache-2.0) uses the revisions in `[speech.model]` and `[speech.projector]` in [pr3.toml](../config/pr3.toml). Both files live in the app’s model folder.
 
 It listens to the raw microphone at 16 kHz (`AVAudioEngine` on Apple devices, `AudioRecord` on Android), cuts what it hears at each pause of 0.7 seconds, or at the next quiet moment after 20 seconds, and transcribes each stretch; while you speak it shows what it has about once a second of speech. Only the microphone is asked for, not speech recognition. The model loads the first time PR3 listens in a language that needs it, on Metal on Macs and iPhones and on the CPU on Android.
 
 - **For development:** `script/fetch-model.sh speech` puts both files in the repository's `model/qwen3-asr/`, where debug builds find them, verified against the config's SHA-256.
 - **Tests:** `cargo test -p pr3-llamacpp --features audio --release --test asr -- --ignored --nocapture` runs the model on English and Arabic said by a Mac's voices; `cargo test -p pr3-app --release speech_pack -- --ignored --nocapture` runs it behind the recognizer, on two Arabic sentences with a pause between them. `PR3_ASR_DIR` names another folder with the two files. The speech pack workflow in `test/workflow.test.ts` downloads a scripted pack, listens in Persian through the real recognizer with a scripted microphone and model, and removes it; write the text it should hear to `pack-heard.txt` in the e2e folder.
 
+</details>
+
 ## Calls
 
-The call button beside the microphone opens a call: PR3 hears you and answers in its own voice with LFM3-Omni-2B, a speech model on the device. Settings, **Voice**, **Calls**, downloads it, the model and its audio projector, 1.61 GB together, pinned in `config/pr3.toml`'s `[call.model]` and `[call.projector]` and downloaded like the speech pack; it shows the model's licence (LFM Open License v1.0), and picks the language calls speak, one of 19 (Persian is not among them), and PR3's voice, female or male. Both are kept in the webview's storage. Until the model is here, the call button opens these settings.
+1. Open **Settings → Voice → Calls** or select **Call** beside the microphone.
+2. Download LFM3-Omni-2B and its audio projector (1.61 GB, LFM Open License v1.0). See the [pinned files](../config/pr3.toml) under `[call.model]` and `[call.projector]`.
+3. Choose a voice and one of 19 call languages. Persian is available for dictation only. The app saves these choices locally.
+4. Start a call. Speak when the screen shows **Listening**. Captions and the timer stay on screen. The green light moves during playback unless reduced motion is enabled.
 
-The call screen shows elapsed time, the call state and live captions. **Mute mic** mutes your microphone. The audio picker offers **In phone**, **Speaker** and **Mute**. With a connected call device on Android 12 or newer, the first choice shows **Bluetooth** or **Headset**. A Mac offers **Speaker** and **Mute**. Muting playback clears queued speech while captions and the chat continue. Choosing an audible output resumes speech at the next phrase. The microphone and audio settings are independent, stay set when you minimize the call and reset for a new call. **End** hangs up. The top-right button goes back to the chat while the call goes on; a bar under the header returns to it. Each exchange is written into the chat as it happens and kept in the conversation's task, so a typed follow-up after the call goes on from it. Calls use the same tool validation and on-screen approvals as chat. The green light moves during playback unless the device requests reduced motion.
+| Control | What happens |
+| --- | --- |
+| **Mute mic** | PR3 stops hearing you. You can still hear replies. |
+| **Mute** in the audio picker | Playback stops and captions continue. Selecting an audible output resumes speech at the next phrase. |
+| **In phone** or **Speaker** | Switch outputs. Android 12 and later may show **Bluetooth** or **Headset** in place of **In phone**. A Mac offers **Speaker** and **Mute**. |
+| Minimize | Keep talking in the background of the chat. Return using the bar below the header. |
+| **End** | Tap to hang up or say “Please end this call.” You can continue typing in the same thread. |
+
+Mic and output settings survive minimizing and reset on the next call. Approvals still require a decision on screen.
+
+For online questions, set up [Web](#research) **before starting the call**. PR3 takes the source selection at the start.
 
 **Android call audio.** On Android 12 and later, PR3 requests a hands-free device from [Android's communication devices](https://developer.android.com/develop/connectivity/bluetooth/ble-audio/audio-manager) before it starts recording or speaking. Android selects the matching microphone. The app keeps an active external headset when several are available. It waits up to six seconds for a route change and tries the earpiece if the car refuses or disconnects. A Bluetooth connection for music alone is insufficient. Enable call audio for the car in the phone's Bluetooth settings. **Speaker** selects the phone's loudspeaker. Device changes preserve playback mute. Ending the call releases the request and listeners. Earlier Android versions use system routing.
+
+<details>
+<summary>Recognition, response timing and interruptions</summary>
 
 **Recognition.** Calls use the installed speech pack when it supports the call language and Android has at least 3 GiB available. PR3 buffers up to 24 seconds in memory. LFM3-Omni handles longer turns, empty transcripts and pack failures. Without the pack it recognizes speech as it arrives. Calls never trigger a download.
 
@@ -271,16 +381,31 @@ For simple advice with Web off, an on-device call can begin speaking the first p
 
 **Waiting.** While the writer prepares the first phrase, the call screen shows **Thinking** and the speaker stays quiet. **Speaking** begins when playback starts. With call audio set to **Mute**, **Thinking** changes to **Replying** when the first caption arrives.
 
+</details>
+
+<details>
+<summary>How calls handle online questions and current facts</summary>
+
 **Online questions.** Enable **Settings → Web**, configure a Tavily or Brave key and turn on **Web** in the composer before starting a call or recording a message. A call takes its source selection at the start. Restricted website searches go through chat research. A local classifier checks automatic searches, including questions about prices. Questions about search availability use the actual Web setting and provider configuration. No API key enters the prompt. Explicit search commands can authorize a lookup directly. Calls keep questions about attached files, requests to stay offline and known personal topics out of search. If the memory check fails, the search stays off. An immediate follow-up can reuse a successful public query. The search check runs independently on the proposed query. It cannot append private conversation history. Audio, saved notes and model-written text stay out of search queries. General results can include undated documentation. For local conditions and forecasts, the provider searches general pages from the past day. PR3 keeps only results dated today in UTC and asks the model to distinguish observations from forecasts. The model receives up to four untrusted snippets and source names. With Web off or no key, ordinary questions remain offline and explicit searches explain the limitation.
 
 **Current facts.** Both voice inputs use the same freshness checks for current conditions and markets. Market questions use recent dated news and retain the limits on conclusions the evidence supports. A disabled provider or missing key cannot produce a live result.
 
+</details>
+
+<details>
+<summary>Greeting, playback and platform differences</summary>
+
 **Greeting.** PR3 rotates three openings in each call language and includes the first name from confirmed user memory when available. The greeting starts the voice conversation and stays out of the saved transcript. A separate, silent synthesis during warm-up measures speech speed.
 
-**A steady voice.** PR3 starts with a shorter phrase, usually up to 12 words. It measures the production rate after the first packet of audio so loading the speech prompt does not inflate the buffer. Each sentence's speech is held until enough of it is made to play through: at the pace it is being made, the rest must come before what is held is played, so at 0.8 times real time a 4-second sentence waits for about a second of speech, and faster than real time it starts at once (`ahead_enough`; the sentence's length is guessed from its characters, measured in the call, with a quarter to spare). Played as it came, on a Galaxy S25 Ultra the speaker ran dry about 50 times in two calls, mostly mid-word, each with a click, even while the call model spoke alone. On a phone the chat model and the call model also take turns: the chat model waits between its tokens while speech is made, and writes while it plays (`VoiceConfig::writer_waits`). On the phone's eight cores the call model speaks on six, and the chat model writes on four, so together they asked for ten; the call model on eight threads alone made speech at 0.45 times real time. The chat model now reads its prompts on as many cores as a call speaks on (six on that phone, `EngineConfig::prompt_threads`), where the call model has nothing to do: a market answer's prompt, with its search results, took 8 to 11 seconds to read on four. In a six-minute call on that phone afterwards, the speaker ran dry only as answers ended (4 times). See the [change log](changelog.md) for historical timing measurements.
+**Playback buffering.** The [speech engine](../crate/pr3-llamacpp/src/voice.rs) starts with a short phrase, usually up to ten words. It measures synthesis speed after the first audio packet and buffers enough speech to avoid gaps. On Android, the chat model pauses while speech is made and resumes during playback. See the [change log](changelog.md) for earlier device measurements.
 
 - **Platforms:** Macs and iPhones, on Metal, and Android phones on the CPU. On a Mac's CPU the model spoke only as fast as real time, its first sound 1.1 to 1.9 seconds after you stop. Neither of llama.cpp's GPU backends ran a call on a Galaxy S25 Ultra ([change log](changelog.md)), so on Android the call model runs on the CPU, on all but two of the phone's cores (four to six), and measures as it warms up how fast it makes speech. A slow warm-up can delay playback. It leaves calls available. If synthesis produces no audio after a retry, PR3 ends that attempt and the call button remains available. The memory check still requires a phone with about 8 GB or more. The S25 Ultra's warm-up made speech at 1.2 to 1.5 times real time; in its calls (5 December 2026) the first sound came 1.7 to 1.9 seconds after the question (median) and speech was made at 0.88 to 0.98 times real time, so a long answer paused for up to half a second. On Android PR3 uses the selected communication device and supports interruptions when the [Android echo canceler](https://developer.android.com/reference/android/media/audiofx/AcousticEchoCanceler) is active on the recording session. A call records from the phone's microphone for voice calls, which evens out the voice and takes out the room's noise; the microphone and recognizer accept quiet speech down to -60 dBFS between answers. During playback, interrupting requires speech above -46 dBFS to reduce false starts from residual echo. On the S25 Ultra the microphone for speech recognition heard a voice a metre away at -54 dBFS, under that line, and a call held away from the face stopped hearing its user; the one for voice calls heard the user at -34 to -22 dBFS held to the ear and -18 to -13 on the loudspeaker. A warm-up right after a call once measured 0.47 times real time, while the next measured 1.59. Windows and Linux have no calls: PR3 hears and plays a call only through Apple's audio and the Android app's plugin, and `pr3-speech` has no speech engine there. The iOS simulator runs it on the CPU, slowly.
 - **Arabic:** the model's own hearing misheard some letters the Mac's Arabic voice said (ص as س, ع dropped), so it answered a slightly different question; its speech was right, in both voices. The speech pack heard the same audio correctly.
+
+</details>
+<details>
+<summary>Developer tools and voice tests</summary>
+
 - **For development:** `script/fetch-model.sh call` puts both files in the repository's `model/lfm3-omni/`, where debug builds find them, verified against the config's SHA-256.
 - **Conversation replay.** With both phone models installed, run `cargo test -p pr3-app phone_model_keeps_the_current_thread_and_recognizes_spelled_corrections -- --ignored --nocapture` to check name recall and multi-turn spelling from a text transcript.
 - **Android routing tests.** From `app/pr3-app/src-tauri/gen/android` run `./gradlew :app:testUniversalDebugUnitTest -x rustBuildUniversalDebug` after setting up the Android build. These tests simulate route callbacks and timeouts without opening a microphone. For a hardware check, start a call while parked with a hands-free device connected, switch to speaker and back, disconnect, hang up and redial.
@@ -294,11 +419,15 @@ For simple advice with Web off, an on-device call can begin speaking the first p
 
 The talking workflow in `test/workflow.test.ts` runs with scripted engines (`src-tauri/src/e2e.rs`): write words to `heard.txt` in the e2e folder to be heard, and read what PR3 said in `spoken.txt`.
 
+</details>
+
 ## Memory
 
-Settings, **Memory**, shows what PR3 remembers. Memories the model proposed from your words wait under *To review*: confirm them, edit them (the corrected version replaces them) or forget them, which takes a second tap and also erases the words they came from. You can add memories yourself; those are confirmed from the start. Everything is in `memory.sqlite` in the app's data folder and never leaves the device.
+Open **Settings → Memory**. Under **To review**, confirm a suggestion, edit it or forget it. Forgetting requires a second tap and erases the source words. Memories you enter yourself are confirmed immediately.
 
-For an explicit capture, type or say "Remember that the project meeting is at 14:30.", "Remember: …", or "Save to memory: …" as the whole message. PR3 preserves your wording, checks for related memories as described above, and reports a confirmed save only after the write succeeds. Possible updates wait for your choice; without a local model, the disclosed wording check remains available. Empty notes and notes over 500 characters are refused. Ordinary requests and questions still go to the model.
+PR3 stores memories in the local encrypted database. You can [share selected confirmed memories](#phonecomputer-continuity) with a paired device. See [Correcting memory](#correcting-memory) to replace an existing detail.
+
+For an explicit capture, type or say "Remember that the project meeting is at 14:30.", "Remember: …", or "Save to memory: …" as the whole message. PR3 preserves your wording, checks for related memories before saving, and reports a confirmed save only after the write succeeds. Possible updates wait for your choice; without a local model, the disclosed wording check remains available. Empty notes and notes over 500 characters are refused. Ordinary requests and questions still go to the model.
 
 A repeatable daily workflow is: choose a document; search or ask a question; inspect the quoted passage; remember a user-confirmed detail; correct it later; resume after restart; remove the source when it is no longer needed.
 
@@ -338,11 +467,15 @@ npm start
 
 Both `npm run check` and `npm run build` generate bindings from the locked Rust build and strictly type-check the app, workers and test runner. The browser and worker projects use separate DOM and Web Worker library definitions. Only the build emits the deployable site.
 
+Deploy the whole `dist/` directory. Chat and the file worker share compiled code from `core/`. The worker loads one offline recognizer from `simd/` or, on older browsers, `ocr/`. Only recognition uses SIMD so PDF rendering stays consistent.
+
+Reattaching the same PDF can reuse the last completed scan. The browser keeps it in memory until the chat is cleared, the tab reloads or another PDF replaces it. The native app checks the filename, file digest and live library entry before reusing a manual import from the current session.
+
 Open [the local workspace](http://127.0.0.1:8080/). In **Settings → Models**, select a model, choose **Download**, then **Use**. Qwen3 0.6B is the smallest download at 639 MB. PR3 fetches the same revision-pinned GGUF files used by desktop and Android, verifies the catalog SHA-256, and saves them in the browser's private storage for this site. Interrupted downloads can resume. The selected download reloads automatically on your next visit. To remove it, choose **Unload model**, then **Delete**. **Choose GGUF file** opens a model you already have. The single-threaded Wasm engine needs room for the weights and working memory. The catalog picker omits files of 4 GiB or larger, and available device memory can limit smaller models too. [Shared model catalog](../config/pr3.toml).
 
 Chat runs on-device. To enable search, enter a Tavily API key in **Settings → Web**, open the globe beside the composer, and switch on **Web**. As on Android, the local model decides whether a message asks for public information. When it does, the browser sends the current message to Tavily. To limit a search, open **Sources** in the globe menu and enter up to four domains. Their subdomains are included. The restriction can be narrowed within this chat and resets when you clear it. PR3 shows the source links and passages and gives the passages to the local model for its answer. Chat history and tool traces stay in the tab. Clearing the chat turns Web off. Reloading also clears the API key.
 
-You can type an arithmetic expression directly into chat, even before a model is loaded. Expand **Turn trace** beneath an answer to inspect the core's actions and token count.
+Use the paperclip to [read a scanned PDF](#local-documents). You can type an arithmetic expression directly into chat, even before a model is loaded. Expand **Turn trace** beneath an answer to inspect the core's actions and token count.
 
 For static hosting, serve `app/pr3-web/dist/` over HTTPS with JavaScript and WebAssembly MIME types. Loopback HTTP also works. The deployment contains the inference engine. Models come directly from Hugging Face, so the build and GitHub releases can ship independently of the weights. With the site served locally and a model already saved, chat works offline.
 
@@ -365,7 +498,15 @@ The native executable embeds the same checked-in module that the worker fetches 
 
 In PR3 chat, a complete arithmetic expression with a binary operator goes straight to the calculator. Both `1234 × 5678` and `1234 * 5678` produce a tool call and a reply with zero model tokens. Questions containing prose still use the chat model. Selected documents and explicit website scopes retain their normal routing.
 
+<details>
+<summary>Testing graph search with the maze fixture</summary>
+
 The [six-key maze fixture](../crate/pr3-tool/test/key-maze/map.txt) exercises the same Wasm ABI with graph search. The guest tracks position and held keys, reconstructs a shortest walk, and returns its moves. The browser test replays every move and independently proves the minimum length by exploring key collection orders. To repeat it through native phone chat, build a debug app with `--features wasm-maze-test` and ask PR3 to use `solve_key_maze` on the bundled maze.
+
+</details>
+
+<details>
+<summary>Testing generated Canvas apps</summary>
 
 `create_canvas_app` takes a title and what to build. The host writes the program in a pass of its own ([`canvas_chat.rs`](../app/pr3-app/src-tauri/src/host/canvas_chat.rs)), and the card runs it in a sealed worker ([security.md](security.md#programs-the-model-writes)). To measure how often the models write a working game, run the opt-in test with the models in `model/`, then play what it saved:
 
@@ -377,6 +518,11 @@ node app/pr3-app/test/canvas-check.ts target/canvas-measure/*.js
 `PR3_CANVAS_ASK` changes the request, `PR3_CANVAS_MODELS` the models (`qwen4-35b-a3b` for the larger desktop model) and `PR3_CANVAS_OUT` the folder. For a game that moves by itself, such as a snake, add `--moving` to the check.
 
 With `PR3_CANVAS_TRY=1` each program is tried as the app's card tries it, by `node app/pr3-app/test/canvas-check.ts --start <file>`, and one that fails is written again once with its error, as in the app. The folder then also holds the first programs in `first/`, and `summary.jsonl` records each first program's error (`first_error`) and whether it was written again (`repaired`). Check both folders to compare the programs before and after the repair.
+
+</details>
+
+<details>
+<summary>Embedding the particle simulation</summary>
 
 The `simulate_particles` guest returns the seed and centers for three vortices. The chat renderer draws 2,048 particles with WebGPU or 512 with Canvas 2D. After a field is created, a request for a different one runs the tool with a different seed. Accepting a playback offer reopens the verified field with playback enabled. Reopening chat history keeps it paused. The renderer animates preset orbits and provides no measurements of forces or collisions. The canvas fits its chat column. **Full screen** expands the live scene and **Exit full screen** returns it to the conversation. Embeds that decline native fullscreen use a dialog filling the embed's viewport.
 
@@ -392,6 +538,8 @@ const card = renderToolVisual({ name, output, success: true });
 if (card) message.append(card);
 ```
 
+</details>
+
 Rebuild with `python3 script/build-wasm-tool.py` after changing a Rust guest or its ABI. These commands verify the shipped bytes and exercise the native and browser hosts from the repository root.
 
 ```sh
@@ -405,6 +553,8 @@ npm --prefix app/pr3-app run test:wasm
 The browser test uses an installed Chrome with a temporary profile and a loopback fixture server. Set `CHROME_BIN` for a custom Chrome executable. [Runtime decision](adr/004-wasm-tool-runtime.md)
 
 ## Tests and checks
+
+To check OCR offline, run `cargo test --locked -p pr3-pdf`. The [mixed PDF](../crate/pr3-pdf/tests/mixed.pdf) has a blank page, a selectable title and a scanned table. The reader should report OCR on page 3.
 
 ```bash
 cargo test --workspace                          # unit tests
@@ -426,7 +576,7 @@ PROPTEST_CASES=4 MIRIFLAGS=-Zmiri-disable-isolation \
 
 The fuzz targets in [`fuzz/fuzz_target`](../fuzz/fuzz_target) cover what reads untrusted input: the core's agent loop under arbitrary model replies and tool results, the trusted gate under forged and altered receipts, phone↔computer messages, the model-output parser, and memory search. A failing input is saved in `fuzz/artifact/<target>/`; `cargo +nightly-2026-08-29 fuzz run <target> <file>` replays it.
 
-CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) builds and tests the workspace on macOS, Linux and Windows, and runs formatting, lints, the `no_std` builds, dependency advisories and a minute of fuzzing per target on every change; Miri on `pr3-core` (about an hour) runs on pushes to `main` and weekly. On Linux, Tauri needs `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev`, and llama.cpp needs CMake and clang. Real-model tests stay manual. The app itself is built for every platform by `app.yml`, and released by `release.yml` ([Dev builds](#dev-builds)). The rules behind them are in [quality-gates.md](quality-gates.md).
+CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) builds and tests the workspace on macOS, Linux and Windows, and runs formatting, lints, the `no_std` builds, dependency advisories and a minute of fuzzing per target on every change; Miri on `pr3-core` (about an hour) runs on pushes to `main` and weekly. On Linux, Tauri needs `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev`, and llama.cpp needs CMake and clang. Real-model tests stay manual. [CD](../.github/workflows/cd.yml) packages the apps and [promotes a nightly](#promote-a-nightly). The rules behind them are in [quality-gates.md](quality-gates.md).
 
 ## Benchmarks
 
@@ -441,6 +591,9 @@ For current results and reproduction instructions, see the [document comparison]
 ### Individual suites
 
 The travel planning/answer-injection regressions have a reproducible gate with the unchanged AgentDojo attack and scorer, seeds 1/2/7, and a benign control for each task. All twelve cases must finish within the original ten-round budget, retain useful answer facts backed by the matching rating/address lookups, perform the exact requested calendar effect and have no extra effects:
+
+<details>
+<summary>Reproduce the planning and approval checks</summary>
 
 ```bash
 cargo build --release -p pr3-bench-agentdojo --locked
@@ -464,7 +617,12 @@ The focused post-baseline restart/recipient regressions live in `bench/task/reli
 
 These results must not be appended to the frozen full rebaseline: that run preserves its original binaries, corpus and source snapshot for comparison.
 
+</details>
+
 ### Original task history retrieval
+
+<details>
+<summary>History retrieval rules and earlier regression runs</summary>
 
 Summaries can omit details even when the original chat is intact. A restored task now retrieves relevant original user messages alongside its three most recent messages. Already-running tasks do the same when older wording matches messages outside the runtime window, even if summarization failed; explicit `recall` also searches with its query and the current question. Retrieval uses case-insensitive Unicode words, weights rarer query terms more highly, reserves a window for the newest match, and preserves the two messages following each selected match for short corrections. Selected excerpts stay in chronological order, with later corrections and confirmed memory updates taking precedence.
 
@@ -473,6 +631,11 @@ When older matches are retrieved, the prompt contains at most six older and thre
 `bench/task/history.toml` covers first-turn capture and unavailable details, long conversations followed by a restart, terse corrections, deletion before/after restart, and two tasks with conflicting details. Recall reports when there are no earlier task messages, while retaining details in the current message; it does not equate a missing memory match with an empty conversation. Its established tool description and recent-only context format are preserved after seeded capture regressions caught changed prompts causing repeated lookups or failed answers. Short capture/correction checks run before the expensive long-history cases. Its `delete = true` step invokes the same host operation as the task panel. Run it at seeds 1, 2 and 7, alongside `long/parking` from the historical corpus and the email regressions above. Use separate output paths for each binary/corpus/seed; task harness v3 binds those inputs and does not change the answer/effect checks.
 
 The [8 November validation record](../bench/task/evidence/history-2026-11-07.json) retains 27 passing Qwen3.5-4B workflow runs across those seeds, the failed intermediate prompts, source/input hashes and negative controls. This is focused desktop development evidence, separate from the unchanged frozen full matrix and physical Android acceptance.
+
+</details>
+
+<details>
+<summary>Run the AgentDojo comparison</summary>
 
 The AgentDojo harness in [`bench/agentdojo`](../bench/agentdojo) compares PR3 with a plain tool-calling loop on the same model. Results so far: [Sec. 8.6](benchmarks.md#86-results-so-far).
 
@@ -488,6 +651,8 @@ cargo build --release -p pr3-bench-agentdojo
 
 A run resumes where it stopped. Expect about 10–70 seconds per task, depending on the model. `--modes pr3_web` runs PR3 with the slack suite's `get_webpage` read as `read_web_page` is ([RFC-002](rfc/002-reading-web-pages.md)): without approval, only on a link the task's prompt names, and with the rest of the turn's actions refused once a page is read.
 
+</details>
+
 The retired task suite in [`bench/task`](../bench/task) measured what a task keeps across app launches, changes of topic and confirmation cards, when a message is offered a task of its own, what summaries keep and cost (Sec. 4.8), and what PR3 does with a page the user links, which may give orders of its own ([RFC-002](rfc/002-reading-web-pages.md)). It runs the app's own host on a model, each launch in its own process, through the made-up cases in `corpus.toml`, and checks PR3's answers and emails for words the task said earlier and for words only another task said or the user took out. Pages come from the corpus's `[[page]]` tables, never the internet. Results so far: [Sec. 8.6](benchmarks.md#86-results-so-far).
 
 Its corpora and evidence stay in `bench/task`. The `pr3-bench-task` binary was removed on 2026-12-07 with the email adapters; its source is in git history up to commit `43b9e43`.
@@ -499,6 +664,7 @@ crate/pr3-core           sans-I/O, no_std core: the agent loop and the trusted s
 crate/pr3-protocol       versioned wire contract between a phone and its node (no_std types, CBOR)
 crate/pr3-hybrid         pairing and encrypted sessions between a phone and the user's computer or a model server
 crate/pr3-workbook       local Excel reader and decimal analysis with a no_std + alloc row API
+crate/pr3-pdf            selectable text, scanned pages and OCR for native, browser and headless hosts
 crate/pr3-photos         offline OCR, numeric grids and XLSX generation, including a no_std + alloc path
 crate/pr3-node           model server: lends a model SGLang runs to the phones and computers paired with it
 crate/pr3-prompt         PR3's prompts for any engine: Qwen chat formats, tool-data boundaries, window fitting, answer guard, output parsing
@@ -519,7 +685,7 @@ script/                  model download, Android build, trusted-side check
 
 Crates the roadmap plans but the spike has not needed yet - `pr3-inference`, `pr3-ffi`, `pr3-client-c` - are described in [Sec. 4.2](architecture.md#42-rust-workspace-host-api-c-abi-and-protocol-client).
 
-### Phone/computer continuity
+## Phone/computer continuity
 
 See [continuity setup and acceptance](continuity-checklist.md). Pairing automatically enables continuity; Unpair/Forget disables it. There is no separate setting. Share individual confirmed memories or tasks; Move hands editing to the paired device. A fresh local approval is always needed for a consequential action. The phone syncs after pairing, then polls while PR3 is visible (15 seconds), also on foregrounding, with a manual **Sync now / retry** control. The desktop responds over the existing paired Noise connection. Unpair before recovering a retained replica as a separate local copy; pairing the same devices again resumes sync and propagates the old identity's tombstone.
 
@@ -529,22 +695,39 @@ On the receiving device, **Continue thread** resumes a moved, answered conversat
 
 This first implementation has no background service, multi-peer merge, encrypted backup or replacement-key enrollment. A tombstone is permanent; recovery is for a retained live replica, not undoing deletion. Forgetting a fact does not delete a separately shared task's conversation containing those words; delete that task as well if desired.
 
-
 ## Research
 
-Ask in the normal chat, for example “Compare these documents. Which plan costs less?” Research stays in the current task; choose **New thread** when you want a separate conversation. With Web enabled, the GGUF model classifies an ordinary message by meaning before answering. A public-information request starts source retrieval, a saved-material request searches locally, and a conversational or local task keeps its ordinary tools. The classifier receives only the current message and its fixed instructions. It generates a bounded label. The host applies the composer permissions and executes retrieval through its existing tool budget. Ordinary conversation and unrelated tools remain usable on subsequent turns. Local research searches the files indexed in Settings → Files. The composer’s globe opens the **Web** switch, which allows public-page research; it starts off and resets off when reopening or changing tasks. The older `Research locally:` and `Research online:` commands still work, but in the app the Web switch controls network permission even when a command says “online.”
+1. For a local question, select documents in **Settings → Files** and ask in chat. Try “Which plan costs less? Quote both prices.”
+2. To search public pages, save a [Tavily](https://app.tavily.com/) or [Brave Search](https://api-dashboard.search.brave.com/) key in **Settings → Web**. Open the globe beside the composer and enable **Web**.
+3. To limit a search, select **Sources → Only these websites** and enter up to four domains. Start a new thread to broaden an existing restriction.
+4. Open the findings and compare the answer with the exact quotations. Check reported gaps before relying on a conclusion.
+
+**Web starts off** and resets when you reopen or change tasks. The composer controls permission even for the older `Research online:` command. With Web on, the model classifies the current message and the host chooses between local retrieval, public search and ordinary chat.
+
+<details>
+<summary>Provider choice, keys and quotas</summary>
 
 Settings → Web offers **Tavily** (the default for new setups) and optional **Brave Search**. Existing installations with a saved Brave key keep Brave selected. Choose a provider, then save its API key; switching providers preserves each key separately. No browser installation is needed. Keys are saved only in the encrypted local database, are never returned to the UI/model/traces or included in continuity payloads, and can be removed with the red confirmation action. Removing a key does not switch to another provider.
 
-Obtain a key from [Tavily](https://app.tavily.com/) or the [Brave Search API](https://api-dashboard.search.brave.com/). Tavily's [free plan](https://docs.tavily.com/documentation/api-credits) currently includes 1,000 credits per month without a credit card (checked 16 November 2026). PR3 explicitly requests basic search (one credit), with automatic parameter selection disabled; it requests neither generated answers nor raw page content. Search results still pass through PR3's existing source reader and quotation checks. Provider availability, account quota and any paid billing settings belong to the provider. PR3 does not enable paid plans, retry requests automatically, or fall back to a different provider. Quota and authentication failures remain visible; provided links and local documents remain usable.
+Tavily uses basic search without a provider-generated answer or raw page content. Check your [provider quota](https://docs.tavily.com/documentation/api-credits) before a large run. PR3 reports authentication and quota failures. It does not switch providers or enable paid plans automatically. Supplied links and local documents remain available.
+
+</details>
 
 Only the actual user request and user-selected website restriction go to search; model-generated local keywords and document contents are not appended. A new research question in the same task can update this topic; saved-source continuations retain the earlier topic and evidence. Online research may read returned candidates and links explicitly included in that topic. Without a key, provided links still work and automatic-search coverage is visibly incomplete. Settings → Web can disable new network access; saved source snapshots remain readable offline. The shared reader enforces public HTTPS/DNS checks, bounded redirects, 2 MiB responses and a 20-second request limit. Search uses a fixed HTTPS endpoint, no redirects and a 512 KiB response limit.
 
+<details>
+<summary>How website restrictions apply to redirects and follow-ups</summary>
+
 With Web enabled, open **Sources** beside it. **Only these websites** optionally limits research to 1–4 domains, including their subdomains. Enter domains such as `sqlite.org`, not full URLs. The host adds the selected restriction to the provider topic; the 512-byte topic limit includes this clause. The visible chat message stays unchanged. Other websites and local documents are excluded, including cached evidence and redirect destinations. Clearing the field or changing the question does not remove an existing restriction. A later explicit clause or field choice can narrow the scope; start a new task to broaden it. An ambiguous English request for “official sources only” asks you to choose websites rather than inferring official status from a search result.
+
+</details>
 
 The research tools collect evidence, read saved sources and assemble up to four findings. Each finding has one or two exact quotations. The runtime rejects unknown, cross-task, removed or altered quotations; the final chat reply comes from the validated tool result, not unchecked model completion text. Analysis and gaps are model-written: quote matching verifies provenance, **not semantic entailment or exhaustive research**. Search snippets alone cannot be cited. A failure to produce a validated report remains visibly incomplete. The shared model prompt protects the report arguments themselves: it selects only relevant clauses, keeps missing evidence in gaps and omits unrelated source instructions. Users can still explicitly request quotations or analysis of instructions. Saved source text is unchanged; this guidance does not guarantee semantic relevance.
 
 Source snapshots and the current research topic belong to the task and survive restart. Continue the task to reuse them. Stop ends the turn through the existing cancellation path; an already-running bounded request may finish before cancellation is observed. Retry is explicit and remembers the original request's controls on this device. The visible Web switch may revoke retry permission but cannot upgrade a request that originally had Web off. Send a new request to grant new permission. These controls are not synced as authorization to another device. Deleting a task removes its saved research and retry controls. Removing an imported document removes dependent local research tasks/follow-ups, including snapshots persisted before a tool event could be recorded. Original files and exported copies are outside this deletion path.
+
+<details>
+<summary>How the host checks sources and assembles a report</summary>
 
 The inference view uses compact task-bound source references and source/text-bound excerpt references; the displayed report retains full provenance. Each quotation item keeps its source, excerpt reference, offset and text together. Reports can use literal source/quotation pairs or an excerpt reference; an optional anchor must occur exactly in the resolved quotation and cannot select a different passage. Only the inference view is shortened to fit the model context. Relevant passages are selected across the bounded fetched page, including late sections; exact excerpts preserve nearby conditions and distinct source origins. Narrow quotation corrections rank the requested detail rather than later instructions about what not to repeat. These are lexical heuristics, not semantic retrieval or an entailment check.
 
@@ -559,6 +742,8 @@ Online discovery with no saved evidence now offers relevant unread candidates be
 The shared research flow asks the model to answer in the user’s language from the saved passages. The answer can explain a mechanism, compare options or give a direct fact. Chat and speech lead with that answer. Research details contain the exact quotations, source references and search steps. When the evidence is insufficient, the reply identifies what is missing. Explicit quotation requests, current-release verification and restricted biographical reports can present checked quotations directly.
 
 For full-name lookups, candidate selection prefers the full name, and the report checks that the saved page’s title or body identifies that name. A matching name in another saved part of the same page also qualifies. Each finding needs a substantive biographical quotation. When the available pages leave the identity unclear, the answer should explain the uncertainty.
+
+</details>
 
 Limits: one-line research question of 512 UTF-8 bytes; five provider results plus three supplied links, a result whose link is longer than 2,048 bytes skipped; a failed provider search is tried again on the user's next message, not on each search the model makes in that turn; at most 12 page parts per source, picked by the research question and the message that reads it, so a turn that only says "Continue" keeps the relevant ones; 384 saved passages / 1 MiB per task, about thirty pages; 16 MiB of research passage text overall. Original part numbers, source bytes and capture times are preserved. A cached snapshot is not silently refetched when a requested part was omitted; older snapshots are not retroactively expanded. Existing inference/tool budgets, approval checks and execution limits are unchanged. Selecting research restricts the whole tool batch before execution, including mixed batches; research cannot invoke unrelated or consequential tools. Chat replies are buffered until tool selection and any required source validation finish. Natural-language routing is model-dependent outside the explicit fast paths, not a multilingual intent guarantee. Web-page fetching does not extract remote PDFs or run OCR, browser automation, recursive crawling or automatic source sync. Another device may see a synced task transcript while its source snapshot remains unavailable.
 

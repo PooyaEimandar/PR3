@@ -6,7 +6,7 @@ Part of the [PR3 documentation](README.md). Section numbers are stable; code com
 
 PR3 pins its Rust toolchain and dependency lockfile. Desktop workspace tests run on macOS, Windows and Linux. The macOS job checks formatting, Clippy, the trusted-side dependency boundary and the configured embedded and WebAssembly `no_std` targets. Other jobs run TypeScript and native workflow tests, benchmark-harness tests, Cargo audit, Miri, fuzzing and the Verus proofs. The native inference dependency builds from source. [CI workflow](../.github/workflows/ci.yml) · [Binding decision](adr/003-llamacpp-binding.md)
 
-The app workflow packages the Android arm64 APK, iOS simulator app and macOS, Windows and Linux desktop apps. A separate job signs the development APK. Builds from `main` receive attestations and are kept for seven days. The release workflow publishes versioned artifacts. [App workflow](../.github/workflows/app.yml) · [Release workflow](../.github/workflows/release.yml)
+[CD](../.github/workflows/cd.yml) packages Android, the iOS simulator, macOS, Windows, Linux and the browser app. A separate job signs Android. Every push to `main` builds a WASM nightly. [Promotion](development.md#promote-a-nightly) requires a successful main build, CI on its exact commit, attested checksums and an upgradeable version. Releases reuse those files.
 
 **Verus proofs.** [`script/verus.sh`](../script/verus.sh) proves the rules where one mistake is serious, in the same files PR3 runs. A test covers the inputs it tries; a proof covers every input.
 

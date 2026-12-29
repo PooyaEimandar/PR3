@@ -1,5 +1,5 @@
 # Proves PR3's rules with Verus (docs Sec. 12, script/verus.sh). ci.yml runs it on every
-# change, and release.yml before a release gets its tag. PR3 is built without Verus.
+# change. CD requires successful CI on the selected nightly's exact commit.
 name: Verus
 
 on:

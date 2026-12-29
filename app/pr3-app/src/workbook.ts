@@ -1,6 +1,7 @@
 // Shared by native and browser hosts. Spreadsheet text is untrusted data.
 // Render directly in the log. Never send workbook turns to chat, search or sync.
 import type { Edit, Exchange, Question, WorkbookAnswer } from "./attachment-types.ts";
+import { markdown } from "./markdown.ts";
 export type { WorkbookAnswer } from "./attachment-types.ts";
 
 type Adapter = {
@@ -197,7 +198,11 @@ function workbookSession(file: File, adapter: Adapter, chips: HTMLElement, remov
       const generic = answer.title === "Workbook question" || answer.title === "Check the question";
       const title = prose && generic ? "Workbook answer" : answer.title;
       report.append(el("h3", title));
-      if (prose) report.append(el("p", prose, "workbook-reply"));
+      if (prose) {
+        const reply = el("div", "", "workbook-reply");
+        reply.append(markdown(prose));
+        report.append(reply);
+      }
       if (!prose || !generic) report.append(el("p", answer.summary, answer.summary.length > 70 ? "workbook-description" : "workbook-result"));
       if (answer.edits?.length || answer.unchanged?.length) {
         if (!/\.xlsx$/i.test(file.name)) {
