@@ -77,17 +77,19 @@
     </div>
   </section>
   <main id="log" role="log" aria-label="Conversation" aria-live="polite"></main>
-  <aside id="model-note" class="notice" aria-labelledby="model-title" hidden>
-    <div><strong id="model-title">Model status</strong>
-      <p><span id="model-state" role="status">Checking for a saved model…</span>
-        <button id="open-models" type="button" aria-controls="models" aria-expanded="false">Open Models</button></p></div>
-    <button id="model-close" type="button" class="quiet notice-close" aria-label="Close model status" title="Close">×</button>
-  </aside>
-  <aside id="privacy-note" class="notice" aria-labelledby="privacy-title" hidden>
-    <div><strong id="privacy-title">Privacy note</strong>
-      <p>Clearing or reloading this tab erases chat and tool history.</p></div>
-    <button id="privacy-close" type="button" class="quiet notice-close" aria-label="Close privacy note" title="Close">×</button>
-  </aside>
+  <div class="notices">
+    <aside id="model-note" class="notice" aria-labelledby="model-title" hidden>
+      <div><strong id="model-title">Model status</strong>
+        <p><span id="model-state" role="status">Checking for a saved model…</span>
+          <button id="open-models" type="button" aria-controls="models" aria-expanded="false">Open Models</button></p></div>
+      <button id="model-close" type="button" class="quiet notice-close" aria-label="Close model status" title="Close">×</button>
+    </aside>
+    <aside id="privacy-note" class="notice" aria-labelledby="privacy-title" hidden>
+      <div><strong id="privacy-title">Privacy note</strong>
+        <p>Clearing or reloading this tab erases chat and tool history.</p></div>
+      <button id="privacy-close" type="button" class="quiet notice-close" aria-label="Close privacy note" title="Close">×</button>
+    </aside>
+  </div>
   <form id="composer" autocomplete="off">
     <div id="status" class="meta" role="status">Starting PR3…</div>
     <div id="pdf-attachment" class="file-chips"></div>

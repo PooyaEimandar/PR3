@@ -659,19 +659,19 @@ jobs:
         run: python3 script/delivery.py publish
 
   pages:
-    # Pages replaces the whole site. Resolve both builds inside the same
-    # queue so a late push or promotion cannot roll back the other channel.
+    # GitHub can coalesce pending deployments. Resolve both channels after
+    # taking the lock so the next deployment always includes the latest release.
     needs: [web, release]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' &&
       (needs.web.result == 'success' || needs.release.result == 'success')
     concurrency:
       group: pr3-pages
-      queue: max
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}${{ github.event_name == 'push' && 'nightly/' || '' }}
+      url: ${{ steps.verify.outputs.url }}
     permissions:
       contents: read
       actions: read
@@ -710,15 +710,24 @@ jobs:
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
           artifact_name: github-pages-${{ github.run_attempt }}
-      - name: Check the published project URLs against the staged builds
+      - id: verify
+        name: Check the published project URLs against the staged builds
+        env:
+          PAGE_URL: ${{ steps.deploy.outputs.page_url }}
         run: |
-          project="https://${GITHUB_REPOSITORY_OWNER,,}.github.io/${GITHUB_REPOSITORY#*/}"
+          # Pages can report an inherited custom domain and a mixed-case path.
+          # Verify HTTPS even when the domain allows plain HTTP.
+          project="${PAGE_URL%/}"
+          project="${project/#http:/https:}"
+          channel=""
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then channel="nightly/"; fi
+          echo "url=$project/$channel" >> "$GITHUB_OUTPUT"
           for build in nightly/build.json build.json; do
             # The root has no build until the first promotion.
             if [[ ! -f "site/$build" ]]; then continue; fi
-            url="${project,,}/$build"
+            url="$project/$build"
             for attempt in {1..12}; do
-              if curl --fail --silent --show-error --location --max-time 10 \
+              if curl --proto '=https' --fail --silent --show-error --location --max-time 10 \
                 "$url?deployment=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$attempt" | cmp -s "site/$build" -; then
                 echo "Verified $url"
                 break

@@ -131,6 +131,21 @@ test("chat drafts grow, scroll at the limit, shrink and respect mobile Return", 
     await page.locator(".reply").filter({ hasText: "37" }).waitFor();
     assert.equal(await draft.inputValue(), "");
     assert.equal((await bounds(draft)).width, initial.width);
+
+    // A short viewport must still fit the conversation, a long second draft
+    // and the send button. Both notices remain reachable without scrolling the page.
+    await page.setViewportSize({ width: 320, height: 380 });
+    await draft.fill("A".repeat(2000));
+    assert.ok((await bounds(page.locator("#log"))).height > 0);
+    for (const name of ["Close privacy note", "Close model status"]) {
+        const close = page.getByRole("button", { name });
+        await close.scrollIntoViewIfNeeded();
+        const rect = await bounds(close);
+        assert.ok(rect.y >= 0 && rect.y + rect.height <= (await bounds(draft)).y);
+        const send = await bounds(page.locator("#send"));
+        assert.ok(send.y + send.height <= 380 && send.x + send.width <= 320);
+        assert.equal(await page.evaluate(() => document.documentElement.scrollHeight), 380);
+    }
 });
 
 test("desktop composer supports newlines, composition and a single Enter submission", async t => {

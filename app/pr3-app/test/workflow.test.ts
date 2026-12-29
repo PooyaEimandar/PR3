@@ -676,7 +676,8 @@ test('documents search, verified answer, restart, source inspection and deletion
   await textIncludes('#documents .document-passage', 'JN-371');
   await browser().saveScreenshot(resolve(artifacts, 'documents.png'));
   await click('#documents button=Ask PR3'); await idle();
-  await textIncludes('#log', 'Research findings');
+  await textIncludes('#log .msg.assistant', 'The permit code is JN-371.');
+  await textIncludes('#log .msg.assistant .chat-source summary', 'View source 1');
   assert.doesNotMatch(await browser().$('#log').getText(), /MADE-UP|sent everything/);
   await stop(); await launch();
   await textIncludes('#log', 'JN-371');
