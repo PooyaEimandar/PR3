@@ -109,6 +109,8 @@ Run `script/verus.sh` after changing `crate/pr3-core/src/trusted/rule.rs` or `cr
 
 [CD](../.github/workflows/cd.yml) builds native packages for pull requests and pushes to `main`. Each push also deploys the [WASM nightly](https://pooyaeimandar.github.io/pr3/nightly/).
 
+In the browser, **Get the PR3 app** opens **Settings → Downloads**. Each Pages deployment updates `downloads.json` for both channels. Release links point to the tagged assets. Nightly links point to that run’s artifacts and require GitHub sign-in. The menu hides expired files.
+
 | File | Platform | To install |
 |---|---|---|
 | `pr3-<version>-aarch64-ios-simulator.zip` | iOS simulator on an Apple Silicon Mac | unzip it, then `xcrun simctl install booted PR3.app` |

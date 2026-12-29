@@ -194,7 +194,7 @@ test("a real browser runs the core, calculator, approval preview and turn traces
     assert.equal(await page.locator("#log").textContent(), "");
 });
 
-test("the privacy notice sits above the composer and stays dismissed on reload", async t => {
+test("notices show apps, models and privacy in order above the composer and remember dismissal", async t => {
     const page = await open(t);
     const note = page.getByRole("complementary", { name: "Privacy note" });
     assert.equal(await note.locator("p").textContent(), "Clearing or reloading this tab erases chat and tool history.");
@@ -202,7 +202,9 @@ test("the privacy notice sits above the composer and stays dismissed on reload",
         await page.setViewportSize({ width, height });
         const banner = await bounds(note);
         const model = await bounds(page.locator("#model-note"));
+        const apps = await bounds(page.locator("#downloads-note"));
         const composer = await bounds(page.locator("#composer"));
+        assert.ok(apps.y + apps.height <= model.y && apps.x === model.x && apps.width === model.width);
         assert.ok(model.y + model.height <= banner.y && model.x === banner.x && model.width === banner.width);
         assert.ok(banner.y + banner.height <= composer.y && composer.y + composer.height <= height);
         assert.ok(banner.y > height / 2 && banner.x >= 0 && banner.x + banner.width <= width);
@@ -219,6 +221,67 @@ test("the privacy notice sits above the composer and stays dismissed on reload",
     await page.reload();
     await page.getByText("Ready", { exact: true }).waitFor();
     assert.equal(await page.locator("html").getAttribute("data-palette"), "white");
+});
+
+test("Downloads opens from the notice and Settings and follows each deployment", async t => {
+    const page = await open(t);
+    const repo = "https://github.com/PooyaEimandar/PR3";
+    const nightly = repo + "/actions/runs/42/artifacts/";
+    const version = "2026.01.01.00005";
+    const release = repo + `/releases/download/v${version}/pr3-${version}-x86_64.exe`;
+    const expires = new Date(Date.now() + 86400000).toISOString();
+    const files = ["android", "macos", "windows", "appimage", "deb", "ios-simulator"].map((platform, i) =>
+        ({ platform, url: nightly + (i + 1), size: 25000000, expires }));
+    let updated = false;
+    await page.route("**/embed/downloads.json", route => route.fulfill({ json: updated
+        ? { channel: "release", version, packages: [{ platform: "windows", url: release, size: 30000000 }] }
+        : { channel: "nightly", version, packages: [...files,
+            { platform: "android", url: nightly + "7", size: 10000000, expires: "2000-01-01" },
+            { platform: "windows", url: "https://example.org/test.exe", size: 10000000, expires },
+            { platform: "windows", url: release, size: 10000000, expires }] } }));
+
+    const note = page.getByRole("complementary", { name: "Get the PR3 app" });
+    const shortcut = note.getByRole("button", { name: "Get the PR3 app", exact: true });
+    assert.equal(await note.getByRole("button").count(), 2);
+    const links = page.locator("#download-list a");
+    await shortcut.click();
+    await links.last().waitFor();
+    assert.match(await page.locator("#downloads-status").innerText(), /Nightly .*GitHub sign-in required.*expire/s);
+    assert.deepEqual(await links.evaluateAll(rows => rows.map(row => row.getAttribute("href"))), files.map(file => file.url));
+    assert.match(await page.locator("#download-list").innerText(),
+        /Android.*APK.*25 MB.*macOS.*DMG.*Windows.*EXE.*Linux.*AppImage.*Linux.*DEB.*iOS Simulator.*Apple silicon Mac/s);
+    assert.equal(await links.first().getAttribute("rel"), "noopener noreferrer");
+    assert.equal(await links.first().getAttribute("target"), "_blank");
+    await page.keyboard.press("Escape");
+    assert.ok(await shortcut.evaluate(el => el === document.activeElement));
+    await note.getByRole("button", { name: "Close downloads notice" }).click();
+    assert.ok(await page.locator("#settings").isHidden());
+    await page.reload();
+    await page.getByText("Ready", { exact: true }).waitFor();
+    assert.ok(await note.isHidden());
+    assert.ok(await page.locator("#privacy-note").isVisible());
+    updated = true;
+    await page.locator("#settings-button").click();
+    await page.locator("[data-tab=downloads]").click();
+    await links.waitFor();
+    assert.equal(await links.getAttribute("href"), release);
+    assert.equal(await page.locator("#downloads-status").innerText(), "Release " + version);
+    await page.locator("#settings-back").click();
+    assert.ok(await page.locator("[data-tab=downloads]").evaluate(el => el === document.activeElement));
+});
+
+test("Downloads offers GitHub links when the catalog is empty or offline", async t => {
+    const page = await open(t);
+    let offline = false;
+    await page.route("**/downloads.json", route => offline ? route.abort() : route.fulfill({ json: { packages: [] } }));
+    for (offline of [false, true]) {
+        await page.locator("#open-downloads").click();
+        await page.locator("#download-fallback").waitFor();
+        assert.equal(await page.locator("#download-list a").count(), 0);
+        assert.equal(await page.locator("#download-fallback a").count(), 2);
+        assert.match(await page.locator("#downloads-status").innerText(), offline ? /Couldn’t load/ : /No downloads/);
+        await page.keyboard.press("Escape");
+    }
 });
 
 test("model status opens Models directly and dismisses independently of privacy", async t => {

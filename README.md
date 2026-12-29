@@ -37,6 +37,8 @@ Web search starts off. To look up current information, [configure a provider](do
 
 **Run in your browser** · [Release](https://pooyaeimandar.github.io/pr3/) · [Nightly](https://pooyaeimandar.github.io/pr3/nightly/) · [Browser setup](doc/development.md#browser-workspace)
 
+Open **Settings → Downloads** in the browser to get the apps for that release or nightly.
+
 - **[GitHub Releases](https://github.com/PooyaEimandar/PR3/releases)** · Expand **Assets**. For Android ARM64, choose `pr3-<version>-aarch64.apk`. See [installation instructions](doc/development.md#dev-builds) for macOS, Windows, Linux and the iOS simulator.
 - **[Nightly packages](https://github.com/PooyaEimandar/PR3/actions/workflows/cd.yml?query=branch%3Amain+event%3Apush)** · Sign in to GitHub, open a successful `main` run from the last seven days and choose **Artifacts**.
 

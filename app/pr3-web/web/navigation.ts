@@ -1,12 +1,14 @@
 import { byId } from "./elements.ts";
+import { showDownloads } from "./downloads.ts";
 import { renderLicences } from "./licences.ts";
 renderLicences(byId("licences"), "browser");
+byId("downloads").addEventListener("pane-open", showDownloads);
 const settings = byId("settings");
 const history = byId("tasks");
 const log = byId("log");
 const messageSources = byId("message-sources", HTMLDetailsElement);
 const settingsTrigger = byId("settings-button");
-const modelsTrigger = byId("open-models");
+const shortcuts = [byId("open-downloads"), byId("open-models")];
 let settingsOpener = settingsTrigger;
 
 function settingsPane(name?: string) {
@@ -15,20 +17,23 @@ function settingsPane(name?: string) {
     byId("settings-back").hidden = !name;
     byId("settings-heading").hidden = Boolean(name);
     settings.classList.toggle("detail", Boolean(name));
-    modelsTrigger.setAttribute("aria-expanded", String(name === "models"));
+    for (const shortcut of shortcuts) {
+        shortcut.setAttribute("aria-expanded", String(name === shortcut.getAttribute("aria-controls")));
+    }
     if (name) byId(name).dispatchEvent(new Event("pane-open"));
 }
 
 function closeSettings(restoreFocus = true) {
     settings.hidden = true;
     settingsTrigger.setAttribute("aria-expanded", "false");
-    modelsTrigger.setAttribute("aria-expanded", "false");
+    for (const shortcut of shortcuts) shortcut.setAttribute("aria-expanded", "false");
     if (restoreFocus) (settingsOpener.getClientRects().length ? settingsOpener : settingsTrigger).focus();
 }
 
-function openSettings(pane?: "models") {
+function openSettings(shortcut?: HTMLElement) {
     messageSources.open = false;
-    settingsOpener = pane ? modelsTrigger : settingsTrigger;
+    settingsOpener = shortcut ?? settingsTrigger;
+    const pane = shortcut?.getAttribute("aria-controls") ?? undefined;
     settings.hidden = false;
     settingsPane(pane);
     settingsTrigger.setAttribute("aria-expanded", "true");
@@ -36,7 +41,7 @@ function openSettings(pane?: "models") {
     else settings.querySelector<HTMLElement>("[data-tab]")?.focus();
 }
 
-modelsTrigger.onclick = () => openSettings("models");
+for (const shortcut of shortcuts) shortcut.onclick = () => openSettings(shortcut);
 settingsTrigger.onclick = () => {
     if (settings.hidden) openSettings();
     else closeSettings();
@@ -94,7 +99,7 @@ byId("tasks-button").onclick = () => {
 document.addEventListener("click", ({ target }) => {
     if (!(target instanceof Node)) return;
     if (!settings.hidden && !settings.contains(target) && !settingsTrigger.contains(target)
-        && !modelsTrigger.contains(target)) closeSettings(false);
+        && !shortcuts.some(shortcut => shortcut.contains(target))) closeSettings(false);
     if (messageSources.open && !messageSources.contains(target)) messageSources.open = false;
 });
 document.addEventListener("keydown", event => {
@@ -122,7 +127,7 @@ for (const radio of themes) radio.onchange = () => {
     try { localStorage.setItem("pr3.theme", radio.value); } catch { /* This page still uses the choice. */ }
 };
 
-function setupNotice(name: "privacy" | "model") {
+function setupNotice(name: "privacy" | "model" | "downloads") {
     const panel = byId(name + "-note");
     const key = "pr3." + name + "Dismissed";
     try { panel.hidden = sessionStorage.getItem(key) === "1"; }
@@ -136,8 +141,9 @@ function setupNotice(name: "privacy" | "model") {
     };
 }
 
-setupNotice("privacy");
+setupNotice("downloads");
 setupNotice("model");
+setupNotice("privacy");
 
 export function updateModelNotice(name: string | null, loading = false) {
     byId("model-state").textContent = loading ? `Loading ${name}…`

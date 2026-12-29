@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -41,6 +41,10 @@ if (check) process.exit(0);
 execFileSync(process.execPath, ["../../crate/pr3-tool/package-tools.mts"], { stdio: "inherit" });
 
 mkdirSync("dist/core", { recursive: true });
+// Pages supplies the matching downloads at deploy time. Local builds can
+// preview the same catalog without contacting GitHub during the build.
+if (existsSync(".build/downloads.json")) cpSync(".build/downloads.json", "dist/downloads.json");
+else writeFileSync("dist/downloads.json", '{"packages":[]}\n');
 for (const file of ["pr3_web.js", "pr3_web_bg.wasm"]) cpSync(".build/core/" + file, "dist/core/" + file);
 for (const variant of ["ocr", "simd"]) {
     for (const file of ["pr3_web_ocr.js", "pr3_web_ocr_bg.wasm"]) {

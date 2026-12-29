@@ -534,8 +534,10 @@ jobs:
           npm run build
           npm test
       - id: dist
+        env:
+          VERSION: ${{ needs.meta.outputs.name }}
         run: |
-          printf '{"run_id":"%s","sha":"%s"}\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" > app/pr3-web/dist/build.json
+          printf '{"run_id":"%s","sha":"%s","version":"%s"}\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" "$VERSION" > app/pr3-web/dist/build.json
           tar -C app/pr3-web/dist -czf pr3-web.tar.gz .
           echo "digests=$(sha256sum pr3-web.tar.gz)" >> "$GITHUB_OUTPUT"
           echo "Nightly run ID: \`$GITHUB_RUN_ID\` ($GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
@@ -661,7 +663,8 @@ jobs:
   pages:
     # GitHub can coalesce pending deployments. Resolve both channels after
     # taking the lock so the next deployment always includes the latest release.
-    needs: [web, release]
+    # Wait for the native jobs before collecting download links for this run.
+    needs: [web, release, attest]
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' &&
       (needs.web.result == 'success' || needs.release.result == 'success')
@@ -722,7 +725,7 @@ jobs:
           channel=""
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then channel="nightly/"; fi
           echo "url=$project/$channel" >> "$GITHUB_OUTPUT"
-          for build in nightly/build.json build.json; do
+          for build in nightly/build.json nightly/downloads.json build.json downloads.json; do
             # The root has no build until the first promotion.
             if [[ ! -f "site/$build" ]]; then continue; fi
             url="$project/$build"

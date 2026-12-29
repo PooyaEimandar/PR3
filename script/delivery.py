@@ -12,6 +12,14 @@ import tarfile
 import version
 
 WEB = "pr3-web.tar.gz"
+PACKAGES = {
+    "android": "aarch64.apk",
+    "macos": "aarch64.dmg",
+    "windows": "x86_64.exe",
+    "appimage": "x86_64.AppImage",
+    "deb": "x86_64.deb",
+    "ios-simulator": "aarch64-ios-simulator.zip",
+}
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 API = f"repos/{REPO}"
 
@@ -78,9 +86,7 @@ def verify(path, files):
 def publish():
     sha, tag, nightly = (os.environ[key] for key in ("SOURCE", "TAG", "NIGHTLY"))
     name = tag[1:]
-    suffixes = ("aarch64-ios-simulator.zip", "aarch64.apk", "aarch64.dmg",
-                "x86_64.exe", "x86_64.AppImage", "x86_64.deb")
-    files = [WEB, *(f"pr3-{name}-{suffix}" for suffix in suffixes)]
+    files = [WEB, *(f"pr3-{name}-{suffix}" for suffix in PACKAGES.values())]
     verify(Path("dist"), files)
     latest = max((r["tag_name"] for r in releases()), default=None)
     if latest:
@@ -105,17 +111,20 @@ def publish():
                     "dist/SHA256SUMS", *(f"dist/{file}" for file in files)], check=True)
 
 
+def artifacts(run_id):
+    return api(f"actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
+
+
 def channels():
-    # Read both sources inside the deployment queue. Finished browser builds
-    # can go live while the much slower native packages are still being built.
+    # A newer run may still be building its apps when we take the Pages lock.
     runs = api("actions/workflows/cd.yml/runs?event=push&branch=main&per_page=100")
     for run in sorted(runs["workflow_runs"], key=lambda r: r["run_number"], reverse=True):
         if not main_push(run):
             continue
         nightly = str(run["id"])
         if nightly != os.environ["GITHUB_RUN_ID"]:
-            artifacts = api(f"actions/runs/{nightly}/artifacts?name={WEB}")["artifacts"]
-            if not any(a["name"] == WEB and not a["expired"] for a in artifacts):
+            available = {a["name"] for a in artifacts(nightly) if not a["expired"]}
+            if WEB not in available or (not run["conclusion"] and "SHA256SUMS" not in available):
                 continue
         stable = max((r["tag_name"] for r in releases()
                       if any(a["name"] == WEB for a in r["assets"])), default="")
@@ -138,6 +147,29 @@ def unpack(archive, destination):
     return json.loads((destination / "build.json").read_text())
 
 
+def downloads(destination, name, files, run_id=None):
+    """Keep deployment links outside the immutable, promotable web archive."""
+    by_name = {file["name"]: file for file in files}
+    repo = f"https://github.com/{REPO}"
+    packages = []
+    for platform, suffix in PACKAGES.items():
+        filename = f"pr3-{name}-{suffix}"
+        file = by_name.get(filename)
+        if not file:
+            continue
+        if run_id:
+            if file["expired"]:
+                continue
+            url = f"{repo}/actions/runs/{run_id}/artifacts/{file['id']}"
+            packages.append(dict(platform=platform, url=url, size=file["size_in_bytes"],
+                                 expires=file["expires_at"]))
+        elif file["state"] == "uploaded":
+            url = f"{repo}/releases/download/v{name}/{filename}"
+            packages.append(dict(platform=platform, url=url, size=file["size"]))
+    manifest = dict(channel="nightly" if run_id else "release", version=name, packages=packages)
+    (destination / "downloads.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
 def site():
     root = Path("site")
     root.mkdir()
@@ -149,6 +181,7 @@ def site():
         build = unpack(Path("stable") / WEB, root)
         require(build["sha"] == api(f"commits/{tag}")["sha"],
                 "Released web app does not match its tag.")
+        downloads(root, tag[1:], api(f"releases/tags/{tag}")["assets"])
     else:
         # Before the first promotion, never present a nightly as a release.
         (root / "index.html").write_text(
@@ -157,6 +190,9 @@ def site():
     build = unpack(Path("nightly") / WEB, root / "nightly")
     require(build["run_id"] == os.environ["NIGHTLY"] and build["sha"] == os.environ["SOURCE"],
             "Unexpected nightly build identity.")
+    # Web archives from before the Downloads menu have no version field.
+    if "version" in build:
+        downloads(root / "nightly", build["version"], artifacts(build["run_id"]), build["run_id"])
 
 
 if __name__ == "__main__":
