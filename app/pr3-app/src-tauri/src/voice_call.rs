@@ -206,6 +206,7 @@ impl PlaybackClock {
 pub struct VoiceCall {
     files: ModelFiles,
     call: Mutex<CallSlot>,
+    reading: Mutex<Option<(u32, Arc<AtomicBool>)>>,
     opening: AtomicUsize,
     /// Held by each call while it starts, until it is up or has failed, even when hung
     /// up meanwhile: it may still be loading the model or opening the audio. The next
@@ -394,6 +395,7 @@ impl VoiceCall {
         Self {
             files: ModelFiles::new("the call model", CALL_MODEL, "lfm3-omni", data_dir, files),
             call: Mutex::default(),
+            reading: Mutex::default(),
             opening: AtomicUsize::new(
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -449,15 +451,7 @@ impl VoiceCall {
             )));
         }
         let (model, projector) = self.files.paths().ok_or(NOT_HERE)?;
-        let mut config = VoiceConfig::new(language, voice);
-        // Metal on Macs and iPhones; the iOS simulator and Android phones use the CPU.
-        config.gpu = cfg!(target_vendor = "apple") && !cfg!(target_abi = "sim");
-        if cfg!(target_os = "android") {
-            config.threads =
-                phone_threads(std::thread::available_parallelism().map_or(4, usize::from));
-            // The chat model runs on the same CPU: the two take turns.
-            config.writer_waits = true;
-        }
+        let mut config = voice_config(language, voice);
         config.writer = writer;
         // Leave space for the call model and its working memory. Android's
         // MemAvailable already accounts for the resident chat model.
@@ -610,6 +604,16 @@ fn call_audio(_app: &AppHandle, _updates: &Channel<CallUpdate>) -> Result<CallAu
     let microphone = pr3_speech::platform_microphone().ok_or(NO_AUDIO)?;
     let speaker = pr3_speech::platform_speaker().ok_or(NO_AUDIO)?;
     Ok((microphone, speaker))
+}
+
+fn voice_config(language: &str, voice: Gender) -> VoiceConfig {
+    let mut config = VoiceConfig::new(language, voice);
+    config.gpu = cfg!(target_vendor = "apple") && !cfg!(target_abi = "sim");
+    if cfg!(target_os = "android") {
+        config.threads = phone_threads(std::thread::available_parallelism().map_or(4, usize::from));
+        config.writer_waits = true;
+    }
+    config
 }
 
 /// The voice for a call in `language`, when calls speak it in that voice.
@@ -1883,6 +1887,85 @@ pub fn cancel_call_model(call: tauri::State<'_, VoiceCall>) {
     call.files.cancel();
 }
 
+impl VoiceCall {
+    fn stop_reading(&self, id: Option<u32>) {
+        if let Some((_, stop)) =
+            lock(&self.reading).take_if(|(current, _)| id.is_none_or(|id| id == *current))
+        {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn stop_reading(call: tauri::State<'_, VoiceCall>, id: u32) {
+    call.stop_reading(Some(id));
+}
+
+/// Send 24 kHz mono PCM to the webview's media output. No call session,
+/// communication route, speech recognizer or microphone is opened.
+#[tauri::command]
+pub async fn read_message(
+    app: AppHandle,
+    text: String,
+    language: String,
+    voice: String,
+    on_audio: Channel<tauri::ipc::Response>,
+) -> Result<usize, String> {
+    crate::storage::require_ready(&app)?;
+    if let Some(why) = cannot() {
+        return Err(why);
+    }
+    let config = voice_config(&language, chosen(&language, &voice)?);
+    let id = on_audio.id();
+    let stop = Arc::new(AtomicBool::new(false));
+    let state = app.state::<VoiceCall>();
+    if let Some((_, old)) = lock(&state.reading).replace((id, stop.clone())) {
+        old.store(true, Ordering::Relaxed);
+    }
+    let work = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let call = work.state::<VoiceCall>();
+        let _exclusive = lock(&call.starting);
+        if stop.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        if lock(&call.call).session.is_some() {
+            return Err("End the call before reading a message.".to_string());
+        }
+        let (model, projector) = call.files.paths().ok_or(NOT_HERE)?;
+        let mut clock = PlaybackClock::default();
+        let mut packets = 0;
+        pr3_llamacpp::voice::read_aloud(&model, &projector, config, &text, &stop, &mut |audio| {
+            // Bound queued audio even on a GPU generating much faster than playback.
+            while clock.playing(Instant::now() + Duration::from_secs(3)) {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let pcm: Vec<u8> = audio
+                .iter()
+                .flat_map(|sample| sample.to_le_bytes())
+                .collect();
+            if on_audio.send(tauri::ipc::Response::new(pcm)).is_err() {
+                stop.store(true, Ordering::Relaxed);
+                return;
+            }
+            clock.queued(Instant::now(), audio.len());
+            packets += 1;
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(packets)
+    })
+    .await;
+    state.stop_reading(Some(id));
+    result.map_err(|e| e.to_string())?
+}
+
 /// Removes the call model; a call under way ends first, which waits for it to let go of
 /// the model, and one still starting may be loading it, so this waits for that too, off
 /// the main thread. Removed under the call's lock, which a new call takes to start, so
@@ -1891,6 +1974,7 @@ pub fn cancel_call_model(call: tauri::State<'_, VoiceCall>) {
 pub async fn remove_call_model(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let call = app.state::<VoiceCall>();
+        call.stop_reading(None);
         call.end();
         let _started = lock(&call.starting);
         let slot = lock(&call.call);
@@ -1924,6 +2008,7 @@ pub fn start_voice_call(
     let generation = reserve(&app.state::<VoiceCall>().call, || {
         app.state::<Host>().hold_call_thread()
     })?;
+    app.state::<VoiceCall>().stop_reading(None);
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<VoiceCall>();
         // A call hung up while it started may still be loading or opening the audio:

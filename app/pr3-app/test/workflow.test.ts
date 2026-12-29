@@ -614,6 +614,7 @@ async function addDocument(name: string, contents: string | Uint8Array) {
 }
 test('a long reply stays in chat and keeps its response time after restart', { timeout: 60000 }, async () => {
   const footer = '#log .msg.assistant > .message-meta:last-child .response-time';
+  const actions = '#log .msg.assistant .message-actions';
   const prompt = 'Hello. ' + 'Here is another sentence. '.repeat(48) + 'End of the long message.';
   await send(prompt);
   await textIncludes('#log .msg.assistant', 'End of the long message.');
@@ -621,10 +622,68 @@ test('a long reply stays in chat and keeps its response time after restart', { t
   const elapsed = await browser().$(footer).getText();
   assert.match(elapsed, /^Answered in \d+(?:\.\d+)? (?:ms|s)$/);
   assert.equal(await browser().$('#log .msg.user .response-time').isExisting(), false);
+  assert.equal(await browser().$(actions + ' [aria-label="Copy message"]').isExisting(), true);
+  assert.equal(await browser().$(actions + ' [aria-label="Read aloud"]').isExisting(), true);
+  assert.equal(await browser().$('#log .msg.user .message-actions').isExisting(), false);
   assert.equal(await browser().$('dialog[open]').isExisting(), false);
   await stop(); await launch();
   await browser().$(footer).waitForExist();
   assert.equal(await browser().$(footer).getText(), elapsed);
+  assert.equal((await browser().$$(actions + ' button')).length, 2);
+});
+
+test('read aloud streams the call voice, interrupts a spoken reply and leaves future replies enabled', {
+  skip: !process.env.PR3_E2E_REAL_CALL, timeout: 90000,
+}, async () => {
+  // Observe the real PCM at the speaker boundary but keep the test silent.
+  await browser().execute(() => {
+    const start = AudioBufferSourceNode.prototype.start;
+    const readers = new Set<BaseAudioContext>();
+    AudioBufferSourceNode.prototype.start = function (when?: number) {
+      this.disconnect();
+      if (this.buffer?.sampleRate === 24000 && this.buffer.getChannelData(0).some(x => Math.abs(x) > 0.01)) {
+        readers.add(this.context);
+        document.body.dataset.readers = String(readers.size);
+        if ([...readers].some(c => c !== this.context && c.state !== 'closed')) {
+          document.body.dataset.overlap = 'yes';
+        }
+      }
+      start.call(this, when);
+    };
+  });
+  await send('The train leaves in the morning. The station is near the river.');
+  await settings('voice');
+  if (await browser().$('#voice-switch').getAttribute('aria-pressed') !== 'true') await click('#voice-switch');
+  await click('#settings-close');
+  await send('The next bus leaves this afternoon. There are several stops before it reaches the city.');
+  const streams = (n: number) => browser().$(`body[data-readers="${n}"]`).waitForExist({ timeout: 30000 });
+  await streams(1);
+  const play = '#log .message-actions [aria-label="Read aloud"]';
+  const stopReading = '#log .message-actions [aria-label="Stop reading"]';
+  await browser().$$(play)[0]!.click();
+  await streams(2);
+  await click(stopReading);
+  await browser().$(stopReading).waitForExist({ reverse: true });
+  await send('The train arrived.');
+  await streams(3);
+  assert.equal(await browser().$('body[data-overlap]').isExisting(), false);
+  assert.equal(await browser().$('#call-screen').isDisplayed(), false);
+});
+
+test('without the call model a speaker tap replaces automatic device speech with the selected message', {
+  skip: !!process.env.PR3_E2E_REAL_CALL, timeout: 30000,
+}, async () => {
+  await send('The train leaves tomorrow.');
+  await settings('voice');
+  if (await browser().$('#voice-switch').getAttribute('aria-pressed') !== 'true') await click('#voice-switch');
+  await click('#settings-close');
+  await send('Tell me three things');
+  await spokenIncludes('said: Calls work both ways. You can talk while I answer. Say goodbye when you are done.');
+  await browser().$$('#log .message-actions [aria-label="Read aloud"]')[0]!.click();
+  await spokenIncludes('[stopped]');
+  await spokenIncludes('said: We can continue with: The train leaves tomorrow.');
+  await click('#log .message-actions [aria-label="Stop reading"]');
+  await spokenIncludes('[stopped]', 2);
 });
 
 test('multi-chunk PDF can be stopped and retried with searchable OCR page numbers', { timeout: 90000 }, async () => {

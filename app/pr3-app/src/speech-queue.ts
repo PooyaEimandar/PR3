@@ -7,6 +7,8 @@
 export interface SpeechQueue {
   /** Sends `run` once everything asked before it has been sent; `failed` gets its error. */
   say(run: () => Promise<unknown>, failed: (err: unknown) => void): void;
+  /** Resolves when all pending commands have been handed to the voice. */
+  sent(): Promise<unknown>;
   /** Stops the voice now, drops what still waits, and stops it again once anything
    *  already on its way has arrived, so nothing asked before Stop is said after it. */
   stop(): void;
@@ -22,10 +24,11 @@ export function speechQueue(stopVoice: () => Promise<unknown>): SpeechQueue {
       const asked = epoch;
       last = last.then(() => (asked === epoch ? run() : undefined)).catch(failed);
     },
+    sent: () => last,
     stop() {
       epoch += 1;
-      void silence();
-      last = last.then(silence);
+      // Neither stop may arrive after the next message starts.
+      last = Promise.all([silence(), last.then(silence)]);
     },
   };
 }

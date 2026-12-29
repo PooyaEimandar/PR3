@@ -166,6 +166,52 @@ test("desktop composer supports newlines, composition and a single Enter submiss
     assert.equal((await bounds(draft)).height, first.height);
 });
 
+test("reply actions copy only the answer and let one offline voice read at a time", async t => {
+    const page = await open(t);
+    await page.evaluate(() => {
+        const data = document.body.dataset;
+        Object.defineProperty(navigator, "clipboard", { value: {
+            writeText: async (text: string) => { data.copied = text; },
+        } });
+        Object.defineProperty(window, "speechSynthesis", { value: {
+            getVoices: () => [
+                { localService: false, default: true, lang: "en-US" },
+                { localService: true, default: false, lang: "en-US" },
+            ],
+            speak: (line: SpeechSynthesisUtterance) => { data.spoken = line.voice?.localService ? line.text : "remote"; },
+            cancel: () => { data.spoken = ""; },
+        } });
+        Object.defineProperty(window, "SpeechSynthesisUtterance", { value: class {
+            text: string;
+            constructor(text: string) { this.text = text; }
+        } });
+    });
+    await send(page, "11 + 5");
+    await send(page, "6 * 7");
+    const first = page.locator(".reply").first();
+    const last = page.locator(".reply").last();
+    const copy = first.getByRole("button", { name: "Copy message" });
+    const play = first.getByRole("button", { name: "Read aloud" });
+    assert.equal(await page.locator(".user .message-actions").count(), 0);
+    for (const width of [320, 980]) {
+        await page.setViewportSize({ width, height: 750 });
+        const left = await bounds(copy);
+        const right = await bounds(play);
+        assert.ok(left.x + left.width <= right.x && right.x + right.width <= (await bounds(first.locator("time"))).x);
+        assert.ok(left.y >= (await bounds(first.locator(".content"))).y);
+    }
+    await copy.click();
+    await first.getByRole("button", { name: "Copied" }).waitFor();
+    assert.equal(await page.locator("body").getAttribute("data-copied"), "16");
+    await play.click();
+    assert.equal(await page.locator("body").getAttribute("data-spoken"), "16");
+    await last.getByRole("button", { name: "Read aloud" }).click();
+    assert.ok(await play.isVisible());
+    assert.equal(await page.locator("body").getAttribute("data-spoken"), "42");
+    await last.getByRole("button", { name: "Stop reading" }).click();
+    assert.equal(await page.locator("body").getAttribute("data-spoken"), "");
+});
+
 test("a real browser runs the core, calculator, approval preview and turn traces", async t => {
     const page = await open(t);
     await send(page, "18 × (7 + 5)");

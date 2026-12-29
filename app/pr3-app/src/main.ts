@@ -12,6 +12,8 @@ import { renderToolVisual } from "./tool-visual.ts";
 import { turnStop } from "./turn-stop.ts";
 import { type DeepStep, deepLine, stepAnnouncer } from "./deep-work.ts";
 import { speechQueue } from "./speech-queue.ts";
+import { localSpeech, messageActions } from "./message-actions.ts";
+import { readAloud } from "./read-aloud.ts";
 import { type CallOutput, changeCallOutput, sentencesOf, voiceNote } from "./call.ts";
 import { type VoiceLanguage, base, byLanguage, callLanguageFor, hasLanguage, nextLanguage, parseLanguages } from "./language.ts";
 
@@ -178,11 +180,12 @@ function addToLog(node: Node): void {
 }
 
 // A message's time, at its bottom right: "1:57 PM", as the device writes times.
-function timed<T extends HTMLElement>(node: T, at = Date.now(), responseMs?: number): T {
+function timed<T extends HTMLElement>(node: T, at = Date.now(), responseMs?: number, spoken?: string): T {
   node.dataset.at = String(at);
   const time = el("time", new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }), "at");
   time.dateTime = new Date(at).toISOString();
   const footer = el("div", undefined, "message-meta");
+  if (node.classList.contains("assistant")) replies.add(node, footer, spoken);
   if (responseMs !== undefined) footer.append(responseTime(responseMs));
   footer.append(time);
   node.append(footer);
@@ -772,7 +775,7 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
         // Only PR3's own result line is read out as one, after the reply.
         replyToSpeak = withoutResultLines(presentReply(bubble, text, action.content, trials.steps));
         keptFindings(bubble, action.content, currentTask);
-        timed(bubble);
+        timed(bubble, Date.now(), undefined, replyToSpeak);
         follow();
       } else if (action.type === "failed") {
         failed = true;
@@ -923,21 +926,38 @@ function taskAnswer(line: string, cards: TaskCard[], pick: (id: number) => void,
   return timed(reply, Date.now(), responseMs);
 }
 
-// Every `speak` goes through here, so PR3 says things in the order it was asked to.
+// Automatic replies and speaker taps share the call's voice and language.
+// Without the call model, keep the device's multilingual speech support.
 const voiceOut = speechQueue(() => invoke("stop_speaking"));
-
-function speak(text: string): void {
-  announce(text);
-  if (!speech.speak || !speakReplies) return;
-  // A reply in more than one of the user's languages is said a run of sentences at a
-  // time, each by a voice for its language.
+const hasCallVoice = () => !!(callStatus?.available && callStatus.installed);
+const replies = messageActions(async (text, signal) => {
+  if (voiceCall || endingVoiceCall || note) throw Error("Finish speaking first.");
+  if (hasCallVoice()) return readAloud(text, callChoice(), signal);
+  if (!speech.speak) {
+    if (callStatus?.available) return openCallSettings();
+    return localSpeech(text, signal);
+  }
   const runs = byLanguage(sentencesOf(text), speakingLanguages(), listeningLanguage());
+  signal.addEventListener("abort", voiceOut.stop, { once: true });
+  let failure: unknown;
   runs.forEach((run, i) => {
     voiceOut.say(
       () => invoke("speak", { text: run.text, queue: i > 0, language: run.language }),
-      (err) => show("error", String(err)),
+      (err) => { failure = err; },
     );
   });
+  await voiceOut.sent();
+  // The system voice acknowledges a command when queued, before playback ends.
+  while (!signal.aborted && await invoke<boolean>("is_speaking")) {
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  if (failure) throw failure;
+});
+
+function speak(text: string): void {
+  announce(text);
+  if (!speakReplies || (!speech.speak && !hasCallVoice()) || voiceCall || endingVoiceCall || note) return;
+  void replies.automatic(text).catch(err => show("error", String(err)));
 }
 
 // A confirmation card that was waiting when the app closed is shown again: the trusted
@@ -1113,10 +1133,11 @@ async function setUpSpeech(): Promise<void> {
 
 // Why PR3 cannot listen here, if it cannot.
 function renderVoiceStatus(): void {
+  const canSpeak = speech.speak || hasCallVoice();
   talk.hidden = !speech.listen && !speech.speak;
-  speakToggle.disabled = !speech.speak;
-  speakToggle.setAttribute("aria-pressed", String(speech.speak && speakReplies));
-  speakToggle.title = !speech.speak ? "Spoken replies unavailable" : speakReplies ? "Disable voice" : "Enable voice";
+  speakToggle.disabled = !canSpeak;
+  speakToggle.setAttribute("aria-pressed", String(canSpeak && speakReplies));
+  speakToggle.title = !canSpeak ? "Spoken replies unavailable" : speakReplies ? "Disable voice" : "Enable voice";
   const listening = listeningLanguage();
   const pack = listening && packCanHear(listening) ? " Install the speech pack to listen." : "";
   voiceUnavailable.textContent = speech.listen ? "" : (speech.why_not || "PR3 cannot listen here.") + pack;
@@ -1127,7 +1148,7 @@ speakToggle.addEventListener("click", () => {
   speakReplies = !speakReplies;
   renderVoiceStatus();
   remember("pr3.speakReplies", speakReplies ? "on" : "off");
-  if (!speakReplies) voiceOut.stop();
+  if (!speakReplies) replies.stopAutomatic();
 });
 
 // The user's languages (Settings, Voice): PR3 listens in one of those that are on at a
@@ -1342,7 +1363,7 @@ function holdMic(source: Hold["source"]): void {
     show("error", speech.why_not || "PR3 cannot listen here.");
     return;
   }
-  voiceOut.stop();
+  replies.stop();
   const onEvent = new Channel<Hearing>();
   const current: Hold = {
     source, draft: input.value, workbook: workbooks.pending, releasing: false,
@@ -2340,6 +2361,7 @@ const callsView: FilesView = {
     let problem: string | undefined;
     try {
       await endVoiceCall();
+      replies.stop();
       await invoke("remove_call_model");
     } catch (err) {
       problem = String(err);
@@ -2362,6 +2384,7 @@ async function refreshCalls(problem?: string): Promise<void> {
 function renderCalls(problem?: string): void {
   const c = callStatus;
   callsSection.hidden = !c?.offered;
+  renderVoiceStatus();
   renderCallButton();
   if (!c?.offered) return;
   callsUnavailable.hidden = c.available;
@@ -2472,20 +2495,25 @@ function renderCallOutput(current: VoiceCall): void {
   callOutput.parentElement!.dataset.output = current.output === "phone" ? current.privateRoute : current.output;
 }
 
+function openCallSettings(): void {
+  showSettings(true);
+  openTab("voice");
+  callsSection.scrollIntoView({ block: "start" });
+  focusSettings(callsView.choices.querySelector("button") ?? undefined);
+  announce("Download the call model to use PR3’s voice.");
+}
+
 // The model is downloaded in Settings first; the button takes the user there.
 async function startVoiceCall(): Promise<void> {
   if (endingVoiceCall || voiceCall || answering || storageLocked || attaching || workbooks.pending || photoFiles.pending) return;
   const c = callStatus;
   if (!c?.available) return;
   if (!c.installed) {
-    showSettings(true);
-    openTab("voice");
-    callsSection.scrollIntoView({ block: "start" });
-    focusSettings(callsView.choices.querySelector("button") ?? undefined);
-    announce("Download the call model to call PR3.");
+    openCallSettings();
     return;
   }
   if (note) return;
+  replies.stop();
   const phone = document.body.classList.contains("android") || document.body.classList.contains("ios");
   if (phone && !callOutput.querySelector('option[value="phone"]')) {
     callOutput.add(new Option("In phone", "phone"), 0);
@@ -2557,7 +2585,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       refreshKeptFindings();
       callCaption.textContent = presentReply(bubble, current.question, update.text, current.tools.steps);
       keptFindings(bubble, update.text, currentTask);
-      timed(bubble);
+      timed(bubble, Date.now(), undefined, callCaption.textContent);
       if (current.result) addReplyResult(bubble, current.result, current.question);
       follow();
       break;
@@ -2611,6 +2639,9 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       setCallState(current, current.output === "mute" ? "Replying" : "Speaking");
       break;
     case "answered":
+      if (current.reply && !current.canonical && current.replyText && !current.reply.classList.contains("pending")) {
+        timed(current.reply, Date.now(), undefined, plain(current.replyText));
+      }
       current.tools.end(update.stopped);
       current.tools = turnTools(addToLog);
       current.pending.length = 0;
@@ -3635,10 +3666,10 @@ function entryNode(entry: Entry, taskId: number | null, question: string, steps:
       return timed(el("div", entry.text, "msg user"), entry.at);
     case "reply": {
       const reply = el("div", undefined, "msg assistant");
-      presentReply(reply, question, entry.text, steps);
+      const spoken = withoutResultLines(presentReply(reply, question, entry.text, steps));
       keptFindings(reply, entry.text, taskId);
       if (entry.result && showRecordedResult(question, entry.result)) reply.append(resultNode(entry.result));
-      return timed(reply, entry.at, entry.response_ms);
+      return timed(reply, entry.at, entry.response_ms, spoken);
     }
     case "tool":
       return toolNode(entry, taskId);
@@ -3956,6 +3987,7 @@ async function startNewTopic(): Promise<void> {
 
 // History holds previous threads. A follow-up keeps a link to its parent.
 function clearConversation(from?: Element): void {
+  replies.stop();
   if (workbooks.pending) workbooks.clear();
   for (const node of [...log.children]) {
     if (node === from) break;

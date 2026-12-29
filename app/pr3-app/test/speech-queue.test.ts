@@ -68,3 +68,20 @@ test('Stop drops what waits and silences what was already on its way', async () 
   await settle();
   assert.deepEqual(v.said, ['first', 'after']);
 });
+
+test('a delayed stop cannot cut off the new message', async () => {
+  const v = voice();
+  const queue = speechQueue(v.send('stop'));
+  queue.stop();
+  queue.say(v.send('selected'), never);
+  await settle();
+  assert.equal(v.pending.length, 2);
+  v.pending.pop()!();
+  await settle();
+  assert.equal(v.pending.length, 1, 'the earlier stop is still pending');
+  v.pending.shift()!();
+  await settle();
+  v.pending.shift()!();
+  await queue.sent();
+  assert.deepEqual(v.said, ['stop', 'stop', 'selected']);
+});

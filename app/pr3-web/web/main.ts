@@ -7,12 +7,14 @@ import { askPdf, preview, type Pdf } from "./pdf.ts";
 import { photoAdapter } from "./photo-adapter.ts";
 import { openSession, runTurn } from "./host.ts";
 import { markdown } from "./markdown.ts";
+import { localSpeech, messageActions } from "./message-actions.ts";
 import { closeHistory, updateModelNotice } from "./navigation.ts";
 import { modelLibrary, previousModel, rememberModel } from "./model-library.ts";
 import { resetWeb, searchForTurn } from "./search.ts";
 import type { BrowserCore } from "./core/pr3_web.js";
 
 const chat = byId("log");
+const replies = messageActions(localSpeech);
 const photos = photoAdapter();
 const openPhotos = photosToExcel(photos);
 const photoFiles = photoQueue(openPhotos, controls);
@@ -107,10 +109,13 @@ function entry(kind: string, label: string, content: string) {
     block.append(body);
     if (kind === "user") block.tabIndex = -1;
     const time = document.createElement("time");
-    time.className = "message-meta";
     time.dateTime = now.toISOString();
     time.textContent = now.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
-    block.append(time);
+    const footer = document.createElement("div");
+    footer.className = "message-meta";
+    if (kind === "reply" || kind === "assistant") replies.add(block, footer);
+    footer.append(time);
+    block.append(footer);
     chat.append(block);
     chat.scrollTop = chat.scrollHeight;
     return block;
@@ -231,6 +236,7 @@ clearChat.addEventListener("click", async () => {
         const fresh = await openSession();
         core.free();
         core = fresh;
+        replies.stop();
         chat.replaceChildren();
         photoFiles.clear();
         workbooks.clear();

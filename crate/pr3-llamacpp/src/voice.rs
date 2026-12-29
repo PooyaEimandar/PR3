@@ -926,11 +926,80 @@ struct Conversation {
 fn run(
     model: &Path,
     projector: &Path,
-    config: VoiceConfig,
+    mut config: VoiceConfig,
     ready: &mpsc::Sender<Result<f64, EngineError>>,
     inbox: &mpsc::Receiver<Job>,
     output_muted: Arc<AtomicBool>,
 ) {
+    let recognizer = config.recognizer.take();
+    let mut talk = match load_voice(model, projector, config, output_muted) {
+        Ok(talk) => talk,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let speed = talk.warm_up();
+    talk.recognizer = recognizer;
+    if ready.send(Ok(speed)).is_err() {
+        return;
+    }
+    serve(&mut talk, inbox);
+}
+
+/// Synthesize existing text with the call voice, without opening a conversation,
+/// warming up recognition or asking a language model to generate a reply.
+pub fn read_aloud(
+    model: &Path,
+    projector: &Path,
+    config: VoiceConfig,
+    text: &str,
+    stop: &AtomicBool,
+    out: &mut dyn FnMut(Vec<f32>),
+) -> Result<(), EngineError> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut talk = load_voice(model, projector, config, Arc::default())?;
+    let mut sentences = Sentences::default();
+    // Bound even a long unbroken OCR line or URL. Feed the normal call
+    // sentence splitter in small pieces so its pending buffer stays bounded.
+    let mut remaining = text;
+    while !remaining.is_empty() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut end = remaining.len().min(768);
+        while !remaining.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (chunk, rest) = remaining.split_at(end);
+        remaining = rest;
+        let mut ready = sentences.push(chunk);
+        if (remaining.is_empty() || sentences.pending.len() >= 768)
+            && let Some(last) = sentences.finish()
+        {
+            ready.push(last);
+        }
+        for sentence in ready {
+            if !talk.speak(&sentence, stop, &mut |samples| {
+                if !stop.load(Ordering::Relaxed) {
+                    out(samples);
+                }
+            })? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_voice(
+    model: &Path,
+    projector: &Path,
+    config: VoiceConfig,
+    output_muted: Arc<AtomicBool>,
+) -> Result<Conversation, EngineError> {
     let loaded = backend().and_then(|_| {
         ffi::Loaded::load(
             model,
@@ -969,16 +1038,9 @@ fn run(
         llama.ban(switches);
         llama
     });
-    let llama = match loaded {
-        Ok(llama) => llama,
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
-    let mut talk = Conversation {
+    Ok(Conversation {
         output_muted,
-        llama,
+        llama: loaded?,
         instructions: config.instructions,
         language: config.language,
         voice: config.voice,
@@ -1000,12 +1062,10 @@ fn run(
         facts_last: false,
         spoken_per_char: None,
         last_speech_rate: None,
-    };
-    let speed = talk.warm_up();
-    talk.recognizer = config.recognizer;
-    if ready.send(Ok(speed)).is_err() {
-        return;
-    }
+    })
+}
+
+fn serve(talk: &mut Conversation, inbox: &mpsc::Receiver<Job>) {
     while let Ok(job) = inbox.recv() {
         match job {
             Job::Hear(samples) => {

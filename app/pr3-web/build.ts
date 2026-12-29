@@ -55,7 +55,7 @@ for (const file of ["index.html", "style.css"]) cpSync("web/" + file, "dist/" + 
 cpSync(".build/js/app/pr3-web/web", "dist", { recursive: true });
 cpSync(".build/js/app/pr3-web/.build/search-route.js", "dist/search-route.js");
 cpSync("../../LICENSE", "dist/apache-2.0.txt");
-for (const file of ["markdown", "composer", "photos", "workbook", "licences"]) {
+for (const file of ["markdown", "composer", "photos", "workbook", "licences", "message-actions"]) {
     cpSync(".build/js/app/pr3-app/src/" + file + ".js", "dist/" + file + ".js");
 }
 writeFileSync("dist/models.json", execFileSync("python3", ["-c",
