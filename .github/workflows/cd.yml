@@ -3,8 +3,9 @@
 # A pull request builds the phone apps, which nothing else compiles. The desktop
 # packages repeat what CI builds and tests there, so they wait for main; after a change
 # to the packaging itself, run this workflow by hand on the branch.
-# Build caches are for the jobs pull requests can reuse them in, and for Windows, the
-# slowest to build without one. More would not fit in the 10 GB GitHub keeps.
+# Only jobs that also run on pull requests keep a build cache. GitHub holds 10 GB and
+# drops what was used longest ago: with the desktop packages' caches in it, the iOS one
+# was lost, and pull requests waited for a full iOS build.
 name: CD
 run-name: ${{ inputs.nightly_run_id && format('Release nightly {0}', inputs.nightly_run_id) || github.event.head_commit.message || github.event.pull_request.title || 'Build packages' }}
 
@@ -387,9 +388,6 @@ jobs:
           stable="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$stable" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$stable" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tauri CLI
         shell: pwsh
         env:

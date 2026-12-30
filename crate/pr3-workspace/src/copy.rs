@@ -233,10 +233,12 @@ fn listed(root: &Path) -> io::Result<BTreeMap<String, u64>> {
 
 /// The file at `path`, or none if there is no file: nothing at all, or a folder.
 fn read(root: &Path, path: &str) -> io::Result<Option<Vec<u8>>> {
-    use io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
-    match fs::read(root.join(path)) {
+    use io::ErrorKind::{NotADirectory, NotFound};
+    let full = root.join(path);
+    match fs::read(&full) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(e) if matches!(e.kind(), NotFound | IsADirectory | NotADirectory) => Ok(None),
+        // Systems differ in what they say of a folder: Windows says "access denied".
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) || full.is_dir() => Ok(None),
         Err(e) => Err(e),
     }
 }

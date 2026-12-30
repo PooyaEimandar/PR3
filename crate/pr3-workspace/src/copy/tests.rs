@@ -312,19 +312,16 @@ fn a_folder_that_is_no_project_is_refused() {
     let rig = Rig::new(&[("a", "1")]);
     let home = std::env::home_dir().unwrap();
     for (folder, why) in [
-        (Path::new("/"), "PR3's own data"),
-        (home.as_path(), "one project"),
+        // These two may hold PR3's data as well, which is then the reason given.
+        (Path::new("/"), "Choose the project's own folder."),
+        (home.as_path(), "Choose the project's own folder."),
         (rig.dir.path(), "PR3's own data"),
         (&rig.dir.path().join("copies"), "PR3's own data"),
         (&rig.dir.path().join("none"), ""),
     ] {
         let _ = fs::create_dir(rig.dir.path().join("copies"));
         let refused = rig.spaces.choose(Some(1), folder).unwrap_err();
-        assert!(
-            refused.contains(why) || folder == home,
-            "{}: {refused}",
-            folder.display()
-        );
+        assert!(refused.contains(why), "{}: {refused}", folder.display());
     }
     assert!(rig.spaces.of(Some(1)).is_none());
     assert_eq!(
