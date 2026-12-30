@@ -264,7 +264,7 @@ async function openPdf(file: File) {
     try {
         const documentText = await photos.pdf(file, controller.signal, progress);
         controller.signal.throwIfAborted();
-        const block = entry("pdf", "PDF", file.name);
+        const block = entry("pdf", "PDF", documentText.notice ? file.name + "\n" + documentText.notice : file.name);
         block.append(preview(documentText));
         const remove = document.createElement("button");
         remove.type = "button";

@@ -5,7 +5,7 @@
 //!
 //! cargo run -p pr3-llamacpp --features voice --release --example call_timing -- \
 //!   [--model folder] [--gpu] [--threads 4] [--lang en] [--seed 7] [--out folder] [--logs] \
-//!   [--asr folder] [--reply text] TURN.wav…
+//!   [--asr model/tinyasr/ar.tzf.gz] [--reply text] TURN.wav…
 //!
 //! For Android, build with `--target aarch64-linux-android` and, for the phone's GPU,
 //! `--features vulkan` or `--features opencl` (doc/development.md, Calls, "Timing on a
@@ -21,6 +21,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use pr3_llamacpp::voice::{Gender, HEARD_RATE, SPOKEN_RATE, Spoken, VoiceChat, VoiceConfig};
+
+/// One of the speech pack's recognizers, hearing the turns in place of the call model.
+struct Ears(pr3_speech::Transcriber);
+
+impl pr3_llamacpp::voice::Recognizer for Ears {
+    fn transcribe(&self, audio: &[f32]) -> Result<String, String> {
+        self.0.transcribe(audio).map_err(|e| e.to_string())
+    }
+}
 
 /// The samples of a 16 kHz mono 16-bit WAV file.
 fn read_wav(path: &Path) -> Vec<f32> {
@@ -149,15 +158,10 @@ fn main() {
     }
     let mut config = VoiceConfig::new(&lang, Gender::Female);
     config.gpu = gpu;
-    if let Some(folder) = asr {
-        config.recognizer = Some(std::sync::Arc::new(
-            pr3_llamacpp::Transcriber::open(
-                &folder.join("Qwen3-ASR-0.6B.Q4_K_M.gguf"),
-                &folder.join("Qwen3-ASR-0.6B.mmproj-Q8_0.gguf"),
-                gpu,
-            )
-            .unwrap(),
-        ));
+    if let Some(file) = asr {
+        let detector = file.with_file_name("silero_vad.onnx.gz");
+        let ears = pr3_speech::Transcriber::open(&file, &detector, &lang).unwrap();
+        config.recognizer = Some(std::sync::Arc::new(Ears(ears)));
     }
     if let Some(writer) = reply {
         config.writer = Some(std::sync::Arc::new(writer));

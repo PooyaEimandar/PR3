@@ -1,11 +1,11 @@
 //! Trial of a call with LFM3-Omni: a question said by the Mac's own voice goes in as a
 //! microphone would give it, 100 ms at a time; the spoken answer is timed, saved, heard
-//! back by Qwen3-ASR (which names its language) and its pitch measured (a male voice
-//! sits near 100-150 Hz, a female one near 170-250 Hz).
+//! back by one of the speech pack's recognizers, if given, and its pitch measured (a male
+//! voice sits near 100-150 Hz, a female one near 170-250 Hz).
 //!
 //! cargo run -p pr3-llamacpp --features voice --release --example voice -- \
 //!   [--lang ar] [--voice male] [--cpu] [--sys "…"] [--seed 7] \
-//!   [--say Majed "سؤال"]… [--out folder]
+//!   [--say Majed "سؤال"]… [--out folder] [--asr model/tinyasr/ar.tzf.gz]
 //!
 //! Each `--say VOICE TEXT` is one turn; the default is one English question.
 
@@ -16,7 +16,7 @@ use std::process::Command;
 use std::time::Instant;
 
 use pr3_llamacpp::voice::{Gender, HEARD_RATE, SPOKEN_RATE, Spoken, VoiceChat, VoiceConfig};
-use pr3_llamacpp::{SAMPLE_RATE, Transcriber};
+use pr3_speech::Transcriber;
 
 fn said(voice: &str, text: &str, out: &Path) -> Vec<f32> {
     let path = out.join("question.wav");
@@ -123,6 +123,7 @@ fn main() {
     let mut turns: Vec<(String, String)> = Vec::new();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut out = root.join("target/voice-trial");
+    let mut asr = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--lang" => lang = args.next().unwrap(),
@@ -138,6 +139,7 @@ fn main() {
             "--seed" => seed = Some(args.next().unwrap().parse().unwrap()),
             "--say" => turns.push((args.next().unwrap(), args.next().unwrap())),
             "--out" => out = PathBuf::from(args.next().unwrap()),
+            "--asr" => asr = Some(PathBuf::from(args.next().unwrap())),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -168,13 +170,11 @@ fn main() {
         "loaded in {:.2} s (GPU: {gpu})",
         started.elapsed().as_secs_f64()
     );
-    let asr_dir = root.join("model/qwen3-asr");
-    let asr = Transcriber::open(
-        &asr_dir.join("Qwen3-ASR-0.6B.Q4_K_M.gguf"),
-        &asr_dir.join("Qwen3-ASR-0.6B.mmproj-Q8_0.gguf"),
-        gpu,
-    )
-    .unwrap();
+    // The detector lies beside it (script/fetch-model.sh speech ar).
+    let asr = asr.map(|file: PathBuf| {
+        let detector = file.with_file_name("silero_vad.onnx.gz");
+        Transcriber::open(&file, &detector, &lang).unwrap()
+    });
 
     for (n, (speaker, text)) in turns.iter().enumerate() {
         let question = said(speaker, text, &out);
@@ -231,9 +231,9 @@ fn main() {
             Some(hz) => println!("pitch: {hz:.0} Hz"),
             None => println!("pitch: no voiced audio"),
         }
-        let back = asr.transcribe(to_16k(&speech)).unwrap();
-        let _ = SAMPLE_RATE;
-        println!("heard back ({:?}): {}", back.language, back.text);
+        if let Some(asr) = &asr {
+            println!("heard back: {}", asr.transcribe(&to_16k(&speech)).unwrap());
+        }
         println!("saved {}", path.display());
     }
 }

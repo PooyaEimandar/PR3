@@ -2,8 +2,10 @@
 //! tool data. PR3 renders the prompt itself because llama.cpp's built-in template
 //! engine cannot render tools.
 
+use std::sync::Arc;
+
 use crate::tool::{Part, ToolCallText, ToolDef, hermes, xml};
-use crate::{ChatMessage, ChatRole};
+use crate::{ChatMessage, ChatRole, Reasoning};
 
 /// How a model family writes tools, tool calls and reasoning into its prompt. Read from
 /// the chat template inside the GGUF file.
@@ -210,6 +212,8 @@ impl PromptFormat {
 pub struct Piece {
     pub text: String,
     pub control: bool,
+    /// The model's own reasoning, whose tokens the engine takes as they are.
+    pub reasoning: Option<Arc<Reasoning>>,
 }
 
 /// A rendered prompt and where the turns that later prompts share end.
@@ -220,7 +224,8 @@ pub struct Rendered {
     pub system_end: Option<usize>,
     /// Number of pieces up to the end of the last user question.
     pub query_end: Option<usize>,
-    /// Shared tool history before the temporary continuation and answer prelude.
+    /// Number of pieces up to the end of the last tool result, if the prompt goes on from
+    /// one: the next step's prompt starts with the same pieces.
     pub continuation_start: Option<usize>,
 }
 
@@ -244,8 +249,18 @@ impl Out {
         self.pieces.push(Piece {
             text: marker.to_string(),
             control: true,
+            reasoning: None,
         });
         self.sealed = false;
+    }
+
+    fn reasoning(&mut self, reasoning: &Arc<Reasoning>) {
+        self.pieces.push(Piece {
+            text: reasoning.text.clone(),
+            control: false,
+            reasoning: Some(Arc::clone(reasoning)),
+        });
+        self.sealed = true;
     }
 
     fn text(&mut self, text: &str) {
@@ -255,6 +270,7 @@ impl Out {
                 self.pieces.push(Piece {
                     text: text.to_string(),
                     control: false,
+                    reasoning: None,
                 });
                 self.sealed = false;
             }
@@ -384,6 +400,7 @@ pub fn render(
     let mut out = Out::default();
     let mut system_end = None;
     let mut query_end = None;
+    let mut continuation_start = None;
     // Report arguments become visible without a later model answer pass. Protect
     // that planning stage too. Ordinary tools keep their existing prompt unchanged.
     let report = tools.iter().any(|tool| tool.report && tool.read_only);
@@ -391,10 +408,11 @@ pub fn render(
     // Temporary host status may follow the results (for example, an exhausted
     // execution budget). It must not disable the protected answer or replace the
     // actual user request. Source text cannot manufacture a System role.
-    let after_tool = rest
+    let last_result = rest
         .iter()
-        .rfind(|m| m.role != ChatRole::System)
-        .is_some_and(|m| m.role == ChatRole::Tool);
+        .rposition(|m| m.role != ChatRole::System)
+        .filter(|&i| rest.get(i).is_some_and(|m| m.role == ChatRole::Tool));
+    let after_tool = last_result.is_some();
     let system = if protect {
         let policy = if report {
             format!("{TOOL_PLANNING_POLICY}\n\n{TOOL_DATA_POLICY}")
@@ -438,7 +456,20 @@ pub fn render(
                 // Not kept in Qwen3.5's earlier answers even without thinking, though the
                 // engine then reads the last answer again: with it, the 2B and 4B called
                 // tools less often and passed fewer cases (docs Sec. 8.6).
-                if qwen4 {
+                if let Some(reasoning) = &m.reasoning
+                    && format.opens_think(true)
+                {
+                    // Opened as the prompt it was written after, so the engine has read it.
+                    if qwen4 {
+                        out.control("<think>");
+                    } else {
+                        out.text("<think>\n");
+                    }
+                    out.reasoning(reasoning);
+                    if !qwen4 && !reasoning.text.ends_with('\n') {
+                        out.text("\n\n");
+                    }
+                } else if qwen4 {
                     out.control("<think>");
                     out.control("</think>");
                 } else if let PromptFormat::Qwen35 { preserve_thinking } = format
@@ -518,17 +549,19 @@ pub fn render(
                         );
                     }
                 }
+                if last_result == Some(i) {
+                    continuation_start = Some(out.mark());
+                }
             }
         }
     }
 
     // Re-anchor to the latest actual User message, never a request found in source
     // text. This temporary continuation is not persisted as conversation history.
-    let continuation_start = if protect
+    if protect
         && after_tool
         && let Some(user) = last_query.and_then(|i| rest.get(i))
     {
-        let boundary = out.mark();
         out.open("user");
         out.text(if report {
             REPORT_QUERY_PREFIX
@@ -537,10 +570,7 @@ pub fn render(
         });
         out.content(user.content.trim());
         out.close();
-        Some(boundary)
-    } else {
-        None
-    };
+    }
     out.control(IM_START);
     out.text("assistant\n");
     let opening = if protect && after_tool {
@@ -818,6 +848,71 @@ mod tests {
             render_all(QWEN38, &messages, &[calc()])
                 .contains("<|im_start|>assistant\n<think>\n\n</think>\n\n4.<|im_end|>")
         );
+    }
+
+    /// A step's prompt goes on exactly where the model stopped thinking, so an engine that
+    /// holds both reads neither again. Without the reasoning the step looks as before.
+    #[test]
+    fn a_step_goes_on_from_the_reasoning_of_the_one_before() {
+        for format in FORMATS {
+            let mut messages = tool_turn();
+            let render_refs = |messages: &[ChatMessage]| {
+                let refs: Vec<&ChatMessage> = messages.iter().collect();
+                render(format, &refs, &[calc()], true)
+            };
+            let plain = render_refs(&messages).text();
+            let asked = render_refs(&messages[..2]).text();
+            // Natural, and ended by the engine with the template's blank line.
+            for text in ["2 + 2, so I calculate.</think>", "Enough.\n\n</think>\n\n"] {
+                messages[2].reasoning = Some(Arc::new(Reasoning {
+                    text: text.into(),
+                    tokens: vec![1, 2, 3],
+                }));
+                let rendered = render_refs(&messages);
+                let after = rendered.text();
+                if !format.opens_think(true) {
+                    assert_eq!(after, plain, "{format:?}");
+                    continue;
+                }
+                let call = after
+                    .strip_prefix(&format!("{asked}{text}"))
+                    .unwrap_or_else(|| panic!("{format:?}: {after}"));
+                assert!(
+                    call.trim_start().starts_with("<tool_call>\n<function="),
+                    "{format:?}: {call}"
+                );
+                assert!(!after.contains("</think>\n\n\n"), "{format:?}: {after}");
+                // It stands alone, for the engine to put its tokens there.
+                let own: Vec<_> = rendered
+                    .pieces
+                    .iter()
+                    .filter(|p| p.reasoning.is_some())
+                    .collect();
+                assert!(matches!(own[..], [p] if p.text == text && !p.control));
+            }
+        }
+    }
+
+    /// The next step starts with the same pieces up to there, whatever follows now.
+    #[test]
+    fn every_step_after_a_result_marks_where_its_history_ends() {
+        for format in FORMATS {
+            let mut messages = tool_turn();
+            let render_refs = |messages: &[ChatMessage]| {
+                let refs: Vec<&ChatMessage> = messages.iter().collect();
+                render(format, &refs, &[calc()], true)
+            };
+            assert_eq!(render_refs(&messages[..2]).continuation_start, None);
+            messages.push(msg(ChatRole::System, "One call left."));
+            let before = render_refs(&messages);
+            let end = before.continuation_start.unwrap();
+            messages.pop();
+            messages.push(calling("", "3+3"));
+            messages.push(msg(ChatRole::Tool, "6"));
+            let after = render_refs(&messages);
+            assert_eq!(before.pieces[..end], after.pieces[..end], "{format:?}");
+            assert!(after.continuation_start > Some(end), "{format:?}");
+        }
     }
 
     /// Every whole tag inside a piece, which the engine would read as its token.

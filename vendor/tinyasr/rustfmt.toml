@@ -1,0 +1,2 @@
+# The source stays as upstream writes it.
+disable_all_formatting = true

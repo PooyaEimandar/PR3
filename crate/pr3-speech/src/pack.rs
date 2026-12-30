@@ -1,7 +1,7 @@
 //! PR3's own recognizer, the speech pack: for the languages this device's engines do not
 //! hear, such as Persian and Arabic on most phones and Macs. The microphone's raw audio
 //! is cut at the user's pauses into stretches a speech model transcribes on the device
-//! (Qwen3-ASR in the app); nothing is sent anywhere, and no audio is kept once a
+//! ([`Transcriber`](crate::Transcriber) in the app); nothing is sent anywhere, and no audio is kept once a
 //! session ends.
 //!
 //! A session reports what it has so far about once a second of speech, and repeats it
@@ -124,8 +124,8 @@ pub struct PackRecognizer {
 }
 
 impl PackRecognizer {
-    /// Hears the user in `locale` (a BCP 47 tag, for display: the model tells languages
-    /// apart itself).
+    /// Hears the user in `locale` (a BCP 47 tag, for display: `transcribe` hears that
+    /// language).
     pub fn new(locale: &str, microphone: Arc<dyn Microphone>, transcribe: Transcribe) -> Self {
         Self {
             locale: locale.to_string(),

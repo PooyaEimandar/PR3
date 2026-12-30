@@ -50,7 +50,7 @@ Can the same model complete useful tasks while the runtime prevents unauthorized
 
 ### 2.3 Research positioning
 
-[CaMeL](https://arxiv.org/abs/2503.18813) is a reference for separating model output from permission to act. PR3 evaluates [device-bound approvals](security.md#72-required-controls) with adversarial inputs. [Verus checks](quality-gates.md) cover specific approval and synchronization rules. The [benchmark protocol](benchmarks.md#81-equal-conditions-openjarvis-comparison) covers end-to-end behavior.
+[CaMeL](https://arxiv.org/abs/2503.18813) is a reference for separating model output from permission to act. PR3 evaluates [device-bound approvals](security.md#72-required-controls) with adversarial inputs. [Verus checks](quality-gates.md) cover specific approval, ability and synchronization rules. The [benchmark protocol](benchmarks.md#81-equal-conditions-openjarvis-comparison) covers end-to-end behavior.
 
 ## 3. Guiding Engineering Principles
 

@@ -6,7 +6,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-FAMILIES = ("control", "reason", "coding", "project", "record")
+FAMILIES = ("control", "reason", "coding", "project", "record", "program")
 
 #: Ends the prompt of every task whose answer is one value.
 ASK = "\n\nEnd your reply with one line of this form:\nANSWER: <your answer>"

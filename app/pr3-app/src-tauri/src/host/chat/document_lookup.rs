@@ -3,7 +3,20 @@ use super::*;
 use pr3_tool::documents::Inspection;
 mod table;
 
+/// Asks the model whether a message that names no file still asks about the last one.
+pub(crate) const FOLLOWUP_REQUEST: RequestId = RequestId(u64::MAX - 13);
+pub(crate) const FOLLOWUP_GRAMMAR: &str = r#"root ::= "Answer: in the file" | "Answer: elsewhere"
+"#;
+pub(crate) const FOLLOWUP_PROMPT: &str = include_str!("document-followup.txt");
+/// The judge sees this much of the best passages that share a word with the message:
+/// enough to tell what the file is about, and little for a phone to read.
+const EXCERPT_CHARS: usize = 240;
+const EXCERPTS: usize = 3;
+
 pub(crate) struct Lookup {
+    /// What a message that names no file has in common with the files of the question
+    /// before: only a hint until [`Host::about_files`] has judged it.
+    implicit: Option<Vec<String>>,
     pub inspection: Option<Inspection>,
     pub ids: Vec<i64>,
     pub query: String,
@@ -273,6 +286,7 @@ impl Host {
             field.unwrap_or(subject).chars().take(128).collect()
         };
         let mut rows = Vec::new();
+        let mut excerpts = Vec::new();
         if !ids.is_empty()
             && inspection.is_none()
             && !followup
@@ -294,16 +308,18 @@ impl Host {
                             std::cmp::Reverse(score),
                             &hit.source,
                             hit.first_line + offset,
+                            line,
                         ));
                     }
                 }
             }
             matches.sort_by_key(|m| m.0);
+            matches.truncate(6);
+            excerpts.extend(matches.iter().take(EXCERPTS).map(|m| clip(m.3)));
             rows.extend(
                 matches
                     .into_iter()
-                    .take(6)
-                    .map(|(_, id, line)| (id.clone(), line..=line)),
+                    .map(|(_, id, line, _)| (id.clone(), line..=line)),
             );
         }
         if implicit && rows.is_empty() {
@@ -318,8 +334,10 @@ impl Host {
             if hits.is_empty() {
                 return Ok(None);
             }
+            excerpts = matching_lines(&query, hits.iter().map(|hit| hit.text.as_str()));
         }
         Ok(Some(Lookup {
+            implicit: implicit.then_some(excerpts),
             rows,
             retrieved: Vec::new(),
             inspection,
@@ -330,6 +348,101 @@ impl Host {
             cell,
         }))
     }
+
+    /// Whether a message goes to the files `document_lookup` found for it. One that names
+    /// them does. For any other, a word in common is no reason to leave the chat ("Write a
+    /// birthday message" after a contract that says "write"), so the model judges it, as
+    /// it judges the other routes; without its clear yes the message stays in the chat.
+    pub(in crate::host) async fn about_files(
+        &self,
+        session: SessionId,
+        text: &str,
+        lookup: &Lookup,
+    ) -> Result<bool, HostError> {
+        let Some(excerpts) = &lookup.implicit else {
+            return Ok(true);
+        };
+        if excerpts.is_empty() || !self.backend().supports_search_routing() {
+            return Ok(false);
+        }
+        let before = self.tasks()?.said(session);
+        let payload = serde_json::json!({
+            "excerpts": excerpts,
+            "previous_question": before.iter().rev().nth(1).map(|q| clip(q)),
+            "latest_message": text,
+        });
+        let request = InferenceRequest {
+            id: FOLLOWUP_REQUEST,
+            session,
+            messages: vec![
+                Message::new(Role::System, FOLLOWUP_PROMPT.into(), now()),
+                Message::new(Role::User, payload.to_string(), now()),
+            ],
+            tools: Vec::new(),
+        };
+        let judged = self.infer(request, Arc::new(Mutex::new(|_| {}))).await?;
+        self.cancelled(session)?;
+        Ok(judged
+            .is_ok_and(|g| g.tool_calls.is_empty() && g.content.trim() == "Answer: in the file"))
+    }
+
+    /// Whether `text`, as the next message, would go to the last files, and how long
+    /// deciding that took.
+    #[cfg(test)]
+    pub(crate) async fn goes_to_files(&self, text: &str) -> (bool, std::time::Duration) {
+        let (session, _) = self.tasks().unwrap().begin(text, now());
+        let started = std::time::Instant::now();
+        let found = self
+            .document_lookup(session, text, &ChatControls::default())
+            .unwrap();
+        let used = match &found {
+            Some(lookup) => self.about_files(session, text, lookup).await.unwrap(),
+            None => false,
+        };
+        let took = started.elapsed();
+        self.tasks().unwrap().end(session, Ok(String::new()), now());
+        (used, took)
+    }
+}
+
+/// The lines of `passages` that share the most words with `query`, each cut to the part
+/// around the first of them. Searching goes by the same words.
+fn matching_lines<'a>(query: &str, passages: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let terms = pr3_memory::retrieval::document_terms(query);
+    let mut lines: Vec<_> = passages
+        .flat_map(str::lines)
+        .filter_map(|line| {
+            let lower = line.to_lowercase();
+            let mut words = lower.split(|c: char| !c.is_alphanumeric());
+            let shared = terms.iter().filter(|(term, prefix)| {
+                words
+                    .clone()
+                    .any(|word| word == term || (*prefix && word.starts_with(term)))
+            });
+            let count = shared.count();
+            let first = words.position(|word| {
+                terms
+                    .iter()
+                    .any(|(term, prefix)| word == term || (*prefix && word.starts_with(term)))
+            })?;
+            let before = line
+                .split_inclusive(|c: char| !c.is_alphanumeric())
+                .take(first)
+                .map(|word| word.chars().count())
+                .sum::<usize>();
+            let start = before.saturating_sub(EXCERPT_CHARS / 3);
+            let part = line.chars().skip(start).collect::<String>();
+            Some((std::cmp::Reverse(count), clip(&part)))
+        })
+        .collect();
+    lines.sort_by_key(|line| line.0);
+    lines.dedup_by(|a, b| a.1 == b.1);
+    lines.truncate(EXCERPTS);
+    lines.into_iter().map(|line| line.1).collect()
+}
+
+fn clip(text: &str) -> String {
+    text.chars().take(EXCERPT_CHARS).collect()
 }
 
 // Explicit instructions and directly requested form fields use the same quotation verifier.

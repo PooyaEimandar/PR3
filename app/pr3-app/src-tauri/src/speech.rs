@@ -114,14 +114,7 @@ impl Speech {
         let chosen = self.current().chosen.clone();
         let pack = app
             .try_state::<SpeechPack>()
-            .filter(|pack| pack.installed())
-            .map(|_| {
-                pr3_llamacpp::LANGUAGES
-                    .iter()
-                    .map(|(tag, _)| (*tag).to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |pack| pack.hears());
         #[cfg(feature = "e2e")]
         if let Some(scripted) = &self.scripted {
             return Ok(SpeechLanguages {
@@ -384,6 +377,7 @@ pub async fn start_listening(app: AppHandle, on_event: Channel<Hearing>) -> Resu
         if let Ok(voice) = current.voice() {
             voice.stop();
         }
+        crate::event_log::record(crate::event_log::Event::ListeningBegan);
         current
             .recognizer()?
             .start(Box::new(move |heard| {

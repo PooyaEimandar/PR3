@@ -132,7 +132,13 @@ impl PdfReader {
         })
     }
     pub fn finish(self) -> Result<String, String> {
-        serde_json::to_string(&self.0.finish()?).map_err(|e| e.to_string())
+        let document = self.0.finish()?;
+        serde_json::to_string(&serde_json::json!({
+            "pages": document.pages,
+            "ocr_pages": document.ocr_pages,
+            "notice": document.notice(),
+        }))
+        .map_err(|e| e.to_string())
     }
 }
 

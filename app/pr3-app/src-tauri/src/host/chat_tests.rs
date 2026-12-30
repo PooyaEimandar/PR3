@@ -1190,6 +1190,8 @@ fn live_advice_uses_interrupted_question_and_skips_stale_task_context() {
             assert_eq!(req.id, crate::voice_call::REQUEST);
             assert!(req.tools.is_empty());
             assert_eq!(req.messages.len(), 2);
+            // What the user told PR3 about itself comes along, as on every other turn.
+            assert!(req.messages[0].content.contains("PR3 was made by Ada."));
             let question = &req.messages[1].content;
             assert!(question.contains("Which material for the roof?"));
             assert!(question.ends_with("It needs to be waterproof."));
@@ -1202,7 +1204,19 @@ fn live_advice_uses_interrupted_question_and_skips_stale_task_context() {
             })
         }
     }
-    let host = crate::compose_host(Arc::new(LiveModel), Some(library()), None, 30, None).unwrap();
+    let store = library();
+    {
+        use pr3_memory::{MemoryStore, NewMemory, Provenance, Status};
+        let mut provenance = Provenance::proposed(SessionId(1), String::new(), now());
+        provenance.principal = pr3_tool::memory::PR3.into();
+        let fact = NewMemory {
+            text: "PR3 was made by Ada.".into(),
+            status: Status::Confirmed,
+            provenance,
+        };
+        store.lock().unwrap().remember(fact).unwrap();
+    }
+    let host = crate::compose_host(Arc::new(LiveModel), Some(store), None, 30, None).unwrap();
     let utterance = "It needs to be waterproof.";
     let session = {
         let mut tasks = host.tasks().unwrap();
@@ -1227,6 +1241,7 @@ fn live_advice_uses_interrupted_question_and_skips_stale_task_context() {
         research: false,
         documents: None,
         deep: None,
+        ability: None,
     };
     let actions = tauri::async_runtime::block_on(host.turn(session, routing, 0, |_| {})).unwrap();
     assert!(

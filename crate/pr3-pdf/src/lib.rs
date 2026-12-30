@@ -2,11 +2,15 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_macros))]
 
-use hayro::{hayro_syntax::Pdf, vello_cpu::color::palette::css::WHITE};
+use hayro::{
+    hayro_syntax::{Pdf, page::Page},
+    vello_cpu::color::palette::css::WHITE,
+};
 use pr3_photos::{MAX_EDGE, MAX_PIXELS, Scanner};
 
 mod fields;
 mod pdf_grid;
+mod weight;
 pub use fields::FieldQuery;
 pub use pdf_grid::merged_table;
 
@@ -20,6 +24,45 @@ pub struct Document {
     pub pages: Vec<String>,
     /// One-based page numbers where OCR contributed text.
     pub ocr_pages: Vec<u32>,
+    /// One-based numbers of pages that needed a scan and got none: past the limit of
+    /// scans for one file, too large, or not drawable. Their selectable text is kept.
+    pub skipped_pages: Vec<u32>,
+}
+
+impl Document {
+    /// What to tell the person who added the file, if anything is missing from it.
+    pub fn notice(&self) -> Option<String> {
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for &page in &self.skipped_pages {
+            match ranges.last_mut() {
+                Some((_, last)) if *last + 1 == page => *last = page,
+                _ => ranges.push((page, page)),
+            }
+        }
+        let list: Vec<_> = ranges
+            .iter()
+            .take(5)
+            .map(|(first, last)| {
+                if first == last {
+                    first.to_string()
+                } else {
+                    format!("{first}–{last}")
+                }
+            })
+            .collect();
+        let more = if ranges.len() > 5 { " and others" } else { "" };
+        match self.skipped_pages.len() {
+            0 => None,
+            1 => Some(format!(
+                "Page {} was not scanned, so text in its images can’t be found.",
+                list[0]
+            )),
+            _ => Some(format!(
+                "Pages {}{more} were not scanned, so text in their images can’t be found.",
+                list.join(", ")
+            )),
+        }
+    }
 }
 
 /// Use the text layer where possible. Render visible pages, never raw image
@@ -44,6 +87,7 @@ pub struct Reader {
     pending: std::collections::VecDeque<u32>,
     length: usize,
     pdf: Option<Pdf>,
+    weights: weight::Weights,
     scanner: Option<Scanner>,
 }
 
@@ -68,6 +112,7 @@ impl Reader {
         let mut result = Document {
             pages: Vec::with_capacity(total),
             ocr_pages: Vec::new(),
+            skipped_pages: Vec::new(),
         };
         let mut pending = std::collections::VecDeque::new();
         let mut length = total.saturating_sub(1); // form feeds in the native index
@@ -88,11 +133,11 @@ impl Reader {
                             .any(|im| im.width.saturating_mul(im.height) >= 250_000)
                     }))
             {
-                pending.push_back(page);
-                if pending.len() > MAX_SCANS {
-                    return Err(format!(
-                        "Split this PDF into files of at most {MAX_SCANS} scanned pages."
-                    ));
+                // Never lose the text of a long file to the pages that have none.
+                if pending.len() < MAX_SCANS {
+                    pending.push_back(page);
+                } else {
+                    result.skipped_pages.push(page);
                 }
             }
             length += body.len();
@@ -104,19 +149,22 @@ impl Reader {
         let pdf = if pending.is_empty() {
             None
         } else {
-            check_images(&doc)?;
             drop(doc);
-            let pdf = Pdf::new(bytes.to_vec()).map_err(|_| "Could not render this PDF")?;
-            if pdf.pages().len() != total {
-                return Err("Could not match scanned pages to PDF page numbers".into());
+            // Page numbers have to mean the same page to both readers.
+            let pdf = Pdf::new(bytes.to_vec()).ok();
+            let pdf = pdf.filter(|pdf| pdf.pages().len() == total);
+            if pdf.is_none() {
+                result.skipped_pages.extend(pending.drain(..));
+                result.skipped_pages.sort_unstable();
             }
-            Some(pdf)
+            pdf
         };
         Ok(Self {
             result,
             pending,
             length,
             pdf,
+            weights: weight::Weights::default(),
             scanner: None,
         })
     }
@@ -146,7 +194,14 @@ impl Reader {
     ) -> Result<(), String> {
         let page = self.next_scan().ok_or("No pending pages")?;
         let pdf = self.pdf.as_ref().ok_or("Missing PDF renderer")?;
-        let text = scan(pdf, page, recognize)
+        let drawn = &pdf.pages()[page as usize - 1];
+        let Some(scale) = scale(drawn).filter(|_| self.weights.allow(drawn)) else {
+            let at = self.result.skipped_pages.partition_point(|p| *p < page);
+            self.result.skipped_pages.insert(at, page);
+            self.pending.pop_front();
+            return Ok(());
+        };
+        let text = scan(drawn, scale, recognize)
             .map_err(|e| format!("Could not scan PDF page {page}: {e}"))?;
         let body = &mut self.result.pages[page as usize - 1];
         let existing = body
@@ -180,54 +235,29 @@ impl Reader {
             return Err("PDF import incomplete".into());
         }
         if self.result.pages.iter().all(|s| s.trim().is_empty()) {
+            if !self.result.skipped_pages.is_empty() {
+                return Err("Could not scan the pages of this PDF. If they are very large, save them at 300 dpi and import the file again.".into());
+            }
             return Err("No readable text found in this PDF, including after offline OCR.".into());
         }
         Ok(self.result)
     }
 }
 
-// Bound source bitmaps separately from the output raster. Large compressed
-// images can require far more memory to decode than the final page.
-fn check_images(doc: &lopdf::Document) -> Result<(), String> {
-    for object in doc.objects.values() {
-        let Ok(stream) = object.as_stream() else {
-            continue;
-        };
-        let dict = &stream.dict;
-        if !dict
-            .get(b"Subtype")
-            .and_then(lopdf::Object::as_name)
-            .is_ok_and(|s| s == b"Image")
-        {
-            continue;
-        }
-        let size = |key| {
-            dict.get(key)
-                .and_then(|obj| doc.dereference(obj))
-                .and_then(|(_, obj)| obj.as_i64())
-                .unwrap_or(0)
-        };
-        let (w, h) = (size(b"Width"), size(b"Height"));
-        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) || w * h > 24_000_000 {
-            return Err("PDF contains an invalid image or one over 24 megapixels.".into());
-        }
-    }
-    Ok(())
-}
-
-fn scan(
-    pdf: &Pdf,
-    number: u32,
-    recognize: impl FnOnce(&[u8], u32, u32) -> Result<String, String>,
-) -> Result<String, String> {
-    let page = &pdf.pages()[number as usize - 1];
+/// How far to enlarge a page for recognition, unless it is too thin to show words.
+fn scale(page: &Page<'_>) -> Option<f32> {
     let (w, h) = page.render_dimensions();
     let scale = (MAX_EDGE as f32 / w.max(h))
         .min((MAX_PIXELS as f32 / (w * h)).sqrt())
         .min(4.);
-    if !w.is_finite() || !h.is_finite() || w.min(h) * scale < 8. || scale <= 0. {
-        return Err("Invalid page dimensions".into());
-    }
+    (w.is_finite() && h.is_finite() && w.min(h) * scale >= 8. && scale > 0.).then_some(scale)
+}
+
+fn scan(
+    page: &Page<'_>,
+    scale: f32,
+    recognize: impl FnOnce(&[u8], u32, u32) -> Result<String, String>,
+) -> Result<String, String> {
     let pixmap = hayro::render(
         page,
         &hayro::RenderCache::new(),

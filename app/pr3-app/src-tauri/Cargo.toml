@@ -41,7 +41,7 @@ base64 = "0.22"
 tempfile = "3"
 pr3-core = { workspace = true, features = ["std"] }
 # `voice`: calls with LFM3-Omni (voice_call.rs); Android compiles it but offers no calls.
-pr3-llamacpp = { path = "../../../crate/pr3-llamacpp", features = ["audio", "voice"] }
+pr3-llamacpp = { path = "../../../crate/pr3-llamacpp", features = ["voice"] }
 pr3-memory = { workspace = true, features = ["std"] }
 pr3-memory-sqlite = { path = "../../../crate/pr3-memory-sqlite" }
 pr3-tool = { path = "../../../crate/pr3-tool" }
@@ -53,6 +53,9 @@ serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 tauri = { version = "2.12.4", features = [] }
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+# PR3's log on the device (event_log.rs): its own events only, never those of libraries.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 # All outbound HTTPS clients use the same ML-KEM-capable provider and Mozilla roots.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
@@ -70,6 +73,8 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 # The computer's name, shown on paired phones.
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 gethostname = "1"
+# The folders abilities work on, and the box their programs run in (project.rs).
+pr3-workspace = { path = "../../../crate/pr3-workspace" }
 # The save dialog for an exported task (share.rs); GTK on Linux, as Tauri itself uses.
 rfd = { version = "0.17", default-features = false, features = ["gtk3"] }
 

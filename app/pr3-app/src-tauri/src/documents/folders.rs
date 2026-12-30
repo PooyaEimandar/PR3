@@ -403,35 +403,36 @@ fn scan(
                 if known.get(&entry.key) == Some(&stamp) {
                     return Ok(false);
                 }
-                let text = match extract::extract_with_progress(&entry.name, &bytes, |_, _| {
+                let file = match extract::extract_with_progress(&entry.name, &bytes, |_, _| {
                     if current() {
                         Ok(())
                     } else {
                         Err("Scan stopped".into())
                     }
                 }) {
-                    Err(e)
-                        if e == "Unsupported binary file"
-                            || e == "No searchable text in this file" =>
-                    {
+                    _ if !current() => return Ok(false),
+                    // The same bytes fail the same way, and reading them can take a
+                    // phone minutes: try again only once the file has changed.
+                    Err(e) => {
                         db.lock()
                             .map_err(|_| "Library unavailable")?
                             .skip_folder_file(folder.id, &entry.key, &stamp)
                             .map_err(|e| e.to_string())?;
-                        progress.skipped += 1;
-                        return Ok(false);
+                        if e == "Unsupported binary file" || e == "No searchable text in this file"
+                        {
+                            progress.skipped += 1;
+                            return Ok(false);
+                        }
+                        return Err(e);
                     }
-                    result => result?,
+                    Ok(file) => file,
                 };
-                if !current() {
-                    return Ok(false);
-                }
                 let index = || -> Result<(), String> {
                     db.lock()
                         .map_err(|_| "Library unavailable")?
                         .index_file_snapshot(
                             &entry.name,
-                            &text,
+                            &file.text,
                             &bytes,
                             Some((folder.id, &entry.key, &stamp)),
                         )
@@ -448,6 +449,9 @@ fn scan(
                         index()?;
                     }
                     result => result?,
+                }
+                if let Some(notice) = &file.notice {
+                    progress.problem(&format!("{}: {notice}", entry.name));
                 }
                 Ok(true)
             })();
@@ -495,6 +499,79 @@ mod tests {
                 .and_then(|()| fs::File::open(path))
                 .map_err(|e| e.to_string())
         }
+    }
+    #[test]
+    fn a_file_that_cannot_be_read_is_tried_again_only_once_it_changed() {
+        // Shows words nowhere, so every page of it goes through text recognition.
+        const DRAWING: &[u8] = b"%PDF-1.5
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Count 1 /Kids [3 0 R] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >> endobj
+4 0 obj << /Length 22 >> stream
+1 0 0 rg 9 9 80 80 re f
+endstream endobj
+trailer << /Size 5 /Root 1 0 R >>
+";
+        struct Counting {
+            stamp: std::cell::Cell<&'static str>,
+            opened: std::cell::Cell<usize>,
+            path: std::path::PathBuf,
+        }
+        impl Tree for Counting {
+            fn children(&self, _: Option<&str>) -> Result<Vec<Entry>, String> {
+                Ok(vec![Entry {
+                    key: "drawing.pdf".into(),
+                    name: "drawing.pdf".into(),
+                    directory: false,
+                    stamp: Some(self.stamp.get().into()),
+                    size: None,
+                }])
+            }
+            fn open(&self, _: &str) -> Result<fs::File, String> {
+                self.opened.set(self.opened.get() + 1);
+                fs::File::open(&self.path).map_err(|e| e.to_string())
+            }
+        }
+        let path = std::env::temp_dir().join(format!("pr3-drawing-{}.pdf", std::process::id()));
+        fs::write(&path, DRAWING).unwrap();
+        let db: Library = Arc::new(Mutex::new(
+            pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+        ));
+        db.lock()
+            .unwrap()
+            .allow_document_folder("grant", "Drawings")
+            .unwrap();
+        let folder = db.lock().unwrap().document_folders().unwrap().remove(0);
+        let tree = Counting {
+            stamp: std::cell::Cell::new("one"),
+            opened: std::cell::Cell::new(0),
+            path: path.clone(),
+        };
+        let walk = |current: &dyn Fn() -> bool| {
+            let mut progress = Progress::default();
+            scan(&tree, &db, &folder, current, &|| false, &mut progress).unwrap();
+            progress
+        };
+        // A scan that is stopped has learned nothing about the file.
+        let left = std::cell::Cell::new(3);
+        let stopping = || {
+            left.set(left.get() - 1);
+            left.get() >= 0
+        };
+        assert_eq!(walk(&stopping).errors, 0);
+        assert_eq!(tree.opened.get(), 1);
+        // The reason is given once, and the file is left alone from then on.
+        let first = walk(&|| true);
+        assert_eq!((first.errors, tree.opened.get()), (1, 2));
+        assert!(
+            first.message.starts_with("drawing.pdf: No readable text"),
+            "{}",
+            first.message
+        );
+        assert_eq!((walk(&|| true).errors, tree.opened.get()), (0, 2));
+        tree.stamp.set("two");
+        assert_eq!((walk(&|| true).errors, tree.opened.get()), (1, 3));
+        fs::remove_file(path).unwrap();
     }
     #[test]
     fn a_full_library_makes_room_by_clearing_replaced_copies() {

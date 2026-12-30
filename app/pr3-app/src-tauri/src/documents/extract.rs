@@ -5,14 +5,20 @@ mod merged;
 pub(super) const MAX_FILE: usize = pr3_pdf::MAX_FILE;
 
 pub fn extract(name: &str, bytes: &[u8]) -> Result<String, String> {
-    extract_with_progress(name, bytes, |_, _| Ok(()))
+    extract_with_progress(name, bytes, |_, _| Ok(())).map(|file| file.text)
+}
+
+pub struct Extracted {
+    pub text: String,
+    /// What the person who added the file should know is missing from `text`.
+    pub notice: Option<String>,
 }
 
 pub fn extract_with_progress(
     name: &str,
     bytes: &[u8],
     progress: impl FnMut(u32, u32) -> Result<(), String>,
-) -> Result<String, String> {
+) -> Result<Extracted, String> {
     if bytes.len() > MAX_FILE {
         return Err("Maximum file size is 64 MiB".into());
     }
@@ -20,8 +26,13 @@ pub fn extract_with_progress(
         .rsplit_once('.')
         .map(|(_, s)| s.to_ascii_lowercase())
         .unwrap_or_default();
+    let mut notice = None;
     let text = match ext.as_str() {
-        "pdf" => pr3_pdf::read(bytes, progress)?.pages.join("\x0c"),
+        "pdf" => {
+            let document = pr3_pdf::read(bytes, progress)?;
+            notice = document.notice();
+            document.pages.join("\x0c")
+        }
         "docx" => docx(bytes)?,
         _ => {
             if bytes.len() > MAX_DOCUMENT_BYTES {
@@ -50,7 +61,7 @@ pub fn extract_with_progress(
     if text.trim().is_empty() {
         return Err("No searchable text in this file".into());
     }
-    Ok(text)
+    Ok(Extracted { text, notice })
 }
 
 fn docx(bytes: &[u8]) -> Result<String, String> {

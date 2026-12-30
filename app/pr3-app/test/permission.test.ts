@@ -9,7 +9,9 @@ const read = (path: string): string => readFileSync(new URL(path, import.meta.ur
 const group = (match: RegExpMatchArray | null): string => match?.[1] ?? '';
 
 function registered(): Set<string> {
-  const handler = group(/generate_handler!\[([^\]]*)\]/.exec(read('../src-tauri/src/lib.rs')));
+  // A command only some systems have carries a #[cfg(…)].
+  const source = read('../src-tauri/src/lib.rs').replace(/#\[cfg\([^\]]*\)\]/g, '');
+  const handler = group(/generate_handler!\[([^\]]*)\]/.exec(source));
   assert.ok(handler, 'lib.rs registers its commands with generate_handler!');
   const names = handler.replace(/\w+::/g, '').replace(/[{}]/g, ',').split(',').map(n => n.trim());
   return new Set(names.filter(n => n !== ''));

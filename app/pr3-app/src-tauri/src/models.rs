@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use tauri::{Emitter, Manager};
 
 use crate::config::{Config, Device, ModelEntry};
+use crate::event_log::{self, Event};
 use crate::host::{Backend, Host, LoadingBackend, MockBackend};
 use crate::llama;
 use crate::network;
@@ -101,7 +102,8 @@ pub fn agent() -> ureq::Agent {
     agent_for(true)
 }
 
-fn agent_for(https_only: bool) -> ureq::Agent {
+/// `https_only` is false only for tests, whose server is on this computer.
+pub(crate) fn agent_for(https_only: bool) -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(crate::https::tls_config())
         .https_only(https_only)
@@ -220,7 +222,7 @@ pub fn download(
     Ok(())
 }
 
-fn hex_digest(digest: &[u8]) -> String {
+pub(crate) fn hex_digest(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -821,6 +823,10 @@ impl Models {
             if host.is_shutting_down() {
                 return;
             }
+            let began = Instant::now();
+            event_log::record(Event::ModelLoading {
+                mb: path.metadata().map_or(0, |m| m.len() / (1024 * 1024)),
+            });
             let loaded = (|| {
                 let mut deep_context = None;
                 // PR3_MODEL is an explicit user path with no catalog pin.
@@ -849,10 +855,14 @@ impl Models {
             match loaded {
                 Ok(backend) => {
                     eprintln!("PR3: loaded {} from {}", backend.label(), path.display());
+                    event_log::record(Event::ModelReady {
+                        took: began.elapsed(),
+                    });
                     crate::set_backend(&handle, Arc::new(backend));
                 }
                 Err(e) => {
                     eprintln!("PR3: {e}");
+                    event_log::record(Event::ModelFailed);
                     *running = Running::default();
                     crate::set_backend(&handle, Arc::new(MockBackend::failed_model(&e)));
                 }

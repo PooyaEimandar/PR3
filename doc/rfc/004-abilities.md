@@ -2,7 +2,7 @@
 
 Part of the [PR3 documentation](../README.md).
 
-**Status:** Proposed, in discussion with the owner (26 December 2026). The order of the first three abilities and the languages are settled; [Sec. 13](#13-decisions-for-the-owner) lists what is open. Only steps 1 and 2 of [Sec. 9](#9-order-of-work) are built, for review. **Purpose:** keep today's PR3 as the base and let the user add abilities on top, so that PR3 finishes harder work: first Programming, then Gaming in 2D and 3D, then Animation.
+**Status:** Proposed, in discussion with the owner (28 December 2026). The order of the first three abilities and the languages are settled; [Sec. 13](#13-decisions-for-the-owner) lists what is open. Steps 1 to 4 of [Sec. 9](#9-order-of-work) are built, steps 3 and 4 for review. Step 5 gave its answer: Programming needs no model of its own ([Sec. 8](#8-when-an-ability-gets-its-own-model)). PR3 offers no ability yet: Programming waits for its guide to be on GitHub and for the security review of its box. **Purpose:** keep today's PR3 as the base and let the user add abilities on top, so that PR3 finishes harder work: first Programming, then Gaming in 2D and 3D, then Animation.
 
 ## 1. Proposal
 
@@ -37,28 +37,33 @@ A second large model also has a price. Qwen4 is a 33 GB download that PR3 offers
 
 ## 3. What is in an ability
 
-One manifest per ability, in the same style as the models in [`config/pr3.toml`](../../config/pr3.toml):
+One manifest per ability in [`config/pr3.toml`](../../config/pr3.toml), beside the models:
 
 ```toml
 [ability.programming]
 name = "Programming"
+about = "Changes a program in a folder you choose, runs its tests, and shows you every change before it is applied."
 version = 1
-needs = { device = "desktop", memory_gb = 48 }
+needs = { device = "mac", memory_gb = 48 }
 permissions = ["workspace.read", "workspace.write", "program.run"]
-tools = ["list_files", "search_files", "read_file", "replace_text", "write_file", "run_check"]
+tools = ["list_files", "search_files", "read_file", "replace_text", "write_file", "delete_file", "run_check"]
 check = "run_check"
 limits = { context = 65536, answer = 16384, thinking = 16384, rounds = 40, calls = 200 }
-guide = { file = "programming.md", sha256 = "…", size = 0 }
+guide = { revision = "…", file = "programming.md", sha256 = "…", size = 0 }
 # model = "…"   Added only when Sec. 8 says so.
 ```
 
 | Part | Where it comes from |
 |---|---|
-| Guide, manifest, model | Downloaded. Pinned to a revision, size and SHA-256, and resumable, as [models](../../app/pr3-app/src-tauri/src/models.rs) and the speech pack are today. |
+| Manifest | Ships inside PR3, so that no download can widen what an ability may touch. A new ability or version therefore comes with an app update. |
+| Guide | A text file of at most 32 KiB in the folder `ability` of PR3's own repository. Downloaded, resumable, and pinned to a commit, size and SHA-256, as [models](../../app/pr3-app/src-tauri/src/models.rs) are today. |
+| Model | Downloaded like today's models, if Sec. 8 ever adds one. Not built: a manifest that names one is refused. |
 | Tools | Ship inside PR3, reviewed, and stay off until an ability turns them on. [ADR-004](../adr/004-wasm-tool-runtime.md) chose this for tools, and the app stores restrict downloaded code. |
 | Limits | Applied only while the ability is in use, and cut to what the device can hold. |
 
 So the first download of Programming is tiny. It becomes large only if a model joins it.
+
+**Permissions.** There are three: read the folder the user chose, change files in a copy of it, and run programs without network access. Adding an ability agrees to the ones on its card. An ability may use a tool only if its manifest lists the tool, the user agreed to everything the tool needs, and this version of PR3 still allows it. Verus proves that rule for every input ([Sec. 12](../quality-gates.md)). An update that needs more says so on the card, and the old version works until the user agrees.
 
 ## 4. What the user sees
 
@@ -66,6 +71,12 @@ So the first download of Programming is tiny. It becomes large only if a model j
 - **In a chat.** The user picks an ability beside the Web switch. PR3 may also offer one that fits the request, in one line: "Use Programming for this?" One tap starts it, and the first time the user also picks the folder. It never starts or downloads an ability by itself, because the work takes minutes and changes files. Before release the offers are tested on ordinary questions; if they come too often, they stay off.
 - **During long work.** The current step, the time so far and **Stop**. The user can leave the chat and return, as with other tasks.
 - **At the end.** What changed, which checks ran and their result. If a check did not run, PR3 says that instead of claiming success.
+
+**What step 3 built of this:** the cards, the choice per chat, Stop, and the line at the end that says whether the check passed, failed, did not run, or ran before the last change. PR3 writes that line from its own record, so the model cannot claim a check.
+
+**What step 4 added:** a folder button beside the ability, each step in words, and a card at the end of the chat with every changed file, its differences and **Apply to my folder**, **Discard** and **Undo**. Still missing is PR3 offering an ability by itself; the user picks it.
+
+**One message, one kind of source.** With an ability, a message uses no Web, attached files, saved documents, memory notes or deep work switch. An ability cannot use a tool that needs the user's approval, so it cannot send anything. A thread that already read outside text needs a new thread for an ability. Spoken messages and calls stay as they are.
 
 Only the chosen ability's tools and guide enter the prompt. Adding ten abilities does not slow down or confuse an ordinary chat.
 
@@ -97,6 +108,34 @@ A phone runs a finished program but does not build one from Rust, because the co
 
 Safe Rust rules out most memory errors at compile time, PR3 can fix what the compiler reports, and Verus can prove a rule that must always hold (Sec. 14).
 
+**What is built.** All six rules above hold in the app on a Mac:
+
+- [`pr3-workspace`](../../crate/pr3-workspace) copies the folder, without secrets, and holds the seven tools. Before each message the copy takes over what the user changed in the folder since. A file that both changed stays as PR3 has it, and applying it stops with a message instead of writing over the user's version.
+- `run_check` finds the project's parts by their files. For Rust it runs the tests, Clippy and, if the project names it, the WebAssembly build. For TypeScript and JavaScript it runs the project's own type check and tests, for Python the tests. A check in which no test ran counts as failed.
+- [Security](../security.md#the-project-folder-and-its-box) describes the box, how it is tested and what it does not stop.
+- The guide is [`ability/programming.md`](../../ability/programming.md). It asks for the project's rules first, then the smallest change, then a test for each rule that has none.
+
+Not possible yet: tests that talk to a server on the same computer, packages that are not installed, and packages of a Node workspace that link to each other. PR3 does not format the code either, so a project that uses `cargo fmt` or Prettier needs one run of it after applying.
+
+**What it achieved** on 26 December 2026, with Qwen4-35B-A3B on the six project tasks of the hard suite, twice with different seeds:
+
+| | Deep work (step 2) | Programming |
+|---|---:|---:|
+| Solved | 8 of 12 | **10 of 12** (5 and 5 of 6) |
+
+- The task it missed both times asks for a settings loader with many small rules. PR3's own tests passed, and the hidden ones found a rule it had read differently or overlooked. In both answers it named rules it was not sure of.
+- Twelve results are few, and the guide was written after seeing where deep work failed on this suite. So the gain is likely, not proven. Real projects chosen by the owner are the better test, and they are still open.
+- Other work ran on the Mac at the same time, so the times of these runs say nothing. After them, four small faults in the copy and one in the box were fixed. The guide stayed the same.
+
+Two made-up jobs also ran in PR3's own window, from choosing the folder to **Apply to my folder**, and were judged by tests that PR3 never saw:
+
+| Job, in Rust | Time | Hidden tests |
+|---|---:|---:|
+| Correct a small expense program and give it a new option | 9 minutes, beside another run | 4 of 5: a line of only spaces did not count as blank |
+| The rules of a small grid game, from an empty folder | 7½ minutes | 5 of 5 |
+
+The first try of the game was stopped after 25 minutes, beside another run. The game itself was right after six, but Qwen kept drawing the small maps in its own tests wrongly and repaired them one by one. A job ends after 40 steps at the latest.
+
 Rust alone is possible, but a web page still needs a little JavaScript to reach the browser, and most existing web projects are written in JavaScript or TypeScript.
 
 PR3 gets good at Rust without training its own model. Qwen writes the code; PR3 runs the compiler, Clippy and the tests, gives the errors back, and repeats until they pass. It also needs more steps than today and good Rust examples and documentation to look up. A set of Rust tasks in the hard suite measures the progress, and Rust is ready only when PR3 solves them reliably.
@@ -118,7 +157,7 @@ The run stopped there, as planned beforehand: with 11 fixed, most of the 21 are 
 
 What the repair test does not show: nine of the bugs were not tried, it ran once, and none of the work was a whole new feature.
 
-PR3 uses the language tools already on the computer and says which one is missing; it installs none. TypeScript has not been measured yet and needs its own tasks in the suite before release.
+PR3 uses the language tools already on the computer and says which one is missing; it installs none. The suite now has four larger tasks in Rust and two in TypeScript. In the first run of [Sec. 8](#8-when-an-ability-gets-its-own-model), Qwen4 solved one of the four and neither of the two, so by the measure above neither language is ready for programs of that size.
 
 ## 6. The second ability: Gaming, 2D and 3D
 
@@ -159,7 +198,28 @@ It draws, it does not film: shapes, charts, characters made by code and explaine
 - It fits the device, including the time to swap models.
 - Its licence allows PR3 to offer it, and the download is pinned.
 
-**Qwen3.8-27B** is the first to test, because PR3 already offers it. If it loses to Qwen4, Programming ships without a model. For computers with much more memory, Qwen3-Coder-Next is a second candidate.
+**Two candidates were tested for Programming:** Qwen3.8-27B, because PR3 already offers it, and Qwen3-Coder-Next, for computers with much more memory.
+
+**The answer is no for both** (28 December 2026). Programming ships without a model and uses Qwen4, which PR3 already runs. The rule, the tasks and the limits were written down before the first run. The tasks are the hard suite's six small projects and ten new, larger programs in Rust, Python and TypeScript, judged by hidden tests.
+
+| First run (seed 7) | Qwen4-35B-A3B | Qwen3.8-27B | Qwen3-Coder-Next |
+|---|---:|---:|---:|
+| Small projects solved | 5 of 6 | 3 of 6 | 1 of 6 |
+| Larger programs solved | 1 of 10 | 0 of 10 | 0 of 10 |
+| **Both** | **6 of 16** | **3 of 16** | **1 of 16** |
+| Easy controls solved | 6 of 6 | 6 of 6 | 6 of 6 |
+| Stopped at 25 minutes | 7 | 13 | 6 |
+| Writes, in tokens a second | 45 | 11 | 48 |
+| Size of the files | 32.9 GB | 19.0 GB | 48.4 GB |
+
+- **How it was settled.** With seeds 8 and 9, Qwen4 repeated the six tasks it had solved, and solved five and then two of them. Each candidate then went on, its shortest tasks first, until it could not have won even by solving everything left. That took 20 more runs for the 27B, which solved five, and nine for the coder, which solved one. What Qwen4 did not repeat counted as failed for it, which favours the candidates. This order was chosen after the first run; the rule was not changed.
+- **On the runs both have done,** Qwen4 solved 12 of 25 against 8 for the 27B, and 10 of 21 against 2 for the coder.
+- **The 27B is too slow for this work.** 27 of its 36 runs were stopped at 25 minutes. Of the nine it finished, it solved six. So the result does not say that it reasons worse. The app has no such time limit, but the same work would take about four times as long. It is what PR3 runs on computers with 30 to 48 GB, which is one more reason for Programming to ask for 48.
+- **The coder does not work well with PR3's tools.** It does not think before a step. It asked for tools and arguments that PR3 does not offer and repeated them after a refusal, and it often stopped as soon as the visible tests passed. PR3 cannot run its chat format yet, so it ran from a copy of PR3 that writes it, checked against the maker's own template. It also spent about two thirds of its time on the larger programs reading the conversation again, but it solved only two of the 13 runs it finished.
+- **Memory, swapping and licences** were not looked at further, because both had failed the first condition.
+- **Larger programs are still beyond PR3.** Qwen4 solved one of the ten, and not again in two more tries. In the first run, seven of its nine failures ran out of time and two had one detail wrong. Programming is for small projects for now.
+
+The tasks are few, were written for the suite, and ran on one Mac (M2 Max, 96 GB). Programming's guide was written while testing with Qwen4 on the small projects, which may favour it there. A new model can be put to the same test with [`compare.py`](../../bench/hard/README.md#compare-models).
 
 **If the base model cannot do the work at all,** the ability brings its own model. Realistic video is the example. There is no base score to beat, so candidates are compared with each other. The last two conditions still apply, and the card shows the download size and the measured time for one clip before the user downloads anything.
 
@@ -173,9 +233,9 @@ Each step ends with something to measure. The next one starts only if the result
 |---|---|---|
 | 1 | Stop ending long tasks early: refuse a pointless repeat instead of ending the turn, return to work when the answer step asks for a tool, and answer a message's calls in the order they were made. **Built, for review.** | The project tasks no longer end in either error. On the first run all six ended with an answer; before, three did not. Three of six were solved, against four before, so this makes PR3 finish and does not by itself make it solve more. |
 | 2 | Deep work on computers: raised limits, progress and Stop, for the base model. Thinking before a tool step gets its own allowance that ends in a decision: one project spent 32,000 tokens thinking and changed nothing. **Built, for review.** Both seeds repeat the gain (Sec. 2). With Qwen4 it takes about 1.5 GB more memory while it runs, 2.0 GB in all beside the 31 GB model. Not yet tried on a 48 GB computer, so this step is not finished. | The suite repeats its gain on two seeds, and memory use is known on a 48 GB computer |
-| 3 | The ability package: manifest, download, Settings card, choice per chat | An ability can be added, updated, interrupted and removed without touching the base |
-| 4 | **Programming** on the Mac, as in Sec. 5 | It beats step 2 on the project tasks and on real small projects chosen by the owner |
-| 5 | Compare models for Programming | Sec. 8 gives a clear yes or no |
+| 3 | The ability package: manifest, download, Settings card, choice per chat. **Built, for review**, and tried with a test ability in the app's own window: added, stopped, resumed, used, updated, killed during the update, and removed. A saved memory and the ordinary chat were the same afterwards. Not yet tried on a phone or on Windows. | An ability can be added, updated, interrupted and removed without touching the base |
+| 4 | **Programming** on the Mac, as in Sec. 5. **Built, for review.** It solved 10 of 12 project tasks, against 8 with step 2. Open: real projects of the owner's, and the security review of its box. | It beats step 2 on the project tasks and on real small projects chosen by the owner |
+| 5 | Compare models for Programming. **Done.** Neither Qwen3.8-27B nor Qwen3-Coder-Next beat Qwen4, so Programming ships without a model. | Sec. 8 gives a clear yes or no |
 | 6 | **Gaming in 2D**: files, sound, saved progress, WebAssembly in Canvas, and PR3 playing what it made | On a set of game requests, more games pass PR3's play test than Canvas makes with step 2's limits, and the owner enjoys playing them |
 | 7 | **Gaming in 3D**: the library, scenes, camera and light | The same test on 3D requests, at a measured frame rate on the Mac |
 | 8 | **Animation**: script, exact timing and Record | Every recorded file has the planned length and scenes, and the owner accepts how a set of them looks |
@@ -216,7 +276,7 @@ After Animation, I would do **Data analysis** next. Its answers can be checked e
 
 - **Slow answers.** Deep work takes minutes. It should start only when the user picks an ability or agrees to it.
 - **Smaller devices.** The raised limits were measured only with Qwen4 on a 96 GB Mac. Phones and the smaller models need their own test before any promise.
-- **Running code.** This is the largest new permission in PR3. The box in Sec. 5 needs its own security review before release.
+- **Running code.** This is the largest new permission in PR3. The box in Sec. 5 is built and attacked by its own tests, and needs a security review by someone else before release.
 - **3D is harder to get right.** The model must place cameras, light and shapes it cannot see. That is why 2D and the play test come first.
 - **Scope.** [Applications](../applications.md) places developer tools outside this repository, and the [roadmap](../roadmap.md) listed coding under later work. Abilities are an exception to both, so they must stay easy to remove: the base never depends on one.
 
@@ -242,6 +302,7 @@ After Animation, I would do **Data analysis** next. Its answers can be checked e
 2. **Is the loop in Sec. 14 how PR3 should improve itself?** The owner asked for it on 26 December 2026; its stages and limits are my proposal.
 3. **Is Sec. 15 how PR3 should build products?** The owner asked for a fixed routine on 26 December 2026; the routine and the design approach are my proposal.
 4. **Which 2D game comes first?** I suggest one seen from above, on a grid (Sec. 15).
+5. **May a new ability need an app update?** Step 3 ships the manifests inside PR3. A signed list that PR3 downloads would be quicker to change, but needs a signing key and a way to withdraw an ability. I suggest keeping it as built until there are several abilities.
 
 ## 14. How PR3 improves itself
 
@@ -287,7 +348,7 @@ A test shows that code is right for the inputs it tries. [Verus](https://github.
 | Tests, random tests and fuzzing | No fault in the inputs that were tried | All code, as today |
 | Verus | A rule holds for every input | Small parts where one mistake is serious |
 
-1. **Start with approvals.** The rules of the policy and the gate are proven in [`rule.rs`](../../crate/pr3-core/src/trusted/rule.rs), and CI checks them on every change ([Sec. 12](../quality-gates.md)), with the sync rules in [`merge.rs`](../../crate/pr3-memory-sqlite/src/merge.rs). Next is the gate's one-use rule: an approval never works twice. After that come the permissions of an ability, when they are built.
+1. **Start with approvals.** The rules of the policy and the gate are proven in [`rule.rs`](../../crate/pr3-core/src/trusted/rule.rs), and CI checks them on every change ([Sec. 12](../quality-gates.md)), with the sync rules in [`merge.rs`](../../crate/pr3-memory-sqlite/src/merge.rs). Next is the gate's one-use rule: an approval never works twice. The permissions of an ability are proven too, in [`permission.rs`](../../crate/pr3-core/src/permission.rs).
 2. **The owner approves the rules, and PR3 may write the proofs.** A proof needs no trust in the model, because Verus accepts it or not. A wrong rule is the danger, so PR3 cannot change one.
 3. **PR3 does not write the first proofs.** On [VeruSAGE-Bench](https://arxiv.org/abs/2512.18436), where the rules are given and only the proof is missing, the best model finished 94% of 849 tasks. Qwen3.5 with 397 billion parameters finished 45%. PR3's Qwen4 is newer but has less than a tenth of the size and has not been tried, so it gets a small test first.
 4. **PR3 builds without Verus.** The proofs run as a separate job. Verus has its own Rust version, supports [only a part of Rust](https://verus-lang.github.io/verus/guide/features.html), and says of itself that features may be missing or broken. The rules therefore go into small functions without serialization or debug output, which it does not support.
@@ -303,7 +364,7 @@ The goal: PR3 takes an idea, researches it, designs it, builds it in small steps
 | Work | Qwen4 with deep work |
 |---|---|
 | Fix a real bug in PR3's code | 11 of 12 ([bench/repair](../../bench/repair/README.md)) |
-| Repair or extend a small program | 8 of 12 (Sec. 2) |
+| Repair or extend a small program | 10 of 12 with Programming (Sec. 5), 8 of 12 before |
 | Build a feature from a description | Not measured |
 | Build a product | Not measured |
 
@@ -356,7 +417,7 @@ What PR3 is missing for this:
 | The terminal (below) | Everything about the project happens there, the owner's decisions too |
 | Undo for each slice | A rejected slice must leave nothing behind |
 | Links between requirements, tests and slices | They show what a change touches |
-| The Programming ability | It does the work inside each slice |
+| The Programming ability (built, for review) | It does the work inside each slice |
 
 The record lives in PR3's own storage, and PR3 writes `doc/plan.md` from it. If Qwen edits that file, nothing changes state. The terminal comes first, with `/check`, `/diff` and `/stop`, because Programming needs those anyway. The rest follows once its basic loop works.
 
@@ -398,7 +459,7 @@ For scripts, `pr3 check` and `pr3 plan` print their result and end with an exit 
 4. **One PR3 does the work.** Two copies of a 31 GB model do not fit in memory. So `pr3` connects to the running app, or starts it without a window. Only the owner's account can connect, and the box blocks that connection, so a program PR3 wrote cannot approve itself.
 5. **It survives a restart.** The project record is kept, so closing PR3 loses only the program that was running.
 
-PR3 has neither door today, and the app starts no other programs. It can build on what exists: saved tasks with their events, live steps, Stop, confirmation cards and Canvas. The Mac app is not sandboxed as a whole, so it can start programs in a box of their own. Starting programs and the local connection are new, and both belong in the security review of Sec. 12.
+PR3 has neither door today. It can build on what exists: saved tasks with their events, live steps, Stop, confirmation cards, Canvas, and Programming's copy, check, card of changes and box. The local connection is new and belongs in the security review of Sec. 12.
 
 The shared part is built first, then `pr3`, because its text is easy to test, then the panel.
 
@@ -416,8 +477,8 @@ The owner chose it on 26 December 2026. 3D follows when it holds. Four things ar
 
 | Needed | Today | Step in Sec. 9 |
 |---|---|---|
-| Limits, tools and guide that PR3 can add for one kind of work | Deep work gives the limits, for one model | 3. The ability package |
-| Several files, tests that PR3 runs and fixes, a box | The benchmarks do this; the app does not | 4. Programming |
+| Limits, tools and guide that PR3 can add for one kind of work | The ability package holds them | 3. The ability package (built, for review) |
+| Several files, tests that PR3 runs and fixes, a box | The app does this on a Mac | 4. Programming (built, for review) |
 | Sound, saved progress, WebAssembly, and PR3 playing the game | Canvas runs one program up to 32 KiB and watches its first second | 6. Gaming in 2D |
 | For 3D: a library, camera, light, and a check that the player is in view | Raw WebGPU when asked for | 7. Gaming in 3D |
 

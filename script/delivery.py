@@ -101,7 +101,7 @@ def publish():
     repo_url = f"https://github.com/{REPO}"
     notes = (
         f"PR3 {name} from [nightly {nightly}]({repo_url}/actions/runs/{nightly}) at {sha}.\n\n"
-        f"[Open PR3](https://pooyaeimandar.github.io/pr3/) · "
+        f"[Open PR3](https://pooyaeimandar.github.io/PR3/) · "
         f"[Install]({repo_url}/blob/{tag}/doc/development.md#dev-builds) · "
         f"[Changes]({repo_url}/blob/{tag}/doc/changelog.md)\n\n"
         f"Development channel. Check SHA256SUMS or run `gh attestation verify <file> --repo {REPO}`."

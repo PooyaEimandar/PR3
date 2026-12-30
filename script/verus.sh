@@ -88,6 +88,16 @@ s/^    now > end$/    now >= end/
 s/now.saturating_sub(at) < DAY_MS/now.saturating_sub(at) <= DAY_MS/
 CHANGES
 
+# Abilities: which tools one may use (RFC-004).
+check crate/pr3-core/src/permission.rs <<'CHANGES'
+s/^    (given.workspace_read || !needed.workspace_read)$/    true/
+s/(given.workspace_write || !needed.workspace_write)/true/
+s/(given.program_run || !needed.program_run)/true/
+s/^    listed \&\& covers/    covers/
+s/covers(agreed, needed) \&\& //
+s/ \&\& covers(allowed, needed)$//
+CHANGES
+
 # Sync: when the paired device's copy of a shared item replaces the one here.
 check crate/pr3-memory-sqlite/src/merge.rs <<'CHANGES'
 s/^    if here.deleted {/    if false {/

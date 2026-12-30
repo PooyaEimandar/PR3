@@ -201,6 +201,7 @@ fn check_parity(backend: &LlamaBackend, file: &str, tokenizer: &str, expected: P
         pieces: vec![pr3_prompt::Piece {
             text: text.to_string(),
             control: false,
+            reasoning: None,
         }],
         system_end: None,
         query_end: None,

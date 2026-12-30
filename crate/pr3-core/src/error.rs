@@ -17,6 +17,8 @@ pub enum CoreError {
     TurnInProgress(SessionId),
     /// A tool registration was rejected.
     InvalidToolSpec(String),
+    /// An ability cannot be used, and why.
+    InvalidAbility(String),
     /// The session has no turn in progress.
     NoTurn(SessionId),
     /// An allocation at an untrusted boundary failed.
@@ -34,6 +36,7 @@ impl fmt::Display for CoreError {
             Self::UnknownToolCall(id) => write!(f, "unknown or already answered tool call {id}"),
             Self::TurnInProgress(_) => f.write_str("still answering the previous message"),
             Self::InvalidToolSpec(why) => write!(f, "invalid tool: {why}"),
+            Self::InvalidAbility(why) => f.write_str(why),
             Self::NoTurn(_) => f.write_str("no turn in progress"),
             Self::OutOfMemory => f.write_str("out of memory"),
         }

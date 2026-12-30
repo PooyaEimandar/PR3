@@ -6,7 +6,7 @@ use pr3_tool::research::{ANSWER, READ, SEARCH};
 use pr3_tool::research_scope::SourceScope;
 use serde::{Deserialize, Serialize};
 
-pub(super) mod document_lookup;
+pub(crate) mod document_lookup;
 
 pub(super) fn particle_request(name: &str, arguments: &str) -> Option<(u16, bool)> {
     if name != pr3_tool::ParticleSimulation::NAME
@@ -94,6 +94,14 @@ pub struct ChatControls {
     /// model that offers none answers as usual.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub deep: bool,
+    /// The ability to answer with, by id (docs RFC-004). It has its own tools and limits,
+    /// so it goes with none of the other choices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ability: Option<String>,
+    /// PR3's copy of the folder the ability works on, by id. The user chose the folder in
+    /// a dialog of the system; no path comes from here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 pub(super) struct TurnRouting<'a> {
@@ -106,6 +114,7 @@ pub(super) struct TurnRouting<'a> {
     pub research: bool,
     pub documents: Option<document_lookup::Lookup>,
     pub deep: Option<DeepTurn<'a>>,
+    pub ability: Option<ability_turn::AbilityTurn<'a>>,
 }
 impl ChatControls {
     // A website filter narrows sources. It must never override a local-only
@@ -121,6 +130,26 @@ impl ChatControls {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.ability.is_some()
+            && (self.web
+                || self.deep
+                || self.spoken
+                || !self.websites.trim().is_empty()
+                || !self.document_ids.is_empty())
+        {
+            return Err(
+                "An ability is used on its own, without Web, deep work, documents or voice.".into(),
+            );
+        }
+        if let Some(project) = &self.project
+            && (self.ability.is_none()
+                || !(1..=64).contains(&project.len())
+                || !project
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        {
+            return Err("A folder is used only with an ability.".into());
+        }
         pr3_memory_sqlite::documents::validate_document_ids(&self.document_ids)
             .map_err(|e| e.to_string())?;
         if !self.document_ids.is_empty() && (self.web || !self.websites.trim().is_empty()) {

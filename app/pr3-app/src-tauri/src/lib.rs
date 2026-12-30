@@ -2,6 +2,7 @@
 
 #![cfg_attr(test, allow(clippy::disallowed_macros))] // tests may assert (clippy.toml)
 
+mod ability;
 mod actions;
 #[cfg(target_os = "android")]
 mod android_answer;
@@ -17,6 +18,7 @@ mod continuity;
 mod documents;
 #[cfg(feature = "e2e")]
 mod e2e;
+mod event_log;
 mod research;
 #[cfg(all(feature = "e2e", not(debug_assertions)))]
 compile_error!("The e2e driver and fixtures must never be compiled into a release build");
@@ -32,6 +34,8 @@ mod network;
 #[path = "../../../../bench/offline/mod.rs"]
 mod offline;
 mod photos;
+#[cfg(desktop)]
+mod project;
 mod shaping;
 mod share;
 mod speech;
@@ -530,6 +534,7 @@ pub fn run() {
         .plugin(android_vault::plugin())
         .plugin(android_speech::plugin())
         .plugin(android_answer::plugin())
+        .plugin(event_log::plugin())
         .plugin(network::plugin())
         .plugin(share::plugin());
     let context = tauri::generate_context!();
@@ -564,6 +569,11 @@ pub fn run() {
                 task::export::clear(&dir);
             }
             let data_dir = app.path().app_data_dir().ok();
+            if let Some(dir) = &data_dir {
+                event_log::start(dir);
+            }
+            #[cfg(target_os = "android")]
+            event_log::log_earlier_ends(app.handle());
             app.manage(ThemeFile(data_dir.clone()));
             let config = config::Config::load(data_dir.as_deref());
             let tasks = config.as_ref().map(|c| c.tasks).unwrap_or_default();
@@ -571,14 +581,35 @@ pub fn run() {
             let (web, fetcher) = web::open(data_dir.as_deref(), reading.enabled);
             app.manage(web);
             // The chat view tries each program a turn writes.
-            app.manage(host(app.handle(), tasks, fetcher)?.with_program_trials());
+            let abilities = ability::Abilities::new(
+                data_dir.as_deref(),
+                config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.ability.clone())
+                    .unwrap_or_default(),
+                config::Device::current(),
+            );
+            let host = host(app.handle(), tasks, fetcher)?.with_program_trials();
+            // The tools of Programming; a phone has none (docs RFC-004, Sec. 5).
+            #[cfg(desktop)]
+            let (host, tools) = match project::open(app.handle()) {
+                Some(spaces) => (
+                    host.with_projects(spaces.clone()),
+                    pr3_workspace::tools(&spaces),
+                ),
+                None => (host, Vec::new()),
+            };
+            #[cfg(mobile)]
+            let tools = Vec::new();
+            app.manage(host.with_abilities(abilities, tools)?);
             let node = config.as_ref().map(|c| c.node.clone()).unwrap_or_default();
             start_hybrid(app.handle(), &node);
             start_tracing(
                 app.handle(),
                 config.as_ref().map(|c| c.traces).unwrap_or_default(),
             );
-            let pack = config.as_ref().ok().and_then(|c| c.speech.clone());
+            let pack = config.as_ref().ok().and_then(|c| c.speech_pack.clone());
             let call_model = config.as_ref().ok().and_then(|c| c.call.clone());
             app.manage(models::Models::new(data_dir.as_deref(), config));
             app.state::<models::Models>().start(app.handle());
@@ -592,6 +623,9 @@ pub fn run() {
             storage::storage_info,
             storage::storage_recovery_code,
             storage::recover_storage,
+            event_log::read_log,
+            event_log::share_log,
+            event_log::delete_log,
             continuity::continuity_info,
             continuity::sync_continuity,
             continuity::share_item,
@@ -618,6 +652,23 @@ pub fn run() {
             research::set_research_key,
             platform_info,
             deep_work_offered,
+            ability::list_abilities,
+            ability::download_ability,
+            ability::cancel_ability,
+            ability::remove_ability,
+            ability::chat_ability,
+            #[cfg(desktop)]
+            project::choose_project,
+            #[cfg(desktop)]
+            project::chat_project,
+            #[cfg(desktop)]
+            project::project_changes,
+            #[cfg(desktop)]
+            project::apply_project,
+            #[cfg(desktop)]
+            project::undo_project,
+            #[cfg(desktop)]
+            project::discard_project,
             save_theme,
             send_message,
             program_checked,
@@ -689,10 +740,11 @@ pub fn run() {
         .build(context);
     match app {
         Ok(app) => app.run(|handle, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(host) = handle.try_state::<Host>()
-            {
-                shut_down(handle, &host);
+            if let tauri::RunEvent::Exit = event {
+                event_log::record(event_log::Event::Closed);
+                if let Some(host) = handle.try_state::<Host>() {
+                    shut_down(handle, &host);
+                }
             }
         }),
         Err(e) => {

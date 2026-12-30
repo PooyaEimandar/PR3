@@ -578,6 +578,116 @@ fn followup_can_find_prose_outside_the_previous_page_but_not_other_files() {
     );
 }
 
+/// Judges whether a message is about the last file, and says so in a fixed way.
+struct Judge {
+    verdict: Result<&'static str, &'static str>,
+    supported: bool,
+    asked: Mutex<Vec<serde_json::Value>>,
+}
+impl Backend for Judge {
+    fn label(&self) -> String {
+        "follow-up judge".into()
+    }
+    fn supports_search_routing(&self) -> bool {
+        self.supported
+    }
+    fn generate(
+        &self,
+        request: &InferenceRequest,
+        _: &mut dyn FnMut(&str),
+    ) -> Result<Generation, String> {
+        let content = if request.id == chat::document_lookup::FOLLOWUP_REQUEST {
+            assert!(request.tools.is_empty());
+            let asked = serde_json::from_str(&request.messages[1].content).unwrap();
+            self.asked.lock().unwrap().push(asked);
+            self.verdict?
+        } else {
+            "An ordinary answer."
+        };
+        Ok(Generation {
+            content: content.into(),
+            ..Generation::default()
+        })
+    }
+}
+
+#[test]
+fn only_a_message_about_the_last_file_leaves_the_chat() {
+    let ask = |supported, verdict, question: &str| {
+        let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+        db.lock()
+            .unwrap()
+            .import_document(
+                "lease.txt",
+                "Rental agreement\nThe tenant must write to the landlord before the end of the month.\nDeposit: 1,200 euros",
+            )
+            .unwrap();
+        let judge = Arc::new(Judge {
+            verdict,
+            supported,
+            asked: Mutex::default(),
+        });
+        let host = Host::new(judge.clone(), pr3_tool::documents::tools(db.clone()))
+            .unwrap()
+            .with_tasks(db, 30)
+            .unwrap();
+        let send = |text: &str, ids: &[i64]| {
+            let controls = chat::ChatControls {
+                document_ids: ids.to_vec(),
+                ..Default::default()
+            };
+            tauri::async_runtime::block_on(host.send_chat(text.into(), controls, 0, |_| {}))
+                .unwrap()
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::Reply { content, .. } => Some(content),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(send("What is this file?", &[1]).contains("lease.txt"));
+        let answer = send(question, &[]);
+        let asked = std::mem::take(&mut *judge.asked.lock().unwrap());
+        (answer, asked)
+    };
+    const CHAT: &str = "An ordinary answer.";
+    // A word in common ("write") is judged, with what it was found in, and stays here.
+    let poem = "Write a birthday message for my sister";
+    let (answer, asked) = ask(true, Ok("Answer: elsewhere"), poem);
+    assert_eq!(answer, CHAT);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["latest_message"], poem);
+    assert_eq!(asked[0]["previous_question"], "What is this file?");
+    let excerpts = asked[0]["excerpts"].to_string();
+    assert!(excerpts.contains("The tenant must write"), "{excerpts}");
+    // About the file: answered from it, never by the chat.
+    let (answer, asked) = ask(true, Ok("Answer: in the file"), "How much is the deposit?");
+    assert_ne!(answer, CHAT);
+    assert_eq!(asked.len(), 1);
+    // Without a clear yes the message stays in the chat.
+    for (supported, verdict) in [
+        (true, Err("the model failed")),
+        (true, Ok("Perhaps in the file")),
+        (false, Ok("Answer: in the file")),
+    ] {
+        assert_eq!(ask(supported, verdict, poem).0, CHAT, "{verdict:?}");
+    }
+    // Nothing in common, or the file named outright: nothing to judge.
+    let (answer, asked) = ask(
+        true,
+        Ok("Answer: in the file"),
+        "Tell me a joke about programmers",
+    );
+    assert_eq!((answer.as_str(), asked.len()), (CHAT, 0));
+    let (answer, asked) = ask(
+        true,
+        Ok("Answer: elsewhere"),
+        "What is the deposit in this document?",
+    );
+    assert!(answer.contains("1,200 euros"), "{answer}");
+    assert_eq!(asked.len(), 0);
+}
+
 #[test]
 fn attached_referent_and_page_title_stay_in_the_selected_pdf() {
     let db = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));

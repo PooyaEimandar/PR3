@@ -4,9 +4,9 @@ Part of the [PR3 documentation](README.md). Section numbers are stable; code com
 
 ## 12. Build, CI/CD & Quality Gates
 
-PR3 pins its Rust toolchain and dependency lockfile. Desktop workspace tests run on macOS, Windows and Linux. The macOS job checks formatting, Clippy, the trusted-side dependency boundary and the configured embedded and WebAssembly `no_std` targets. Other jobs run TypeScript and native workflow tests, benchmark-harness tests, Cargo audit, Miri, fuzzing and the Verus proofs. The native inference dependency builds from source. [CI workflow](../.github/workflows/ci.yml) · [Binding decision](adr/003-llamacpp-binding.md)
+PR3 pins its Rust toolchain and dependency lockfile. Desktop workspace tests run on macOS, Windows and Linux. The macOS job checks formatting, Clippy, the trusted-side dependency boundary and the configured embedded and WebAssembly `no_std` targets. Other jobs run TypeScript and native workflow tests, benchmark-harness tests, Cargo audit, Miri, fuzzing and the Verus proofs. The native inference dependency builds from source. [CI workflow](../.github/workflows/ci.yml) · [Binding decision](adr/003-llamacpp-binding.md) On macOS the workspace tests also attack [the box](security.md#the-project-folder-and-its-box) that a project's programs run in; Windows and Linux have no box, so there they test only the copy and its file tools.
 
-[CD](../.github/workflows/cd.yml) packages Android, the iOS simulator, macOS, Windows, Linux and the browser app. A separate job signs Android. Every push to `main` builds a WASM nightly. [Promotion](development.md#promote-a-nightly) requires a successful main build, CI on its exact commit, attested checksums and an upgradeable version. Releases reuse those files.
+[CD](../.github/workflows/cd.yml) packages Android, the iOS simulator, macOS, Windows, Linux and the browser app. Pull requests build only the phone apps; the desktop packages come from `main` or a manual run. A separate job signs Android. Every push to `main` builds a WASM nightly. [Promotion](development.md#promote-a-nightly) requires a successful main build, CI on its exact commit, attested checksums and an upgradeable version. Releases reuse those files.
 
 **Verus proofs.** [`script/verus.sh`](../script/verus.sh) proves the rules where one mistake is serious, in the same files PR3 runs. A test covers the inputs it tries; a proof covers every input.
 
@@ -26,9 +26,14 @@ Sync between paired devices, in [`merge.rs`](../crate/pr3-memory-sqlite/src/merg
 - An item never goes back to an older version, and it changes owner only when its owner hands it over.
 - The same change received twice does nothing the second time.
 
-The script then breaks the rules in 24 ways, one at a time, and Verus must refuse each. This shows that the proofs check something. [`verus.yml`](../.github/workflows/verus.yml) runs it on every pull request and push to `main`, and before a release gets its tag. Verus is pinned by version and SHA-256, and PR3 builds without it.
+Abilities, in [`permission.rs`](../crate/pr3-core/src/permission.rs):
 
-What the proofs do not cover: whether the gate and the database code pass the right facts to these rules, that a capability works only once, the cryptography, the compiler and Verus itself. Tests cover the first two. A capability works once because redeeming it takes it out of the gate.
+- An ability uses a tool only if it lists the tool, the user agreed to everything the tool needs, and this version of PR3 allows it.
+- Agreeing to less or allowing less never lets a tool through that was refused.
+
+The script then breaks the rules in 30 ways, one at a time, and Verus must refuse each. This shows that the proofs check something. [`verus.yml`](../.github/workflows/verus.yml) runs it on every pull request and push to `main`, and before a release gets its tag. Verus is pinned by version and SHA-256, and PR3 builds without it.
+
+What the proofs do not cover: whether the code around these rules (the gate, the database and the tool registry) passes them the right facts, that a capability works only once, the cryptography, the compiler and Verus itself. Tests cover the first two. A capability works once because redeeming it takes it out of the gate.
 
 Rules that are a single condition, such as refusing actions after untrusted text, are left to tests: a proof would only repeat the condition, and what can go wrong is the code around it.
 

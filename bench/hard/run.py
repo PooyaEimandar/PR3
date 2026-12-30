@@ -4,7 +4,9 @@
     python3 bench/hard/run.py --model model/MODEL.gguf --out bench/hard/result/NAME
 
 Each setting but the last adds to the one before it, so the difference between two
-neighbours is what that one change did. `deep` is deep work as the app ships it. Results are written after every task; the same command resumes."""
+neighbours is what that one change did. `deep` is deep work as the app ships it, and
+`programming` the ability of that name, on the project and program tasks only. Results are written after
+every task; the same command resumes."""
 
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ from pathlib import Path
 
 import coding
 import control
+import program
 import project
 import reason
 import record
@@ -31,9 +34,14 @@ from task import FAMILIES, Task
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 APP = ROOT / "app/pr3-app/src-tauri/src"
-SOURCES = ("task.py", "sandbox.py", "control.py", "reason.py", "coding.py", "project.py", "record.py")
+GUIDE = ROOT / "ability/programming.md"
+SOURCES = (
+    "task.py", "sandbox.py", "control.py", "reason.py", "coding.py", "project.py", "record.py", "program.py",
+)
 
-TASKS: list[Task] = [*control.TASKS, *reason.TASKS, *coding.TASKS, *project.TASKS, *record.TASKS]
+TASKS: list[Task] = [
+    *control.TASKS, *reason.TASKS, *coding.TASKS, *project.TASKS, *record.TASKS, *program.TASKS,
+]
 
 #: Ends a runaway task the same way in every setting.
 STOP = {"max_task_tokens": 60_000, "max_task_seconds": 1_500}
@@ -77,6 +85,9 @@ def app_texts() -> dict:
         "system": constant(APP / "shaping.rs", "SYSTEM_PROMPT"),
         "classifier": {"prompt": constant(effort, "PROMPT"), "grammar": constant(effort, "GRAMMAR")},
         "max_thinking": int(limit.group(1)),
+        # The guide as `shaping.rs` joins it to PR3's own instructions.
+        "guide": f"{constant(APP / 'ability.rs', 'GUIDE_OPENING')}Programming. Use only the tools "
+        f"offered now.\n\n{GUIDE.read_text(encoding='utf-8').strip()}",
     }
 
 
@@ -90,6 +101,8 @@ def settings(texts: dict) -> dict[str, dict]:
         # What the app ships, from the crates. It ends a long turn itself, with an answer,
         # so the benchmark's own stop leaves it room to.
         "deep": {**today, "deep_work": True, "max_task_tokens": 90_000},
+        # The ability has the room and the steps of deep work, its own tools and its guide.
+        "programming": {**today, "deep_work": True, "max_task_tokens": 90_000},
     }
 
 
@@ -136,12 +149,23 @@ class Bridge:
         self.log.close()
 
 
-def run_task(bridge: Bridge, task: Task, texts: dict) -> dict:
+def run_task(bridge: Bridge, task: Task, texts: dict, helper: Path | None) -> dict:
+    """`helper` runs the Programming ability's own tools in place of the task's."""
     workspace = task.workspace() if task.workspace else None
+    if helper:
+        workspace = project.Ability(workspace.files, helper)
+    try:
+        return answer(bridge, task, texts, workspace, helper is not None)
+    finally:
+        if helper:
+            workspace.close()
+
+
+def answer(bridge: Bridge, task: Task, texts: dict, workspace, ability: bool) -> dict:
     bridge.send(
         {
             "type": "run",
-            "system": texts["system"],
+            "system": f"{texts['system']}\n\n{texts['guide']}" if ability else texts["system"],
             "classifier": texts["classifier"],
             "prompt": task.prompt,
             "tools": [t.wire() for t in workspace.tools] if workspace else [],
@@ -163,10 +187,12 @@ def run_task(bridge: Bridge, task: Task, texts: dict) -> dict:
         bridge.send(
             {"type": "tool_result", "id": message["id"], "success": success, "output": output}
         )
+    if ability:
+        workspace.apply()
     # A project counts by the files left behind, even if the turn was cut off; every other
     # task needs its reply.
     failed = message["failed"]
-    if failed and task.family != "project":
+    if failed and not isinstance(workspace, project.Project):
         wrong = f"no reply: {failed}"
     else:
         wrong = task.check(message["reply"], workspace)
@@ -204,7 +230,8 @@ def record_of(args: argparse.Namespace, name: str, limits: dict, texts: dict) ->
         ),
         "commit": git("rev-parse", "HEAD"),
         "bridge_sha256": digest(args.bridge),
-        "task_sha256": {n: digest(HERE / n) for n in SOURCES},
+        **({"helper_sha256": digest(args.helper)} if name == "programming" else {}),
+        "task_sha256": {n: digest(HERE / n) for n in SOURCES} | {"case": program.digest()},
         "app_texts": texts,
         "machine": {"platform": platform.platform(), "python": platform.python_version()},
     }
@@ -221,12 +248,18 @@ def main() -> int:
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True, help="folder for the reports")
     parser.add_argument("--bridge", type=Path, default=ROOT / "target/release/pr3-bench-hard")
-    parser.add_argument("--setting", action="append", choices=["today", "room", "steps", "think", "deep"])
+    parser.add_argument("--helper", type=Path, default=ROOT / "target/release/pr3-bench-project")
+    parser.add_argument(
+        "--setting",
+        action="append",
+        choices=["today", "room", "steps", "think", "deep", "programming"],
+    )
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--task", action="append", help="only tasks whose id fits this pattern")
     args = parser.parse_args()
     args.model = args.model.resolve()
     args.bridge = args.bridge.resolve()
+    args.helper = args.helper.resolve()
     texts = app_texts()
     known = settings(texts)
     chosen = [
@@ -235,7 +268,12 @@ def main() -> int:
     if not chosen:
         raise SystemExit("no task fits")
     args.out.mkdir(parents=True, exist_ok=True)
+    every = chosen
     for name in args.setting or list(known):
+        ability = name == "programming"
+        chosen = [
+            t for t in every if t.family in (("project", "program") if ability else FAMILIES[:-1])
+        ]
         limits = {**known[name], "seed": args.seed}
         path = args.out / f"{name}-seed{args.seed}.json"
         about = record_of(args, name, limits, texts)
@@ -256,7 +294,7 @@ def main() -> int:
         print(f"{name}: {bridge.ready['model']} loaded in {bridge.ready['load_seconds']:.0f} s", flush=True)
         try:
             for task in left:
-                result = run_task(bridge, task, texts)
+                result = run_task(bridge, task, texts, args.helper if ability else None)
                 result["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
                 report["results"].append(result)
                 save(path, report)

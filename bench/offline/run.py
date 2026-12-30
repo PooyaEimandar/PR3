@@ -20,8 +20,8 @@ ROOT = HERE.parents[1]
 FAMILIES = ("documents", "workbooks", "photos", "memory", "interruptions", "voice")
 MODELS = [
     "Qwen3.5-4B-Q4_K_M.gguf",
-    "qwen3-asr/Qwen3-ASR-0.6B.Q4_K_M.gguf",
-    "qwen3-asr/Qwen3-ASR-0.6B.mmproj-Q8_0.gguf",
+    "tinyasr/en-es-it-pt.tzf.gz",
+    "tinyasr/silero_vad.onnx.gz",
     "lfm3-omni/LFM3-Omni-2B-Q4_K_M.gguf",
     "lfm3-omni/mmproj-LFM3-Omni-2B-Q8_0.gguf",
 ]

@@ -586,22 +586,11 @@ fn a_hosted_call_never_speaks_a_second_unverified_answer() {
 }
 
 #[test]
-#[ignore = "needs the call model, speech pack and macOS voices"]
-fn calls_with_the_speech_pack_preserve_technical_terms() {
+#[ignore = "needs the call model and macOS voices"]
+fn calls_preserve_technical_terms() {
     let dir = folder();
-    let folder = std::env::var_os("PR3_ASR_DIR").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/qwen3-asr"),
-        PathBuf::from,
-    );
     let mut config = VoiceConfig::new("en", Gender::Male);
     config.gpu = std::env::var("PR3_TEST_GPU_LAYERS").map_or(true, |v| v != "0");
-    let asr = pr3_llamacpp::Transcriber::open(
-        &folder.join("Qwen3-ASR-0.6B.Q4_K_M.gguf"),
-        &folder.join("Qwen3-ASR-0.6B.mmproj-Q8_0.gguf"),
-        config.gpu,
-    )
-    .unwrap();
-    config.recognizer = Some(Arc::new(asr));
     let writer = Arc::new(Slow {
         told: Mutex::default(),
     });
@@ -656,26 +645,96 @@ fn calls_with_the_speech_pack_preserve_technical_terms() {
     assert_eq!(previous.len(), 1);
     assert!(previous[0].0.contains("Paris") && previous[0].1.is_empty());
     drop(told);
+}
 
-    // The pack would silently truncate this last phrase. Force the long-turn
-    // path and verify that the call model hears the tail.
-    chat.start_over().unwrap();
-    chat.hear(vec![
-        0.0;
-        pr3_llamacpp::LONGEST_SECONDS * HEARD_RATE as usize
-    ])
-    .unwrap();
-    chat.hear(said("Samantha", "What is the capital of France?"))
-        .unwrap();
-    let reply = chat.answer().unwrap();
-    let event = reply
+/// What `chat` hears in `audio`; its answer is stopped.
+fn heard_in(chat: &VoiceChat, audio: Vec<f32>) -> String {
+    for piece in audio.chunks(640) {
+        chat.hear(piece.to_vec()).unwrap();
+    }
+    let answer = chat.answer().unwrap();
+    let event = answer
         .spoken
         .recv_timeout(Duration::from_secs(60))
         .unwrap()
         .unwrap();
-    reply.stop();
-    assert!(
-        matches!(&event, Spoken::Heard(s) if s.contains("France")),
-        "{event:?}"
+    answer.stop();
+    while !matches!(
+        answer.spoken.recv(),
+        Ok(Ok(Spoken::Done { .. }) | Err(_)) | Err(_)
+    ) {}
+    let Spoken::Heard(text) = event else {
+        panic!("expected transcript")
+    };
+    text
+}
+
+/// The speech pack's Arabic recognizer (script/fetch-model.sh speech ar), in place of the
+/// call model's own hearing. PR3_ASR_DIR names its folder (default model/tinyasr).
+struct ArabicEars(pr3_speech::Transcriber);
+
+impl pr3_llamacpp::voice::Recognizer for ArabicEars {
+    fn transcribe(&self, audio: &[f32]) -> Result<String, String> {
+        self.0.transcribe(audio).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+#[ignore = "needs the call model, the Arabic recognizer and macOS voices"]
+fn a_call_hears_with_the_recognizer_it_is_given() {
+    let dir = folder();
+    let ears = std::env::var_os("PR3_ASR_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/tinyasr"),
+        PathBuf::from,
     );
+    let mut config = VoiceConfig::new("ar", Gender::Female);
+    config.recognizer = Some(Arc::new(ArabicEars(
+        pr3_speech::Transcriber::open(
+            &ears.join("ar.tzf.gz"),
+            &ears.join("silero_vad.onnx.gz"),
+            "ar",
+        )
+        .unwrap(),
+    )));
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+    chat.mute_output(true);
+    let asked = "أريد أن أحجز موعدا مع الطبيب يوم الثلاثاء.";
+    let heard = heard_in(&chat, said("Majed", asked));
+    eprintln!("{heard}");
+    assert!(
+        heard.contains("موعد") && heard.contains("الثلاثاء"),
+        "{heard}"
+    );
+    assert!(heard_in(&chat, vec![0.0; HEARD_RATE as usize]).is_empty());
+}
+
+/// Hears the same in every turn.
+struct Always(&'static str);
+
+impl pr3_llamacpp::voice::Recognizer for Always {
+    fn transcribe(&self, _audio: &[f32]) -> Result<String, String> {
+        Ok(self.0.into())
+    }
+}
+
+#[test]
+#[ignore = "needs the call model and macOS voices"]
+fn the_call_model_hears_what_the_recognizer_cannot() {
+    let dir = folder();
+    let asked = said("Samantha", "What is the capital of France?");
+    // Longer than is kept for the recognizer: the call model hears it, to the last word.
+    let mut long = vec![0.0; 61 * HEARD_RATE as usize];
+    long.extend_from_slice(&asked);
+    for (hears, audio, word) in [
+        ("Which tool works?", &asked, "tool"),
+        ("Which tool works?", &long, "France"),
+        ("", &asked, "France"),
+    ] {
+        let mut config = VoiceConfig::new("en", Gender::Female);
+        config.recognizer = Some(Arc::new(Always(hears)));
+        let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+        chat.mute_output(true);
+        let heard = heard_in(&chat, audio.clone());
+        assert!(heard.contains(word), "{hears:?}: {heard}");
+    }
 }

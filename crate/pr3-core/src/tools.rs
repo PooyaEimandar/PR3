@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use serde_json::{Map, Value};
 
 use crate::error::CoreError;
+use crate::permission::Permissions;
 use crate::text::{next_escape, push_i64, push_json_str, push_u64};
 use crate::types::{ProposedToolCall, ToolCall, ToolSpec};
 
@@ -581,6 +582,9 @@ pub(crate) struct ToolRegistry {
     tools: BTreeMap<String, Entry>,
     /// The specs sorted by name, so a request can lend them as one slice.
     specs: Vec<ToolSpec>,
+    /// Tools that only an ability turns on, and what each needs (`ability.rs`). They are
+    /// in no request of a session that uses none.
+    for_abilities: BTreeMap<String, (ToolSpec, Permissions)>,
     /// Whether any tool's results carry untrusted text; if none does, no name is looked
     /// up to find out.
     any_untrusted: bool,
@@ -595,6 +599,24 @@ fn valid_name(name: &str) -> bool {
 
 impl ToolRegistry {
     pub(crate) fn register(&mut self, spec: ToolSpec) -> Result<(), CoreError> {
+        self.add(&spec)?;
+        let at = self.specs.partition_point(|s| s.name < spec.name);
+        self.specs.insert(at, spec);
+        Ok(())
+    }
+
+    /// Adds a tool that stays off until a session uses an ability that lists it. What it
+    /// needs has to be a permission PR3 knows, so none can go unchecked.
+    pub(crate) fn register_for_abilities(&mut self, spec: ToolSpec) -> Result<(), CoreError> {
+        let needs = Permissions::parse(&spec.required_capabilities).map_err(|unknown| {
+            CoreError::InvalidToolSpec(format!("{}: unknown permission '{unknown}'", spec.name))
+        })?;
+        self.add(&spec)?;
+        self.for_abilities.insert(spec.name.clone(), (spec, needs));
+        Ok(())
+    }
+
+    fn add(&mut self, spec: &ToolSpec) -> Result<(), CoreError> {
         if !valid_name(&spec.name) {
             return Err(CoreError::InvalidToolSpec(format!(
                 "{}: names use lowercase letters, digits and '_'",
@@ -607,9 +629,8 @@ impl ToolRegistry {
                 spec.name
             )));
         }
-        let schema = Schema::parse(&spec)?;
+        let schema = Schema::parse(spec)?;
         self.any_untrusted |= spec.untrusted_output;
-        let at = self.specs.partition_point(|s| s.name < spec.name);
         self.tools.insert(
             spec.name.clone(),
             Entry {
@@ -619,8 +640,35 @@ impl ToolRegistry {
                 untrusted_output: spec.untrusted_output,
             },
         );
-        self.specs.insert(at, spec);
         Ok(())
+    }
+
+    /// A tool by name and, if only abilities get it, what it needs.
+    pub(crate) fn find(&self, name: &str) -> Option<(&ToolSpec, Option<Permissions>)> {
+        if let Some((spec, needs)) = self.for_abilities.get(name) {
+            return Some((spec, Some(*needs)));
+        }
+        let at = self
+            .specs
+            .binary_search_by(|s| s.name.as_str().cmp(name))
+            .ok()?;
+        self.specs.get(at).map(|spec| (spec, None))
+    }
+
+    /// Whether only abilities get the tool.
+    pub(crate) fn is_for_abilities(&self, name: &str) -> bool {
+        self.for_abilities.contains_key(name)
+    }
+
+    /// Whether a session may call `name`: one of the tools its ability gave it, or, with
+    /// no ability, any but those that wait for one.
+    pub(crate) fn offers(&self, ability: Option<&[ToolSpec]>, name: &str) -> bool {
+        match ability {
+            Some(specs) => specs
+                .binary_search_by(|s| s.name.as_str().cmp(name))
+                .is_ok(),
+            None => self.for_abilities.is_empty() || !self.is_for_abilities(name),
+        }
     }
 
     pub(crate) fn specs(&self) -> &[ToolSpec] {

@@ -1264,6 +1264,13 @@ impl Tasks {
     }
 
     /// Whether `id` can be deleted now: it exists and no turn runs for it.
+    /// Every chat there is, or none if the storage they are kept in is not open, so that
+    /// nobody takes a chat that cannot be read for one that is gone.
+    pub fn all(&self) -> Option<std::collections::HashSet<u64>> {
+        self.store.db.as_ref()?;
+        Some(self.tasks.iter().map(|t| t.id.0).collect())
+    }
+
     pub fn deletable(&self, id: SessionId) -> Result<(), String> {
         if self.voice_call.strong_count() > 0
             && (self.current == Some(id) || self.follows == Some(id))

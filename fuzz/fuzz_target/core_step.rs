@@ -4,22 +4,53 @@
 //! proposals, for the trusted confirmation path, and never once the turn has read
 //! untrusted text (docs RFC-002). No call runs twice in a turn, except a read after an
 //! action that may have changed what it reads. All of it holds when the session's limits
-//! change in the middle of the turn, as deep work changes them.
+//! change in the middle of the turn, as deep work changes them. A tool that waits for an
+//! ability (docs RFC-004) runs only in a turn whose ability lists it, was agreed to all it
+//! needs and is still allowed all of it, and that turn runs no tool the ability leaves out.
 
 #![no_main]
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use pr3_core::{
-    Action, Config, Core, GenerationInfo, Input, ProposedToolCall, SessionId, Timestamp, ToolSpec,
+    Ability, Action, Config, Core, GenerationInfo, Input, Permissions, ProposedToolCall, SessionId,
+    Timestamp, ToolSpec,
 };
 use serde_json::{Map, Value};
 
 #[derive(Arbitrary, Debug)]
 struct Turn {
+    ability: Option<Kit>,
     utterance: String,
     notes: Vec<String>,
     rounds: Vec<Round>,
+}
+
+/// An ability the turn may use: some of the tools, and any permissions.
+#[derive(Arbitrary, Debug)]
+struct Kit {
+    lookup: bool,
+    send: bool,
+    build: bool,
+    agreed: [bool; 3],
+    allowed: [bool; 3],
+}
+
+impl Kit {
+    fn tools(&self) -> Vec<&'static str> {
+        [(self.lookup, LOOKUP), (self.send, SEND), (self.build, BUILD)]
+            .into_iter()
+            .filter_map(|(listed, name)| listed.then_some(name))
+            .collect()
+    }
+}
+
+fn permissions([read, write, run]: [bool; 3]) -> Permissions {
+    Permissions {
+        workspace_read: read,
+        workspace_write: write,
+        program_run: run,
+    }
 }
 
 #[derive(Arbitrary, Debug)]
@@ -61,7 +92,7 @@ impl Limits {
 
 #[derive(Arbitrary, Debug)]
 struct Call {
-    /// Which tool: one of the two registered ones, or `name` itself.
+    /// Which tool: one of the registered ones, or `name` itself.
     tool: u8,
     name: String,
     arguments: Arguments,
@@ -100,6 +131,8 @@ impl Arguments {
 
 const LOOKUP: &str = "lookup";
 const SEND: &str = "send_mail";
+/// Waits for an ability, and needs to write and to run programs.
+const BUILD: &str = "build";
 
 fn tools() -> [ToolSpec; 2] {
     // The plain tool's results are untrusted, like a web page's.
@@ -136,7 +169,37 @@ fuzz_target!(|turn: Turn| {
     for spec in tools() {
         core.register_tool(spec).unwrap();
     }
+    core.register_ability_tool(ToolSpec {
+        name: BUILD.to_string(),
+        description: String::new(),
+        parameters: r#"{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}"#.to_string(),
+        requires_confirmation: false,
+        read_only: false,
+        untrusted_output: false,
+        required_capabilities: vec!["workspace.write".to_string(), "program.run".to_string()],
+    })
+    .unwrap();
     let session = SessionId(1);
+    // The tools this turn may run at all.
+    let mut may_run = vec![LOOKUP, SEND];
+    if let Some(kit) = &turn.ability {
+        let tools = kit.tools();
+        let used = core.use_ability(
+            session,
+            Some(&Ability {
+                tools: &tools,
+                agreed: permissions(kit.agreed),
+                allowed: permissions(kit.allowed),
+            }),
+        );
+        let [_, write, run] = [0, 1, 2].map(|i| kit.agreed[i] && kit.allowed[i]);
+        // The lookup brings in outside text, which an ability may not list.
+        let fine = !tools.is_empty() && !kit.lookup && (!kit.build || (write && run));
+        assert_eq!(used.is_ok(), fine, "{kit:?}: {used:?}");
+        if used.is_ok() {
+            may_run = tools;
+        }
+    }
     let mut clock = 1u64;
     let utterance = Input::Utterance {
         session,
@@ -158,7 +221,7 @@ fuzz_target!(|turn: Turn| {
         let mut next = Vec::new();
         let mut outcomes = round.outcomes.iter();
         for action in pending {
-            check(&action);
+            check(&action, &may_run);
             match &action {
                 Action::Propose(call) => {
                     assert!(!sent.contains(&call.arguments), "an action ran twice");
@@ -190,9 +253,10 @@ fuzz_target!(|turn: Turn| {
                         .calls
                         .iter()
                         .map(|c| ProposedToolCall {
-                            name: match c.tool % 3 {
+                            name: match c.tool % 4 {
                                 0 => LOOKUP.to_string(),
                                 1 => SEND.to_string(),
+                                2 => BUILD.to_string(),
                                 _ => c.name.clone(),
                             },
                             arguments: c.arguments.text(),
@@ -241,16 +305,21 @@ fuzz_target!(|turn: Turn| {
         pending = next;
     }
     for action in &pending {
-        check(action);
+        check(action, &may_run);
     }
 });
 
 /// What the core lets through: the right path for each tool, and arguments that fit
 /// the tool's schema exactly.
-fn check(action: &Action) {
+fn check(action: &Action, may_run: &[&str]) {
+    if let Action::Infer(request) = action {
+        for tool in &request.tools {
+            assert!(may_run.contains(&tool.name.as_str()), "{} is offered", tool.name);
+        }
+    }
     let (call, allowed): (_, &[(&str, bool)]) = match action {
         Action::CallTool(call) => {
-            assert_eq!(call.name, LOOKUP, "only the plain tool runs directly");
+            assert_ne!(call.name, SEND, "the consequential tool runs directly");
             (call, &[("query", true), ("limit", false)])
         }
         Action::Propose(call) => {
@@ -259,6 +328,7 @@ fn check(action: &Action) {
         }
         _ => return,
     };
+    assert!(may_run.contains(&call.name.as_str()), "{} runs", call.name);
     let arguments: Map<String, Value> =
         serde_json::from_str(&call.arguments).expect("validated arguments are a JSON object");
     for key in arguments.keys() {

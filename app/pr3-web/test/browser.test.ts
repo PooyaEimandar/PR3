@@ -690,6 +690,15 @@ test("PDF text and OCR pages stay offline and searchable without a model", { tim
     await page.locator("#attachment-picker").setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer });
     await chip.waitFor();
     await chip.click();
+    // A scan that can't be drawn costs neither the file nor its text.
+    const broken = Buffer.from(buffer);
+    broken.write("/Height -10", broken.indexOf("/Height 238"));
+    await page.locator("#attachment-picker").setInputFiles({ name: "scan.pdf", mimeType: "application/pdf", buffer: broken });
+    await chip.waitFor();
+    assert.match(await page.locator("#log").textContent() ?? "", /Page 3 was not scanned/);
+    await send(page, "Sample");
+    assert.match(await page.getByLabel("Matching passages").last().textContent() ?? "", /Page 2.*Sample holdings/s);
+    await chip.click();
     await page.locator("#attachment-picker").setInputFiles({
         name: "scan.pdf", mimeType: "application/pdf", buffer: Buffer.alloc(buffer.length),
     });
