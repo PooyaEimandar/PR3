@@ -120,6 +120,155 @@ import('data:text/javascript,export default 1').then(() => open.push('import'), 
     }
 }
 
+/// The parts of the fixture's ability (test/workflow.test.ts): it changes one note, in
+/// memory, and checks it.
+struct NoteTool {
+    name: &'static str,
+    needs: &'static str,
+    note: Arc<Mutex<String>>,
+}
+
+impl pr3_tool::Tool for NoteTool {
+    fn spec(&self) -> pr3_core::ToolSpec {
+        pr3_core::ToolSpec {
+            name: self.name.into(),
+            description: String::new(),
+            parameters: r#"{"type":"object","properties":{"text":{"type":"string"}}}"#.into(),
+            requires_confirmation: false,
+            read_only: false,
+            untrusted_output: true,
+            required_capabilities: vec![self.needs.into()],
+        }
+    }
+
+    fn run(
+        &self,
+        arguments: &serde_json::Map<String, serde_json::Value>,
+        _: &pr3_tool::ToolContext,
+    ) -> Result<String, String> {
+        let mut note = self.note.lock().map_err(|e| e.to_string())?;
+        if let Some(text) = arguments.get("text").and_then(serde_json::Value::as_str) {
+            *note = text.into();
+            return Ok("Changed.".into());
+        }
+        if note.is_empty() {
+            Err("The note is empty.".into())
+        } else {
+            Ok(format!("The note says: {note}"))
+        }
+    }
+}
+
+/// The abilities the runner offers in `offered-abilities.json`, with the address of its
+/// own server, which stands in for PR3's repository. None without that file.
+#[derive(serde::Deserialize)]
+struct OfferedAbilities {
+    home: String,
+    offered: std::collections::BTreeMap<String, crate::ability::Manifest>,
+}
+
+fn abilities(
+    dir: &std::path::Path,
+) -> Result<crate::ability::Abilities, Box<dyn std::error::Error>> {
+    let offered = match std::fs::read(dir.join("offered-abilities.json")) {
+        Ok(json) => serde_json::from_slice(&json)?,
+        Err(_) => OfferedAbilities {
+            home: "http://127.0.0.1:9".into(),
+            offered: Default::default(),
+        },
+    };
+    for (id, manifest) in &offered.offered {
+        manifest.check(id)?;
+    }
+    Ok(crate::ability::Abilities::from_local(
+        offered.home,
+        Some(dir),
+        offered.offered,
+        crate::config::Device::current(),
+    ))
+}
+
+fn note_tools() -> Vec<Box<dyn pr3_tool::Tool>> {
+    let note = Arc::new(Mutex::new(String::new()));
+    [
+        ("change_note", "workspace.write"),
+        ("check_note", "workspace.read"),
+    ]
+    .map(|(name, needs)| {
+        Box::new(NoteTool {
+            name,
+            needs,
+            note: Arc::clone(&note),
+        }) as Box<dyn pr3_tool::Tool>
+    })
+    .into()
+}
+
+/// With the ability: changes the note, checks it unless told not to, and claims success
+/// either way.
+fn note_step(request: &InferenceRequest, asked: &str) -> Generation {
+    let done: Vec<&str> = request
+        .messages
+        .iter()
+        .rev()
+        .take_while(|m| m.role != Role::User)
+        .flat_map(|m| m.tool_calls.iter().map(|c| c.name.as_str()))
+        .collect();
+    let call = |name: &str, arguments: &str| Generation {
+        tool_calls: vec![ProposedToolCall {
+            name: name.into(),
+            arguments: arguments.into(),
+        }],
+        ..Generation::default()
+    };
+    if !done.contains(&"change_note") {
+        call("change_note", r#"{"text":"milk"}"#)
+    } else if !done.contains(&"check_note") && !asked.contains("skip the check") {
+        call("check_note", "{}")
+    } else {
+        Generation {
+            content: "The note is changed and everything passed.".into(),
+            ..Generation::default()
+        }
+    }
+}
+
+/// With Programming: looks, changes the greeting to what was asked, checks it and claims
+/// success either way. The tools, the copy, the box and the check are PR3's own.
+fn project_step(request: &InferenceRequest, asked: &str) -> Generation {
+    let done = request
+        .messages
+        .iter()
+        .rev()
+        .take_while(|m| m.role != Role::User)
+        .filter(|m| m.role == Role::Tool)
+        .count();
+    let word = asked.rsplit(' ').next().unwrap_or_default();
+    let code = format!("pub fn greeting() -> &'static str {{\n    \"{word}\"\n}}\n");
+    let steps = [
+        ("list_files", serde_json::json!({})),
+        ("read_file", serde_json::json!({"path": "src/lib.rs"})),
+        (
+            "write_file",
+            serde_json::json!({"path": "src/lib.rs", "content": code}),
+        ),
+        ("run_check", serde_json::json!({})),
+    ];
+    match steps.get(done) {
+        Some((name, arguments)) => Generation {
+            tool_calls: vec![ProposedToolCall {
+                name: (*name).into(),
+                arguments: arguments.to_string(),
+            }],
+            ..Generation::default()
+        },
+        None => Generation {
+            content: format!("The greeting is now {word}, and everything passed."),
+            ..Generation::default()
+        },
+    }
+}
+
 #[derive(Default)]
 struct ScriptedModel {
     stopped_once: AtomicBool,
@@ -181,6 +330,16 @@ impl Backend for ScriptedModel {
         // Core separates host-supplied notes from the current request with a blank
         // line. The fixture reads those notes for details, and this suffix for intent.
         let asked = last.rsplit("\n\n").next().unwrap_or(last);
+        if request.tools.iter().any(|t| t.name == "change_note") {
+            let step = note_step(request, asked);
+            token(&step.content);
+            return Ok(step);
+        }
+        if request.tools.iter().any(|t| t.name == "run_check") {
+            let step = project_step(request, asked);
+            token(&step.content);
+            return Ok(step);
+        }
         let mut result = Generation::default();
         let last_tool = request.messages.iter().rev().find(|m| m.role == Role::Tool);
         if request
@@ -397,6 +556,7 @@ impl Backend for ScriptedModel {
         request: &InferenceRequest,
         token: &mut dyn FnMut(&str),
         on_progress: &mut dyn FnMut(Phase, u32, Option<u32>),
+        _: Option<crate::host::Room>,
         cancel: &AtomicBool,
     ) -> Result<Generation, String> {
         let asked = request.messages.iter().rposition(|m| m.role == Role::User);
@@ -463,6 +623,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("E2E requires the runner's marked temporary directory".into());
     }
+    crate::event_log::start(&dir);
     app.manage(crate::ThemeFile(Some(dir.clone())));
     let store = if dir.join(".encrypted-storage").exists() {
         crate::storage::open_fixture(app.handle(), &dir)
@@ -478,16 +639,31 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(store) = &store {
         app.manage(crate::documents::Library(store.clone()));
     }
-    // A live call may have a real chat model write its answers when the call model's
-    // own would not do (script/live-call.sh --chat).
+    // A real chat model, to try a live call whose own model would not do
+    // (script/live-call.sh --chat), or an ability without the user's data.
     let model: Arc<dyn Backend> = match std::env::var_os("PR3_E2E_CHAT_MODEL") {
-        Some(path) if std::env::var_os("PR3_E2E_REAL_CALL").is_some() => Arc::new(
+        Some(path) => Arc::new(
             crate::llama::LlamaBackend::load(std::path::Path::new(&path))
-                .map_err(|e| format!("the chat model {}: {e}", path.display()))?,
+                .map_err(|e| format!("the chat model {}: {e}", path.display()))?
+                .with_deep_work(Some(65_536)),
         ),
-        _ => Arc::new(ScriptedModel::default()),
+        None => Arc::new(ScriptedModel::default()),
     };
-    app.manage(crate::compose_host(model, store, None, 30, None)?.with_program_trials());
+    let spaces = crate::project::manage(
+        app.handle(),
+        Arc::new(pr3_workspace::Workspaces::new(
+            &dir.join("copy"),
+            &dir.join("cache"),
+        )),
+    );
+    let mut tools = note_tools();
+    tools.extend(pr3_workspace::tools(&spaces));
+    app.manage(
+        crate::compose_host(model, store, None, 30, None)?
+            .with_program_trials()
+            .with_projects(spaces)
+            .with_abilities(abilities(&dir)?, tools)?,
+    );
     app.manage(crate::models::Models::new(
         Some(&dir),
         Err("Model downloads disabled in E2E".into()),
@@ -496,14 +672,16 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // synthetic provider keys can never reach the network in these workflows.
     app.manage(crate::web::open(Some(&dir), true).0);
     let heard = dir.join("pack-heard.txt");
+    let built_in = crate::config::Config::built_in()?;
+    let call_model = built_in.call.ok_or("no call model")?;
     app.manage(crate::speech_pack::SpeechPack::scripted(
+        built_in.speech_pack.ok_or("no speech pack")?,
         crate::speech_pack::Scripted {
             microphone: Arc::new(PlayedMicrophone::default()),
             transcribe: Arc::new(move |_audio| {
                 Ok(std::fs::read_to_string(&heard)
                     .unwrap_or_else(|_| "سلام، امروز هوا چطوره؟".to_string()))
             }),
-            installed: AtomicBool::new(false),
         },
     ));
     if std::env::var_os("PR3_E2E_REAL_CALL").is_some() {
@@ -513,13 +691,13 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         // voice.
         app.manage(crate::voice_call::VoiceCall::new(
             Some(&dir),
-            crate::config::Config::built_in()?.call,
+            Some(call_model),
         ));
         app.manage(crate::speech::Speech::open(app.handle()));
         crate::documents::folders::start(app.handle());
         return Ok(());
     }
-    manage_scripted_call(app, dir.clone());
+    manage_scripted_call(app, dir.clone(), call_model);
     let (ears, voice) = (dir.clone(), Arc::new(VoiceQueue::new(&dir)));
     app.manage(crate::speech::Speech::scripted(crate::speech::Scripted {
         open: Box::new(move |chosen| {
@@ -652,9 +830,9 @@ fn scripted_microphone_keeps_pace_across_delayed_reads() {
 
 /// The call's scripted ends: a microphone that plays a tone, a speaker into silence, and
 /// scripted recognition and playback around the real chat writer.
-fn manage_scripted_call(app: &tauri::App, call_dir: PathBuf) {
+fn manage_scripted_call(app: &tauri::App, call_dir: PathBuf, model: crate::config::SpeechModel) {
     app.manage(crate::voice_call::VoiceCall::scripted(
-        Arc::new(AtomicBool::new(false)),
+        model,
         Box::new(move |language, voice, writer| {
             let _ = std::fs::write(
                 call_dir.join("call-voice.txt"),

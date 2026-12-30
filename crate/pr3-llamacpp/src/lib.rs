@@ -16,10 +16,9 @@
 #![deny(unsafe_code)]
 #![cfg_attr(test, allow(clippy::disallowed_macros))] // tests may assert (clippy.toml)
 
-#[cfg(feature = "audio")]
-mod audio;
 mod cache;
 mod session;
+mod thoughts;
 #[cfg(feature = "voice")]
 pub mod voice;
 
@@ -31,8 +30,6 @@ use std::thread::JoinHandle;
 
 use llama_cpp_2::llama_backend::LlamaBackend;
 
-#[cfg(feature = "audio")]
-pub use audio::{LANGUAGES, LONGEST_SECONDS, SAMPLE_RATE, Transcriber, Transcript};
 pub use pr3_prompt::{
     AnswerSettings, CONCLUSION_REPORT_SCHEMA_KEY, COVERAGE_REPORT_SCHEMA_KEY, ChatMessage,
     ChatOutput, ChatRole, EngineError, PromptEvidence, PromptFormat, QUOTATION_REPORT_SCHEMA_KEY,

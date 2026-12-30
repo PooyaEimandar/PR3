@@ -10,6 +10,7 @@ members = [
     "crate/pr3-photos",
     "crate/pr3-pdf",
     "crate/pr3-workbook",
+    "crate/pr3-workspace",
     "crate/pr3-prompt",
     "crate/pr3-protocol",
     "crate/pr3-speech",
@@ -22,7 +23,7 @@ members = [
     "bench/documents",
     "bench/hard/bridge",
 ]
-exclude = ["vendor/*"]
+exclude = ["vendor/*", "vendor/tinyasr"]
 
 [workspace.package]
 version = "0.1.1"
@@ -81,6 +82,12 @@ strip = true
 # llama.cpp is far too slow unoptimized; optimize it even in dev builds.
 [profile.dev.package.llama-cpp-sys-2]
 opt-level = 3
+
+# The speech pack's recognizer has to keep up with speech in development builds too. Its
+# offsets wrap below zero and back, as in a release build; a check would end the turn.
+[profile.dev.package.tinyasr]
+opt-level = 3
+overflow-checks = false
 
 # Keep catalog verification practical for multi-gigabyte models in dev and test builds.
 [profile.dev.package."sha2@0.11"]

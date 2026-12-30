@@ -2,8 +2,7 @@
 use super::*;
 use crate::host::Backend;
 use crate::offline::{model, models, observe};
-use pr3_llamacpp::Transcriber;
-use pr3_speech::{PackRecognizer, Recognizer};
+use pr3_speech::{PackRecognizer, Recognizer, Transcriber};
 
 const HELLO: &[u8] = include_bytes!("audio/greeting.wav");
 const ENGINE: &[u8] = include_bytes!("audio/engine.wav");
@@ -33,17 +32,20 @@ fn samples(wav: &[u8]) -> Vec<f32> {
 }
 
 fn recognizer() -> Transcriber {
-    let dir = models().join("qwen3-asr");
+    let pack = crate::config::Config::built_in().unwrap().speech_pack;
+    let pack = pack.unwrap();
+    let (file, language) = pack.recognizer("en").unwrap();
+    let dir = models().join("tinyasr");
     Transcriber::open(
-        &dir.join("Qwen3-ASR-0.6B.Q4_K_M.gguf"),
-        &dir.join("Qwen3-ASR-0.6B.mmproj-Q8_0.gguf"),
-        true,
+        &dir.join(file.file),
+        &dir.join(pack.detector().file),
+        language,
     )
     .unwrap()
 }
 
 fn replay(input: &[u8], terms: &[&str], before: &[(String, String)]) -> String {
-    let heard = recognizer().transcribe(samples(input)).unwrap().text;
+    let heard = recognizer().transcribe(&samples(input)).unwrap();
     observe("transcript", &heard);
     for term in terms {
         assert!(
@@ -94,7 +96,7 @@ fn replay(input: &[u8], terms: &[&str], before: &[(String, String)]) -> String {
 }
 
 #[test]
-#[ignore = "offline evaluation needs Qwen and Qwen3-ASR"]
+#[ignore = "offline evaluation needs Qwen and the speech pack"]
 fn short_social_turn() {
     let answer = replay(
         HELLO,
@@ -106,7 +108,7 @@ fn short_social_turn() {
 }
 
 #[test]
-#[ignore = "offline evaluation needs Qwen and Qwen3-ASR"]
+#[ignore = "offline evaluation needs Qwen and the speech pack"]
 fn technical_correction() {
     let answer = replay(
         ENGINE,
@@ -142,7 +144,7 @@ fn technical_correction() {
 }
 
 #[test]
-#[ignore = "offline evaluation needs Qwen and Qwen3-ASR"]
+#[ignore = "offline evaluation needs Qwen and the speech pack"]
 fn topic_change() {
     let answer = replay(
         DATABASE,
@@ -197,11 +199,10 @@ impl Writer for Capture {
 }
 
 #[test]
-#[ignore = "offline evaluation needs the LFM3 and Qwen3-ASR packs"]
+#[ignore = "offline evaluation needs the call model"]
 fn interruption_retains_only_caller_words() {
     let writer = Arc::new(Capture(Mutex::default()));
     let mut config = VoiceConfig::new("en", Gender::Female);
-    config.recognizer = Some(Arc::new(recognizer()));
     config.writer = Some(writer.clone());
     let dir = models().join("lfm3-omni");
     let chat = VoiceChat::open(

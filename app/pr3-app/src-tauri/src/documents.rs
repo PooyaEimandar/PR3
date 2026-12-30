@@ -299,6 +299,14 @@ pub async fn revise_workbook_chunk(
     Ok(Some(Revision { saved }))
 }
 
+/// A file just added, and what is missing from it, if anything.
+#[derive(serde::Serialize)]
+pub struct Imported {
+    #[serde(flatten)]
+    document: Document,
+    notice: Option<String>,
+}
+
 #[tauri::command]
 pub async fn import_document_chunk(
     app: tauri::AppHandle,
@@ -307,7 +315,7 @@ pub async fn import_document_chunk(
     offset: usize,
     total: usize,
     chunk: String,
-) -> Result<Option<Document>, String> {
+) -> Result<Option<Imported>, String> {
     let library = library(&app)?;
     if total > extract::MAX_FILE || name.len() > 200 || key.len() > 64 || chunk.len() > 350_000 {
         return Err("Invalid document upload size".into());
@@ -342,11 +350,14 @@ pub async fn import_document_chunk(
                 .manual_snapshot(previous, &file.name, &digest)
                 .map_err(|e| e.to_string())?;
             check()?;
-            if cached.is_some() {
-                return Ok(cached);
+            if let Some(document) = cached {
+                return Ok(Some(Imported {
+                    document,
+                    notice: None,
+                }));
             }
         }
-        let text = extract::extract_with_progress(&file.name, &file.bytes, |page, total| {
+        let extracted = extract::extract_with_progress(&file.name, &file.bytes, |page, total| {
             check()?;
             let _ = events.emit("pdf-progress", (&file.key, page, total));
             Ok(())
@@ -356,7 +367,7 @@ pub async fn import_document_chunk(
             .map_err(|_| "Document library is unavailable")?;
         check()?;
         let doc = db
-            .index_file_snapshot(&file.name, &text, &file.bytes, None)
+            .index_file_snapshot(&file.name, &extracted.text, &file.bytes, None)
             .map_err(|e| e.to_string())?;
         if pdf {
             events
@@ -364,7 +375,10 @@ pub async fn import_document_chunk(
                 .last_pdf
                 .store(doc.id, Ordering::Relaxed);
         }
-        Ok(Some(doc))
+        Ok(Some(Imported {
+            document: doc,
+            notice: extracted.notice,
+        }))
     })
     .await;
     uploads.finish(&key);

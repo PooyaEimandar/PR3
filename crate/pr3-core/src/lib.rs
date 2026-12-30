@@ -19,11 +19,13 @@
 
 extern crate alloc;
 
+mod ability;
 mod error;
 mod event;
 mod history;
 mod loop_guard;
 mod owned;
+mod permission;
 mod runtime;
 mod text;
 mod tools;
@@ -31,8 +33,10 @@ mod trace;
 pub mod trusted;
 mod types;
 
+pub use crate::ability::Ability;
 pub use crate::error::CoreError;
 pub use crate::owned::{Action, GenerationInfo, InferenceRequest, Input, ProposedToolCall};
+pub use crate::permission::{Permissions, covers};
 pub use crate::runtime::{AFTER_UNTRUSTED, Config, Core, tool_round_budget};
 pub use crate::trace::{Outcome, StepType, Trace, TraceStep};
 pub use crate::types::{Message, RequestId, Role, SessionId, Timestamp, ToolCall, ToolSpec};

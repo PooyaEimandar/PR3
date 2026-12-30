@@ -1,6 +1,7 @@
 //! Fitting a conversation into a model's context window, measured with the engine's own
 //! tokenizer: whole exchanges are dropped from the start, and saved source evidence is
 //! excerpted before any user context is, never the system prompt or the last question.
+//! What the model thought before earlier steps goes before all of that.
 
 use crate::outline::{CUTS, outline};
 use crate::{ChatMessage, ChatRole, EngineError, PromptFormat, Rendered, ToolDef, render};
@@ -41,6 +42,38 @@ pub fn fit<P>(
 ) -> Result<Fitted<P>, EngineError> {
     let n_ctx = budget.n_ctx as usize;
     let room_for_answer = budget.max_new_tokens.min(budget.n_ctx / 2) as usize;
+    // Freed a quarter of the window at a time: until the turn has grown by that much, each
+    // step leaves out the same, so the engine keeps what it has read.
+    let quarter = (n_ctx / 4).max(1);
+    let forgotten;
+    let messages = if messages.iter().any(|m| m.reasoning.is_some()) {
+        let mut goal = 0;
+        loop {
+            let (window, more) = forget(messages, goal);
+            let refs: Vec<_> = window.iter().collect();
+            let (prompt, tokens) = tokenize(&render(format, &refs, tools, budget.thinking));
+            if tokens + room_for_answer <= n_ctx {
+                return Ok(Fitted { prompt, window });
+            }
+            if !more {
+                forgotten = messages
+                    .iter()
+                    .map(|m| ChatMessage {
+                        reasoning: None,
+                        ..m.clone()
+                    })
+                    .collect::<Vec<_>>();
+                break &forgotten;
+            }
+            goal = if goal == 0 {
+                (tokens + room_for_answer - n_ctx).div_ceil(quarter) * quarter
+            } else {
+                goal + quarter
+            };
+        }
+    } else {
+        messages
+    };
     let (system, rest) = match messages.split_first() {
         Some((first, rest)) if first.role == ChatRole::System => (Some(first), rest),
         _ => (None, messages),
@@ -172,9 +205,6 @@ pub fn fit<P>(
             let window: Vec<_> = window.iter().collect();
             tokenize(&render(format, &window, tools, budget.thinking))
         };
-        // Freed a quarter of the window at a time: until the turn has grown by that much,
-        // each step cuts the same texts, so the engine keeps what it has read.
-        let quarter = (n_ctx / 4).max(1);
         let over = (measure(&window).1 + room_for_answer).saturating_sub(n_ctx);
         for cut in CUTS {
             let mut goal = over.div_ceil(quarter) * quarter;
@@ -195,6 +225,26 @@ pub fn fit<P>(
         prompt_tokens: longest,
         n_ctx: budget.n_ctx,
     })
+}
+
+/// `messages` without the reasoning of the oldest steps, as many as free `goal` tokens, and
+/// whether there was enough to free. The latest step keeps its own.
+fn forget(messages: &[ChatMessage], goal: usize) -> (Vec<ChatMessage>, bool) {
+    let mut shorter = messages.to_vec();
+    let latest = messages
+        .iter()
+        .rposition(|m| m.reasoning.is_some())
+        .unwrap_or_default();
+    let mut freed = 0;
+    for message in shorter.iter_mut().take(latest) {
+        if freed >= goal {
+            return (shorter, true);
+        }
+        if let Some(reasoning) = message.reasoning.take() {
+            freed += reasoning.tokens.len();
+        }
+    }
+    (shorter, freed >= goal)
 }
 
 /// Where the prompt window may start among the messages after the system prompt, longest
@@ -239,6 +289,74 @@ mod tests {
             let tokens = text.len().div_ceil(4);
             (text, tokens)
         })
+    }
+
+    #[test]
+    fn old_reasoning_makes_room_before_anything_else_does() {
+        let step = |n: usize| {
+            [
+                ChatMessage {
+                    reasoning: Some(std::sync::Arc::new(crate::Reasoning {
+                        text: format!("thought {n} {}</think>", "word ".repeat(400)),
+                        tokens: vec![0; 500],
+                    })),
+                    ..ChatMessage::new(A, format!("step {n}"))
+                },
+                ChatMessage::new(T, format!("file {n}: {}", "text ".repeat(80))),
+            ]
+        };
+        let mut messages = vec![
+            ChatMessage::new(ChatRole::System, "Rules."),
+            ChatMessage::new(U, "An earlier question."),
+            ChatMessage::new(A, "An earlier answer."),
+            ChatMessage::new(U, "Read them all."),
+        ];
+        let fit_all = |messages: &[ChatMessage]| {
+            let budget = Budget {
+                n_ctx: 4000,
+                max_new_tokens: 1000,
+                thinking: true,
+                outline: true,
+            };
+            fit(PromptFormat::Qwen4, messages, &[], budget, &mut |r| {
+                let text: String = r.pieces.iter().map(|p| p.text.as_str()).collect();
+                let tokens = text.len().div_ceil(4);
+                (text, tokens)
+            })
+            .unwrap()
+        };
+        let mut starts = Vec::new();
+        for n in 0..9 {
+            messages.extend(step(n));
+            let Fitted { prompt, window } = fit_all(&messages);
+            assert!(prompt.len().div_ceil(4) + 1000 <= 4000);
+            // Nothing else was touched, and what is left are the latest steps.
+            assert_eq!(window.len(), messages.len());
+            assert!(
+                window
+                    .iter()
+                    .zip(&messages)
+                    .all(|(a, b)| a.content == b.content)
+            );
+            let kept: Vec<bool> = window
+                .iter()
+                .filter(|m| m.role == A)
+                .skip(1)
+                .map(|m| m.reasoning.is_some())
+                .collect();
+            assert!(kept.is_sorted() && kept.ends_with(&[true]), "{kept:?}");
+            starts.push(kept.iter().filter(|k| !**k).count());
+        }
+        // Two go at a time, so that not every step has to be read again, but never the
+        // latest while there is room for it.
+        assert_eq!(starts, [0, 0, 0, 2, 2, 4, 6, 7, 8], "without reasoning");
+
+        // With no room even then, the rest gives way as it always did.
+        messages.push(ChatMessage::new(T, "long ".repeat(3000)));
+        messages.push(ChatMessage::new(T, "end"));
+        let window = fit_all(&messages).window;
+        assert!(window.iter().all(|m| m.reasoning.is_none()));
+        assert!(window.iter().any(|m| m.content.contains("bytes left out")));
     }
 
     #[test]

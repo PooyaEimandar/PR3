@@ -20,7 +20,9 @@ use pr3_core::{
 use pr3_memory_sqlite::SqliteMemory;
 use pr3_tool::{SharedMemory, Tool, ToolContext, ToolOutput};
 
+use crate::ability::Abilities;
 use crate::actions::{self, Actions};
+use crate::event_log::{self, Event, Place};
 use crate::task::{
     self, Answer, Continued, Export, Fold, FollowingUp, Opened, TaskCard, TaskView, Tasks,
 };
@@ -60,6 +62,15 @@ pub struct Generation {
     /// Parsed from the model's output format; validated by the core, not here.
     pub tool_calls: Vec<ProposedToolCall>,
     pub info: GenerationInfo,
+}
+
+/// How much an ability asks for in each model step, in tokens (docs RFC-004). A backend
+/// gives less where its model has less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Room {
+    pub context: u32,
+    pub answer: u32,
+    pub thinking: u32,
 }
 
 /// A model the host can run. Host-side and `std`; the core never sees it.
@@ -166,13 +177,14 @@ pub trait Backend: Send + Sync {
     }
 
     /// Like `generate_on_device`, as one step of deep work, telling `on_progress` how far
-    /// it is. After the last step [`end_deep_work`](Self::end_deep_work) gives back what
+    /// it is, and within `room` if it has one. After the last step [`end_deep_work`](Self::end_deep_work) gives back what
     /// it holds.
     fn generate_deep(
         &self,
         request: &InferenceRequest,
         on_token: &mut dyn FnMut(&str),
         _on_progress: &mut dyn FnMut(Phase, u32, Option<u32>),
+        _room: Option<Room>,
         cancel: &AtomicBool,
     ) -> Result<Generation, String> {
         self.generate_on_device(request, on_token, cancel)
@@ -325,6 +337,10 @@ pub struct Host {
     research_store: Option<Arc<Mutex<SqliteMemory>>>,
     /// The trusted path for consequential tools; without it they are refused.
     actions: Option<Arc<Actions>>,
+    /// The abilities the user can add (docs RFC-004).
+    abilities: Option<Arc<Abilities>>,
+    /// The folders their tools work on. None on a phone.
+    projects: Option<Arc<dyn Projects>>,
     trace_sink: RwLock<Option<TraceSink>>,
     /// The user's tasks; each is its own core session (docs Sec. 4.8).
     tasks: Arc<Mutex<Tasks>>,
@@ -363,6 +379,8 @@ impl Host {
             memory: None,
             research_store: None,
             actions: None,
+            abilities: None,
+            projects: None,
             trace_sink: RwLock::new(None),
             shutting_down: AtomicBool::new(false),
             tasks: Arc::new(Mutex::new(Tasks::default())),
@@ -530,6 +548,7 @@ impl Host {
                         let _ = core.forget(id);
                     }
                 }
+                self.drop_projects_of_gone_chats();
             }
             Ok(_) => {}
             Err(e) => eprintln!("PR3: could not erase old tasks: {e}"),
@@ -762,7 +781,9 @@ impl Host {
             .map_err(|_| "runtime state is unavailable".to_string())?
             .forget(id)
             .map_err(|e| e.to_string())?;
-        self.tasks().map_err(|e| e.to_string())?.delete(id, now())
+        self.tasks().map_err(|e| e.to_string())?.delete(id, now())?;
+        self.drop_projects_of_gone_chats();
+        Ok(())
     }
 
     /// Deletion is serialized with turn starts/settling, and refused while any
@@ -813,6 +834,8 @@ impl Host {
             .map_err(|_| "Document library is unavailable")?
             .remove_document(id)
             .map_err(|e| e.to_string())?;
+        drop(tasks);
+        self.drop_projects_of_gone_chats();
         Ok(())
     }
 
@@ -1026,6 +1049,8 @@ impl Host {
         let deep = controls.as_ref().is_some_and(|c| c.deep && !c.spoken);
         let limits = if deep && self.offers_deep_work() {
             Config::deep_work()
+        } else if let Some(own) = controls.as_ref().and_then(|c| self.ability_limits(c)) {
+            own.core()
         } else {
             Config::default()
         };
@@ -1190,17 +1215,28 @@ impl Host {
         // retry. Grant that permission only after the turn passes voice routing.
         let classify_web = speech.is_some() && controls.as_ref().is_some_and(|c| c.web);
         let mut documents = None;
+        // Resolve the previous local selection before replacing the retry record.
+        let mut lookup = match &controls {
+            Some(controls)
+                if controls.validate().is_ok()
+                    && controls.ability.is_none()
+                    && self.tools.contains_key(pr3_tool::documents::SEARCH)
+                    && !speech.as_ref().is_some_and(SpokenTurn::bypass_documents) =>
+            {
+                self.document_lookup(session, &text, controls)
+            }
+            _ => Ok(None),
+        };
+        if let Ok(Some(found)) = &lookup {
+            lookup = match self.about_files(session, &text, found).await {
+                Ok(true) => lookup,
+                Ok(false) => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
         let persisted = if let Some(controls) = &controls {
             (|| {
                 controls.validate().map_err(HostError::Host)?;
-                // Resolve the previous local selection before replacing the retry record.
-                let lookup = if self.tools.contains_key(pr3_tool::documents::SEARCH)
-                    && !speech.as_ref().is_some_and(SpokenTurn::bypass_documents)
-                {
-                    self.document_lookup(session, &text, controls)
-                } else {
-                    Ok(None)
-                };
                 let local = lookup
                     .as_ref()
                     .ok()
@@ -1265,23 +1301,29 @@ impl Host {
             self.capture_memory(session, &text, command, spoken, &mut recorded)
                 .await
         } else {
-            self.turn(
-                session,
-                chat::TurnRouting {
-                    utterance: &text,
-                    live,
-                    spoken_language,
-                    previous_speech,
-                    spoken_advice,
-                    controls,
-                    documents,
-                    research: false,
-                    deep: None,
-                },
-                utc_offset_minutes,
-                recorded,
-            )
-            .await
+            let ability = controls.as_ref().and_then(|c| c.ability.clone());
+            let routing = chat::TurnRouting {
+                utterance: &text,
+                live,
+                spoken_language,
+                previous_speech,
+                spoken_advice,
+                controls,
+                documents,
+                research: false,
+                deep: None,
+                ability: None,
+            };
+            match ability {
+                Some(id) => {
+                    self.ability_turn(session, routing, &id, utc_offset_minutes, recorded)
+                        .await
+                }
+                None => {
+                    self.turn(session, routing, utc_offset_minutes, recorded)
+                        .await
+                }
+            }
         };
         let outcome = match &result {
             Ok(actions) => actions
@@ -1703,15 +1745,28 @@ impl Host {
         session: SessionId,
         queue: Vec<Action>,
         utc_offset_minutes: i32,
-        routing: chat::TurnRouting<'_>,
+        mut routing: chat::TurnRouting<'_>,
         on_event: Arc<Mutex<F>>,
     ) -> Result<Vec<Action>, HostError>
     where
         F: FnMut(TurnEvent) + Send + 'static,
     {
         let mut generated = Vec::new();
-        match self
-            .drive(
+        let ended = if let Some(mut ability) = routing.ability.take() {
+            let ended = self
+                .drive_ability(
+                    &mut ability,
+                    routing.utterance,
+                    queue,
+                    utc_offset_minutes,
+                    &on_event,
+                    &mut generated,
+                )
+                .await;
+            self.record_ability(&ability, &on_event);
+            ended
+        } else {
+            self.drive(
                 session,
                 queue,
                 utc_offset_minutes,
@@ -1720,7 +1775,8 @@ impl Host {
                 &mut generated,
             )
             .await
-        {
+        };
+        match ended {
             Ok(for_ui) => Ok(for_ui),
             // The turn is still open: end it, so the session takes the next message.
             Err(error) => {
@@ -1814,7 +1870,9 @@ impl Host {
                 return Ok(());
             }
             self.catch_up(session, &on_event, &background).await?;
-            if background.load(Ordering::Acquire) {
+            // The next message probably goes to the same ability, whose prompt starts
+            // differently.
+            if background.load(Ordering::Acquire) || self.sent_with_ability(session)?.is_some() {
                 return Ok(());
             }
             let Some((messages, tools)) = self.core()?.upcoming(session) else {
@@ -1877,6 +1935,7 @@ impl Host {
             research: mut research_turn,
             mut documents,
             mut deep,
+            ability: _,
         } = routing;
         let web = controls.as_ref().is_some_and(|c| c.allows_web(utterance));
         let direct_tool_turn = matches!(queue.as_slice(), [Action::CallTool(_)]);
@@ -2196,10 +2255,16 @@ impl Host {
                         // settles the turn. Keep private call context on device.
                         self.core()?.keep_notes_on_device(session);
                         offered_research_tools.clear();
+                        let about_pr3 = self
+                            .memory
+                            .as_ref()
+                            .map(|m| pr3_tool::memory::self_notes(m, now()))
+                            .unwrap_or_default();
                         let compact = live.request(
                             session,
                             spoken_language.as_deref().unwrap_or("en"),
                             utterance,
+                            &about_pr3,
                         );
                         let tokens = live.tokens;
                         let result = self
@@ -2238,21 +2303,7 @@ impl Host {
                     };
                     self.cancelled(session)?;
                     let most = self.core()?.limits(session).max_input_bytes;
-                    generated_text.push(match &generated {
-                        Ok(Ok(g)) => {
-                            let mut bytes = 0;
-                            Some(
-                                g.content
-                                    .chars()
-                                    .take_while(|c| {
-                                        bytes += c.len_utf8();
-                                        bytes <= most
-                                    })
-                                    .collect(),
-                            )
-                        }
-                        _ => None,
-                    });
+                    generated_text.push(kept_output(&generated, most));
                     // What the model said, or why it said nothing.
                     let answer = match generated {
                         Ok(Ok(mut g)) => {
@@ -2994,7 +3045,7 @@ impl Host {
     {
         let step = deep.map(|deep| {
             deep.steps += 1;
-            deep.steps
+            (deep.steps, deep.room)
         });
         let backend = self.backend();
         // Completion prose is held until tool calls and recorded effects are known.
@@ -3009,6 +3060,14 @@ impl Host {
             .cancellation(request.session)
             .unwrap_or_default();
         tauri::async_runtime::spawn_blocking(move || {
+            let began = std::time::Instant::now();
+            event_log::record(Event::AnswerBegan {
+                on: if private || backend.answers_on_device() {
+                    Place::ThisDevice
+                } else {
+                    Place::PairedComputer
+                },
+            });
             let mut on_token = |piece: &str| {
                 if publish && let Ok(mut emit) = on_event.lock() {
                     emit(TurnEvent::Token {
@@ -3016,7 +3075,7 @@ impl Host {
                     });
                 }
             };
-            if let Some(step) = step {
+            let answer = if let Some((step, room)) = step {
                 let mut on_progress = |phase, tokens, of| {
                     if let Ok(mut emit) = on_event.lock() {
                         emit(TurnEvent::Step {
@@ -3027,12 +3086,22 @@ impl Host {
                         });
                     }
                 };
-                backend.generate_deep(&request, &mut on_token, &mut on_progress, &cancel)
+                backend.generate_deep(&request, &mut on_token, &mut on_progress, room, &cancel)
             } else if private {
                 backend.generate_on_device(&request, &mut on_token, &cancel)
             } else {
                 backend.generate_cancellable(&request, &mut on_token, &cancel)
-            }
+            };
+            let took = began.elapsed();
+            event_log::record(match &answer {
+                Ok(done) => Event::AnswerDone {
+                    took,
+                    read: done.info.prompt_tokens,
+                    wrote: done.info.completion_tokens,
+                },
+                Err(_) => Event::AnswerFailed { took },
+            });
+            answer
         })
         .await
         .map_err(|e| HostError::Host(format!("inference worker failed: {e}")))
@@ -3062,23 +3131,33 @@ pub(crate) struct DeepTurn<'a> {
     backend: Arc<dyn Backend>,
     /// Model steps begun so far.
     steps: u32,
+    /// What an ability asks for; deep work by itself takes what the model has.
+    room: Option<Room>,
 }
 
 impl<'a> DeepTurn<'a> {
     /// `None` if the model in use offers no deep work: the turn then runs as usual.
     fn begin(host: &'a Host, session: SessionId) -> Option<Self> {
+        Self::begin_within(host, session, Config::deep_work(), None)
+    }
+
+    fn begin_within(
+        host: &'a Host,
+        session: SessionId,
+        limits: Config,
+        room: Option<Room>,
+    ) -> Option<Self> {
         let backend = host.backend();
         if !backend.offers_deep_work() {
             return None;
         }
-        host.core()
-            .ok()?
-            .set_limits(session, Some(Config::deep_work()));
+        host.core().ok()?.set_limits(session, Some(limits));
         Some(Self {
             host,
             session,
             backend,
             steps: 0,
+            room,
         })
     }
 }
@@ -3090,6 +3169,26 @@ impl Drop for DeepTurn<'_> {
         }
         self.backend.end_deep_work();
     }
+}
+
+/// What the trace keeps of what the model wrote, at most `most` bytes.
+fn kept_output(
+    generated: &Result<Result<Generation, String>, HostError>,
+    most: usize,
+) -> Option<String> {
+    let Ok(Ok(g)) = generated else {
+        return None;
+    };
+    let mut bytes = 0;
+    Some(
+        g.content
+            .chars()
+            .take_while(|c| {
+                bytes += c.len_utf8();
+                bytes <= most
+            })
+            .collect(),
+    )
 }
 
 /// Generate steps retain the model's bounded output for evaluation; Respond and
@@ -4959,6 +5058,10 @@ mod document_tests;
 #[cfg(test)]
 mod research_tests;
 
+#[cfg(test)]
+mod ability_tests;
+mod ability_turn;
+pub use ability_turn::Projects;
 pub(crate) mod canvas_chat;
 pub mod chat;
 #[cfg(test)]

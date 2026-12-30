@@ -4,8 +4,13 @@
 
 ## Unreleased
 
-- **Delivery** · [CD](development.md#promote-a-nightly) deploys the WASM nightly and promotes selected builds to GitHub Releases and the browser app.
-- **Files** · [Scanned PDFs](development.md#local-documents) use offline OCR with page numbers, progress and cancellation.
+- **Delivery** · [CD](development.md#promote-a-nightly) deploys the WASM nightly and promotes selected builds to GitHub Releases and the browser app. Pull requests no longer build the desktop packages, so their checks finish sooner.
+- **Files** · [Scanned PDFs](development.md#local-documents) use offline OCR with page numbers, progress and cancellation. Pages that cannot be scanned are named, and the rest of the file stays searchable.
+- **Chat** · [Ordinary questions](development.md#local-documents) after a question about a file are answered by the chat again, not from the file.
+- **Calls** · Spoken answers keep to what you asked. PR3 no longer recommends a programming library to someone asking about bread, and in a call it knows what you told it about itself.
+- **Android** · A [call](development.md#talking-with-pr3) holds less memory: about 0.9 GB less for the call model, and about 0.9 GB less where the former speech pack was in use. Android had ended PR3 in a call for lack of memory.
+- **Speech** · The [speech pack](#unreleased---a-smaller-speech-pack) is now about 38 MB for Persian instead of 0.70 GB, hears Arabic and Persian better, and covers 77 languages. Download it again in **Settings → Voice**.
+- **Faults** · [PR3's log](development.md#the-log-on-the-device) on the device shows what PR3 did and, on Android, why it closed. It never holds what you say or write. See, share or delete it in **Settings → Storage**.
 - **Desktop** · [Deep work](#unreleased---deep-work) lets Qwen4 spend more time on complex tasks. It starts off.
 - **Tools** · [Longer tasks](#unreleased---longer-tasks) can continue after a repeated tool request is refused.
 - **Verification** · [Verus checks](quality-gates.md) cover the approval and synchronization rules.
@@ -15,6 +20,37 @@ The [product-building workflow](rfc/004-abilities.md#15-how-pr3-builds-a-product
 
 <details>
 <summary>Design proposal · Building a product</summary>
+
+## Unreleased - A smaller speech pack
+
+- The speech pack hears with [tinyasr](https://github.com/dkaraush/tinyasr) (Apache-2.0) instead of Qwen3-ASR. PR3 fetches only the files your languages need: 30 to 40 MB for a language or a group of related ones, against 0.70 GB for everything before. It hears 77 languages instead of 30. Filipino is the only one lost.
+- The old files are deleted at the next start. Until you download the new pack, PR3 listens only in the languages your device hears itself.
+- Calls in Arabic, Danish, Finnish, Hebrew, Italian, Korean, Polish, Swedish and Turkish hear with the pack when it is here. Calls in the other languages hear with the call model alone, which was as good or better there.
+- A phone no longer needs 3 GiB of free memory to use the pack in a call: it takes about 120 MB, against about 1 GB.
+- Measured on a Mac (M2 Max) with sentences its own voices said, as the share of words wrong, clean and with noise. Arabic: 3.3% and 3.3%, against 18.0% and 19.7% with Qwen3-ASR and 42.6% and 63.9% with the call model. Turkish: 3.6% and 20.0%, against 65.5% and 89.1% with the call model. English, 120 sentences: 2.5% and 4.9%, against 1.8% and 2.5% with Qwen3-ASR and 1.8% and 3.0% with the call model, so English calls no longer use the pack. Each language besides English was tried with only eight sentences.
+- Persian is not measured here: the Mac has no Persian voice. The project's own benchmark gives 10.1% for Persian, against 61.7% for Qwen3-ASR.
+- For developers: `[speech_pack]` in `config/pr3.toml` replaces `[speech.model]` and `[speech.projector]`, which an older file of yours may still have and PR3 ignores. `pr3-llamacpp` loses its `audio` feature and `Transcriber`; `pr3-speech` has the new one. `script/fetch-model.sh speech fa ar` fetches the files for those languages.
+
+## Unreleased - Programming (not offered yet)
+
+- **Programming** is the first ability: PR3 changes a program in a folder you choose, runs its tests, reads what fails and goes on until they pass. It is built and tested on a Mac. The app does not offer it until its guide is on GitHub and its box has had a security review ([RFC-004](rfc/004-abilities.md), Sec. 5).
+- PR3 works on **its own copy** of the folder. A card at the end of the chat shows every changed file with its differences. **Apply to my folder** writes them, **Undo** takes them out again, **Discard** drops them. If you changed the same file in the meantime, nothing is written.
+- Files that may hold secrets, such as `.env`, are not copied, and the card says which ones.
+- The project's programs run in a **box**: no network, no other files, and limits on time, memory and disk. They end with Stop, and also when PR3 closes or crashes.
+- Rust, TypeScript, JavaScript and Python, with the language tools already on the Mac. PR3 installs none and says which one is missing.
+- On the hard suite's project tasks it solved 10 of 12, against 8 of 12 for deep work alone ([RFC-004](rfc/004-abilities.md), Sec. 5).
+- It uses the model PR3 already runs. Qwen3.8-27B and Qwen3-Coder-Next were tried on 16 programming tasks, and neither beat Qwen4: 3 and 1 solved in the first run, against 6 ([RFC-004](rfc/004-abilities.md), Sec. 8). Of ten larger programs Qwen4 solved only one, so Programming is for small projects for now.
+- For developers: the crate `pr3-workspace` holds the copy, tools, check and box; `needs = { device = "mac" }` marks an ability that runs programs; `script/ability-guide.sh` prints the line that pins a guide.
+- For developers: [bench/hard](../bench/hard/README.md) has ten larger programs in Rust, Python and TypeScript, and `compare.py`, which says whether a model may replace another.
+
+## Unreleased - The ability package
+
+- PR3 can now take on **abilities**: one kind of work each, with its own instructions, tools, limits and check ([RFC-004](rfc/004-abilities.md)). None is offered yet, so nothing new shows in the app. Programming comes next.
+- **Settings → Abilities** has a card for each: what it does, its size, what it needs and what it may touch. A download can be stopped and resumed, also after PR3 was closed. An update keeps the old version working until the new one is complete, and says when it asks for a new permission.
+- **In a chat**, a picker beside deep work chooses one for your typed messages. It stays with that chat. It goes without Web, files, memory notes and deep work; voice and calls stay as they are.
+- Under the answer, **Recorded by PR3** says whether the work passed its check. A check that failed, never ran, or ran before the last change shows in red.
+- Removing an ability leaves chats, memory, documents and models as they were.
+- For developers: `Core::use_ability` lends an ability's tools for one message, Verus proves who may use what, and [development.md](development.md) shows how to add one. `Backend::generate_deep` takes the ability's room.
 
 ## Unreleased - Building a product (proposed)
 

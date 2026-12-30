@@ -91,6 +91,7 @@ impl From<ShapedChat> for Chat {
                         })
                         .collect(),
                     saved_evidence: m.saved_evidence,
+                    reasoning: None,
                 })
                 .collect(),
             tools: chat

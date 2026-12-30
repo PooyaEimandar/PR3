@@ -18,7 +18,8 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
-use crate::cache::{Cache, Rewind};
+use crate::cache::{Cache, RECENT, RECENT_DEEP, Rewind};
+use crate::thoughts::Thoughts;
 use crate::{
     ChatMessage, ChatOutput, ChatRole, DeepWork, EngineConfig, EngineError, Progress, PromptFormat,
     ReadAhead, ToolDef, backend,
@@ -144,6 +145,7 @@ pub(crate) fn run(
                 let _ = events.send(Event::Done(result));
             }
             Job::Rest => {
+                session.thoughts.clear();
                 let n_ctx = session.config.n_ctx;
                 if session.n_ctx > n_ctx {
                     // Failing leaves the larger one, which answers as well.
@@ -219,6 +221,8 @@ struct Session<'m> {
     /// whole, so a prompt that starts with it reads only what follows, even after a call
     /// that started otherwise, such as a task's summary, which offers none.
     prefix: Option<Prefix>,
+    /// What the model thought before each step of deep work, until it ends.
+    thoughts: Thoughts,
 }
 
 /// A system turn's tokens and the context's whole state after them: the attention cache
@@ -265,6 +269,7 @@ impl<'m> Session<'m> {
             cache: Cache::new(),
             needs_checkpoints: model.is_recurrent() || model.is_hybrid(),
             prefix: None,
+            thoughts: Thoughts::default(),
         })
     }
 
@@ -343,12 +348,25 @@ impl<'m> Session<'m> {
         };
         self.cache.tokens = tokens;
         // The checkpoint a hybrid model rewinds to when a later prompt differs after it.
-        if self.needs_checkpoints
-            && let Ok(state) = self.ctx.state_seq_get(0, LlamaStateSeqFlags::PARTIAL_ONLY)
-        {
-            self.cache.add_checkpoint(state);
-        }
+        let _ = self.checkpoint();
         self.cache.tokens.len()
+    }
+
+    /// Saves the state a hybrid model needs to come back to where the context ends now.
+    fn checkpoint(&mut self) -> Result<(), EngineError> {
+        if self.needs_checkpoints {
+            let state = self
+                .ctx
+                .state_seq_get(0, LlamaStateSeqFlags::PARTIAL_ONLY)
+                .map_err(|e| EngineError::Decode(e.to_string()))?;
+            let recent = if self.n_ctx > self.config.n_ctx {
+                RECENT_DEEP
+            } else {
+                RECENT
+            };
+            self.cache.add_checkpoint(state, recent);
+        }
+        Ok(())
     }
 
     /// Keeps the context as it is, right after the system turn `tokens`, unless it is
@@ -431,6 +449,17 @@ impl<'m> Session<'m> {
             self.config.n_ctx
         } as usize;
         let mut thinking = self.config.thinking || limit > 0;
+        // The steps of deep work go on from what was thought before the earlier ones. The
+        // answer to the user, which gets no tools, is written from the results alone.
+        let keeps_thoughts = deep.is_some() && !tools.is_empty();
+        let mut recalled = Vec::new();
+        let messages = if keeps_thoughts {
+            recalled.extend_from_slice(messages);
+            self.thoughts.recall(&mut recalled);
+            &recalled
+        } else {
+            messages
+        };
         let mut prompt = self.prompt_for(messages, tools, thinking, deep.as_ref())?;
         let visible_budget = settings
             .max_new_tokens
@@ -535,6 +564,8 @@ impl<'m> Session<'m> {
         let mut remaining = visible_budget.min(n_ctx.saturating_sub(prompt.len()));
         let mut completion_tokens = 0u32;
         let mut truncated = true;
+        // Where the context holds the end of the reasoning.
+        let mut thought = None;
         while remaining > 0 {
             if stop.load(Ordering::Relaxed) {
                 return Err(EngineError::Stopped);
@@ -561,6 +592,8 @@ impl<'m> Session<'m> {
                     return Err(EngineError::Stopped);
                 }
                 self.decode(&mut batch, &closing, self.cache.tokens.len(), true)?;
+                self.checkpoint()?;
+                thought = Some(self.cache.tokens.len());
                 continue;
             }
             let Some(token) = token else { break };
@@ -583,6 +616,10 @@ impl<'m> Session<'m> {
             let more = emit(output.push(&piece), &mut answer);
             let position = self.cache.tokens.len();
             self.decode(&mut batch, &[token], position, true)?;
+            if reasoning && !output.is_thinking() {
+                self.checkpoint()?;
+                thought = Some(self.cache.tokens.len());
+            }
             if !more {
                 truncated = false;
                 break;
@@ -601,13 +638,30 @@ impl<'m> Session<'m> {
             let _ = emit(rest, &mut answer);
         }
 
+        let tool_calls = output.calls(tools);
+        if keeps_thoughts
+            && !truncated
+            && !tool_calls.is_empty()
+            && let Some(written) = thought.and_then(|end| self.cache.tokens.get(prompt.len()..end))
+        {
+            let text: Vec<u8> = written
+                .iter()
+                .flat_map(|&t| vocab.token_to_piece(t, true, None))
+                .collect();
+            let reasoning = pr3_prompt::Reasoning {
+                text: String::from_utf8_lossy(&text).into_owned(),
+                tokens: written.iter().map(|t| t.0).collect(),
+            };
+            self.thoughts.keep(messages, &tool_calls, reasoning);
+        }
+
         Ok(ChatOutput {
             prompt_evidence: evidence.into_iter().collect(),
             inference_passes: 1,
             first_pass_prompt_tokens: count(prompt.len()),
             first_pass_reused_tokens: count(reused),
             text: answer.trim().to_string(),
-            tool_calls: output.calls(tools),
+            tool_calls,
             prompt_tokens: count(prompt.len()),
             reused_tokens: count(reused),
             completion_tokens,
@@ -697,11 +751,7 @@ impl<'m> Session<'m> {
                 start = upto;
             }
             if prompt.checkpoints.contains(&end) {
-                let state = self
-                    .ctx
-                    .state_seq_get(0, LlamaStateSeqFlags::PARTIAL_ONLY)
-                    .map_err(|e| EngineError::Decode(e.to_string()))?;
-                self.cache.add_checkpoint(state);
+                self.checkpoint()?;
             }
             if prompt.system_end == Some(end) && offers_tools {
                 self.keep_prefix(prompt.tokens.get(..end).unwrap_or_default());
@@ -721,13 +771,17 @@ impl<'m> Session<'m> {
         let mut tokens = Vec::new();
         let mut ends = vec![0];
         for (i, piece) in rendered.pieces.iter().enumerate() {
-            tokens.extend(vocab.tokenize(piece.text.as_bytes(), i == 0, piece.control));
+            match &piece.reasoning {
+                Some(reasoning) => tokens.extend(reasoning.tokens.iter().copied().map(LlamaToken)),
+                None => tokens.extend(vocab.tokenize(piece.text.as_bytes(), i == 0, piece.control)),
+            }
             ends.push(tokens.len());
         }
         let mut checkpoints: Vec<usize> = if self.needs_checkpoints {
-            // The temporary user continuation and answer prelude are not replayed as
-            // history. Save the shared prefix before them so the next tool round does
-            // not have to re-read all previous results. Cache retention stays bounded.
+            // What follows the last tool result (a host status, the temporary user
+            // continuation, the answer's opening) is not replayed as history. Save the
+            // shared prefix before it so the next tool round does not have to re-read all
+            // previous results. Cache retention stays bounded.
             [
                 rendered.system_end,
                 rendered.query_end,

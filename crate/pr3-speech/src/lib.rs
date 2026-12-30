@@ -16,9 +16,11 @@
 mod apple;
 mod call;
 mod pack;
+mod tiny;
 
 pub use call::{Call, CallEvent, OnCall, Reply, SPOKEN_RATE, Said, Speaker, Talker};
 pub use pack::{LONGEST, Microphone, PackRecognizer, SAMPLE_RATE, Transcribe};
+pub use tiny::Transcriber;
 
 use std::fmt;
 

@@ -1,82 +1,79 @@
-//! PR3's speech pack (docs Sec. 4.3, "Speech, voice first"): Qwen3-ASR and its audio
-//! projector, so PR3 can listen in languages this device's own recognizer
-//! does not hear, such as Persian and Arabic. It is downloaded only when the user asks,
-//! in Settings under Voice, like a model: from its pinned repository and revision, kept
-//! only if its size and SHA-256 match, resumed when interrupted, and on a phone only on
-//! Wi-Fi unless the user allows mobile data. It lives beside the models in the data
+//! PR3's speech pack (docs Sec. 4.3, "Speech, voice first"): small recognizers of a few
+//! languages each (`pr3_speech::Transcriber`), so PR3 can listen in languages this
+//! device's own recognizer does not hear, such as Persian and Arabic. A device has only
+//! the files its user's languages need. They are downloaded only when the user asks, in
+//! Settings under Voice, like a model: from their pinned repository and revision, kept
+//! only if their size and SHA-256 match, resumed when interrupted, and on a phone only on
+//! Wi-Fi unless the user allows mobile data. They live beside the models in the data
 //! folder's `model/`.
 //!
-//! Dictation prefers the device's recognizer. Calls can share the installed
-//! recognizer for supported languages. Audio stays on the device and is not saved.
+//! Dictation prefers the device's recognizer. Calls hear with the pack in the languages
+//! the configuration names, and otherwise with the call model. Audio stays on the device
+//! and is not saved.
 
 use std::path::{Path, PathBuf};
-#[cfg(feature = "e2e")]
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use pr3_speech::{Microphone, PackRecognizer, Recognizer, SpeechError, Transcribe};
+use pr3_speech::{Microphone, PackRecognizer, Recognizer, SpeechError, Transcribe, Transcriber};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
-use crate::config::SpeechPack as Files;
-use crate::model_files::{FilesStatus, ModelFiles};
+use crate::config::{Pinned, SpeechPack as Pack};
+use crate::model_files::{FilesStatus, ModelFiles, delete};
 
 /// Event the UI listens to while the pack downloads.
 const SPEECH_PACK: &str = "speech-pack";
 
-/// Whether `tag`, a BCP 47 tag, is a language the pack hears.
-pub fn hears(tag: &str) -> bool {
-    let base = tag
-        .split(['-', '_'])
-        .next()
-        .unwrap_or(tag)
-        .to_ascii_lowercase();
-    pr3_llamacpp::LANGUAGES
-        .iter()
-        .any(|(known, _)| *known == base)
-}
+/// The files of the pack before this one, 0.70 GB that nothing reads any more, by name
+/// and SHA-256.
+const RETIRED: [(&str, &str); 2] = [
+    (
+        "Qwen3-ASR-0.6B.Q4_K_M.gguf",
+        "40d27969c614b4492f330baa41fcc8d00e25264aebbe3f16eaf5e4bd5af35cd5",
+    ),
+    (
+        "Qwen3-ASR-0.6B.mmproj-Q8_0.gguf",
+        "0138afe958883431cffc177cbb24b2ec2f2f56c2766d2cf7f02157d707b684ad",
+    ),
+];
 
-/// The languages the pack hears, as BCP 47 tags.
-fn languages() -> Vec<String> {
-    pr3_llamacpp::LANGUAGES
-        .iter()
-        .map(|(tag, _)| (*tag).to_string())
-        .collect()
-}
-
-/// The pack's model, loaded on first use and kept while the pack is in use.
+/// The pack's model for one language, loaded on first use and kept while in use.
 struct Engine {
     model: PathBuf,
-    projector: PathBuf,
-    loaded: Mutex<Option<Arc<pr3_llamacpp::Transcriber>>>,
+    detector: PathBuf,
+    /// The code the model's file knows the language by.
+    language: String,
+    loaded: Mutex<Option<Arc<Transcriber>>>,
 }
 
 impl Engine {
-    fn recognizer(&self) -> Result<Arc<pr3_llamacpp::Transcriber>, SpeechError> {
+    fn transcriber(&self) -> Result<Arc<Transcriber>, SpeechError> {
         let mut loaded = lock(&self.loaded);
         if let Some(transcriber) = &*loaded {
             return Ok(Arc::clone(transcriber));
         }
         let started = Instant::now();
-        // Metal on Macs and iPhones, the CPU on Android and in the iOS simulator.
-        let gpu = !cfg!(any(target_os = "android", target_abi = "sim"));
-        let opened = pr3_llamacpp::Transcriber::open(&self.model, &self.projector, gpu)
-            .map_err(|e| SpeechError::Unavailable(format!("the speech pack: {e}")))?;
+        let opened = Arc::new(Transcriber::open(
+            &self.model,
+            &self.detector,
+            &self.language,
+        )?);
         eprintln!(
             "PR3: speech pack loaded in {:.1} s",
             started.elapsed().as_secs_f64()
         );
-        let opened = Arc::new(opened);
         *loaded = Some(Arc::clone(&opened));
         Ok(opened)
     }
+}
 
-    fn transcribe(&self, audio: Vec<f32>) -> Result<String, SpeechError> {
-        self.recognizer()?
-            .transcribe(audio)
-            .map(|heard| heard.text)
-            .map_err(|e| SpeechError::Platform(format!("the speech pack: {e}")))
+/// The pack's model, as a call hears with it.
+struct CallEars(Arc<Transcriber>);
+
+impl pr3_llamacpp::voice::Recognizer for CallEars {
+    fn transcribe(&self, audio: &[f32]) -> Result<String, String> {
+        self.0.transcribe(audio).map_err(|e| e.to_string())
     }
 }
 
@@ -86,23 +83,26 @@ impl Engine {
 pub struct Scripted {
     pub microphone: Arc<dyn Microphone>,
     pub transcribe: Transcribe,
-    pub installed: AtomicBool,
 }
 
 pub struct SpeechPack {
+    pack: Option<Pack>,
     files: ModelFiles,
     engine: Mutex<Option<Arc<Engine>>>,
     #[cfg(feature = "e2e")]
-    scripted: Option<(Arc<dyn Microphone>, Transcribe)>,
+    scripted: Option<Scripted>,
 }
 
 /// The pack, for Settings.
 #[derive(Serialize)]
 pub struct PackStatus {
+    /// Of the files the user's languages need.
     #[serde(flatten)]
     files: FilesStatus,
-    /// The languages it hears, as BCP 47 tags.
+    /// The languages it can hear, as BCP 47 tags, and those it hears now, whose files are
+    /// here.
     languages: Vec<String>,
+    hears: Vec<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -110,9 +110,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl SpeechPack {
-    pub fn new(data_dir: Option<&Path>, files: Option<Files>) -> Self {
+    /// The pack `pack` configures, in the data folder. The files of the pack before it
+    /// are deleted from there.
+    pub fn new(data_dir: Option<&Path>, pack: Option<Pack>) -> Self {
+        if let Some(dir) = data_dir
+            && let Err(e) = delete(&dir.join("model"), RETIRED)
+        {
+            eprintln!("PR3: removing the former speech pack: {e}");
+        }
+        let files = pack.as_ref().map_or_else(Vec::new, Pack::files);
         Self {
-            files: ModelFiles::new("the speech pack", SPEECH_PACK, "qwen3-asr", data_dir, files),
+            pack,
+            files: ModelFiles::new("the speech pack", SPEECH_PACK, "tinyasr", data_dir, files),
             engine: Mutex::default(),
             #[cfg(feature = "e2e")]
             scripted: None,
@@ -120,70 +129,144 @@ impl SpeechPack {
     }
 
     #[cfg(feature = "e2e")]
-    pub fn scripted(scripted: Scripted) -> Self {
-        let installed = Arc::new(scripted.installed);
+    pub fn scripted(pack: Pack, scripted: Scripted) -> Self {
         Self {
-            files: ModelFiles::scripted("the speech pack", SPEECH_PACK, 700_000_000, installed),
+            files: ModelFiles::scripted("the speech pack", SPEECH_PACK, pack.files()),
+            pack: Some(pack),
             engine: Mutex::default(),
-            scripted: Some((scripted.microphone, scripted.transcribe)),
+            scripted: Some(scripted),
         }
     }
 
-    pub fn installed(&self) -> bool {
-        self.files.installed()
+    /// The files `languages`, BCP 47 tags, and calls in `call` need; tags the pack does
+    /// not know need none.
+    fn needed(&self, languages: &[String], call: Option<&str>) -> Vec<Pinned> {
+        let Some(pack) = &self.pack else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        let call = call.filter(|tag| pack.in_calls(tag));
+        for tag in languages.iter().map(String::as_str).chain(call) {
+            if let Some((file, _)) = pack.recognizer(tag)
+                && !files.contains(&file)
+            {
+                files.push(file);
+            }
+        }
+        // Last, so an unfinished download has nothing of use yet and reads as one.
+        if !files.is_empty() {
+            files.push(pack.detector());
+        }
+        files
     }
 
-    pub fn status(&self) -> PackStatus {
+    /// The languages whose recognizers `wanted` takes, without the regions that only
+    /// choose a way of speaking or writing them.
+    fn languages(&self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+        let recognizers = self.pack.iter().flat_map(|pack| &pack.recognizer);
+        let mut tags: Vec<String> = recognizers
+            .filter(|r| wanted(&r.file))
+            .flat_map(|r| r.languages.keys())
+            .filter(|tag| !tag.contains('-'))
+            .cloned()
+            .collect();
+        tags.sort_unstable();
+        tags
+    }
+
+    /// The languages heard now: those whose files are here.
+    pub fn hears(&self) -> Vec<String> {
+        let Some(pack) = &self.pack else {
+            return Vec::new();
+        };
+        if self.files.path(&pack.detector()).is_none() {
+            return Vec::new();
+        }
+        let here: Vec<&Pinned> = self
+            .files
+            .all()
+            .iter()
+            .filter(|file| self.files.path(file).is_some())
+            .collect();
+        self.languages(|name| here.iter().any(|file| file.file == name))
+    }
+
+    /// The pack as Settings shows it, for what `languages` and calls in `call` need.
+    pub fn status(&self, languages: &[String], call: Option<&str>) -> PackStatus {
         PackStatus {
-            files: self.files.status(),
-            languages: languages(),
+            files: self.files.status(&self.needed(languages, call)),
+            languages: self.languages(|_| true),
+            hears: self.hears(),
         }
     }
 
-    /// What turns audio into text, when the pack is here.
-    fn transcribe(&self) -> Option<Transcribe> {
-        #[cfg(feature = "e2e")]
-        if let Some((_, transcribe)) = &self.scripted {
-            return self.installed().then(|| Arc::clone(transcribe));
-        }
-        let engine = self.engine(true)?;
-        Some(Arc::new(move |audio| engine.transcribe(audio)))
-    }
-
-    pub(crate) fn call_recognizer(&self, language: &str) -> Option<Arc<pr3_llamacpp::Transcriber>> {
-        if !hears(language) {
-            return None;
-        }
-        // Reuse dictation's engine if present. Otherwise only the call holds
-        // the extra model, so hanging up releases its weights.
-        self.engine(false)?.recognizer().ok()
-    }
-
-    fn engine(&self, cache: bool) -> Option<Arc<Engine>> {
+    /// The engine for `tag`, when its files are here. `keep` keeps it for the next time.
+    fn engine(&self, tag: &str, keep: bool) -> Option<Arc<Engine>> {
         // Removal holds this lock until the files count as gone.
         let mut engine = lock(&self.engine);
-        let (model, projector) = self.files.paths()?;
+        let pack = self.pack.as_ref()?;
+        let (file, language) = pack.recognizer(tag)?;
+        let model = self.files.path(&file)?;
+        let detector = self.files.path(&pack.detector())?;
         if let Some(current) = &*engine
             && current.model == model
-            && current.projector == projector
+            && current.detector == detector
+            && current.language == language
         {
             return Some(Arc::clone(current));
         }
         let new = Arc::new(Engine {
             model,
-            projector,
+            detector,
+            language: language.to_string(),
             loaded: Mutex::default(),
         });
-        if cache {
+        if keep {
             *engine = Some(Arc::clone(&new));
         }
         Some(new)
     }
 
+    /// What turns audio in `tag` into text, when its files are here.
+    fn transcribe(&self, tag: &str) -> Option<Transcribe> {
+        #[cfg(feature = "e2e")]
+        if let Some(scripted) = &self.scripted {
+            let needed = self.needed(&[tag.to_string()], None);
+            return self
+                .files
+                .has(&needed)
+                .then(|| Arc::clone(&scripted.transcribe));
+        }
+        let engine = self.engine(tag, true)?;
+        Some(Arc::new(move |audio| {
+            engine.transcriber()?.transcribe(&audio)
+        }))
+    }
+
+    /// What a call in `tag` hears with, where the configuration has it hear with the pack
+    /// and its files are here.
+    pub(crate) fn call_recognizer(
+        &self,
+        tag: &str,
+    ) -> Option<Arc<dyn pr3_llamacpp::voice::Recognizer>> {
+        if !self.pack.as_ref()?.in_calls(tag) {
+            return None;
+        }
+        // Reuse dictation's engine if present. Otherwise only the call holds the model,
+        // so hanging up releases its memory.
+        match self.engine(tag, false)?.transcriber() {
+            Ok(transcriber) => Some(Arc::new(CallEars(transcriber))),
+            Err(e) => {
+                eprintln!("PR3: the call hears without the speech pack: {e}");
+                None
+            }
+        }
+    }
+
     fn microphone(&self, app: &AppHandle) -> Option<Arc<dyn Microphone>> {
         #[cfg(feature = "e2e")]
-        if let Some((microphone, _)) = &self.scripted {
-            return Some(Arc::clone(microphone));
+        if let Some(scripted) = &self.scripted {
+            return Some(Arc::clone(&scripted.microphone));
         }
         #[cfg(target_os = "android")]
         {
@@ -199,22 +282,25 @@ impl SpeechPack {
         }
     }
 
-    /// A recognizer for `locale`, a BCP 47 tag, when the pack is here and hears it.
+    /// A recognizer for `locale`, a BCP 47 tag, when the pack hears it here.
     pub fn recognizer(&self, app: &AppHandle, locale: &str) -> Option<Box<dyn Recognizer>> {
-        if !hears(locale) {
-            return None;
-        }
-        let transcribe = self.transcribe()?;
+        let transcribe = self.transcribe(locale)?;
         let microphone = self.microphone(app)?;
         Some(Box::new(PackRecognizer::new(
             locale, microphone, transcribe,
         )))
     }
 
-    /// Starts downloading the pack in the background, the model and then its projector.
-    /// When both are here, the language in use switches to the pack if only it hears it.
-    pub fn download(&self, app: &AppHandle) -> Result<(), String> {
-        self.files.download(app, crate::speech::reopen)
+    /// Starts downloading what `languages` and calls in `call` need in the background.
+    /// Once it is here, the language in use switches to the pack if only it hears it.
+    pub fn download(
+        &self,
+        app: &AppHandle,
+        languages: &[String],
+        call: Option<&str>,
+    ) -> Result<(), String> {
+        let needed = self.needed(languages, call);
+        self.files.download(app, &needed, crate::speech::reopen)
     }
 
     /// Stops the download; what arrived stays, so it resumes later.
@@ -222,8 +308,8 @@ impl SpeechPack {
         self.files.cancel();
     }
 
-    /// Removes the pack, and any unfinished download of it. The language in use goes
-    /// back to the device's recognizer, or to none.
+    /// Removes the pack, every language of it, and any unfinished download of it. The
+    /// language in use goes back to the device's recognizer, or to none.
     pub fn remove(&self, app: &AppHandle) -> Result<(), String> {
         // The engine is let go first, as a file still open cannot be deleted on Windows,
         // and its lock held until the files count as gone, even while a download being
@@ -241,16 +327,22 @@ impl SpeechPack {
 }
 
 #[tauri::command]
-pub fn speech_pack_status(pack: tauri::State<'_, SpeechPack>) -> PackStatus {
-    pack.status()
+pub fn speech_pack_status(
+    pack: tauri::State<'_, SpeechPack>,
+    languages: Vec<String>,
+    call: Option<String>,
+) -> PackStatus {
+    pack.status(&languages, call.as_deref())
 }
 
 #[tauri::command]
 pub fn download_speech_pack(
     app: AppHandle,
     pack: tauri::State<'_, SpeechPack>,
+    languages: Vec<String>,
+    call: Option<String>,
 ) -> Result<(), String> {
-    pack.download(&app)
+    pack.download(&app, &languages, call.as_deref())
 }
 
 #[tauri::command]
@@ -273,23 +365,57 @@ mod tests {
     #[cfg(target_os = "macos")]
     use std::time::Duration;
 
-    #[test]
-    fn the_pack_hears_persian_and_arabic_in_any_region() {
-        for tag in ["fa", "fa-IR", "ar", "ar-SA", "ar_EG", "en-US", "FA-AF"] {
-            assert!(hears(tag), "{tag}");
-        }
-        for tag in ["he-IL", "ur", "sw", ""] {
-            assert!(!hears(tag), "{tag}");
-        }
+    fn built_in(dir: &Path) -> SpeechPack {
+        let pack = crate::config::Config::built_in().unwrap().speech_pack;
+        SpeechPack::new(Some(dir), pack)
+    }
+
+    fn tags(tags: &[&str]) -> Vec<String> {
+        tags.iter().map(ToString::to_string).collect()
     }
 
     #[test]
-    fn the_pack_lists_the_languages_it_hears() {
-        let files = crate::config::Config::built_in().unwrap().speech;
+    fn a_device_needs_only_its_languages_files() {
         let dir = std::env::temp_dir().join(format!("pr3-pack-{}", std::process::id()));
-        let status = SpeechPack::new(Some(&dir), files).status();
+        let pack = built_in(&dir);
+        let names = |languages: &[&str], call: Option<&str>| {
+            let files = pack.needed(&tags(languages), call);
+            files.into_iter().map(|f| f.file).collect::<Vec<_>>()
+        };
+        let detector = "silero_vad.onnx.gz";
+        assert_eq!(names(&["fa-IR"], None), ["fa.tzf.gz", detector]);
+        // Two languages of one file, and a language no recognizer hears.
+        assert_eq!(
+            names(&["fr", "de-DE", "sw"], None),
+            ["fr-de.tzf.gz", detector]
+        );
+        // Calls need a file only where they hear with the pack.
+        assert_eq!(names(&[], Some("ar")), ["ar.tzf.gz", detector]);
+        assert!(names(&[], Some("en-GB")).is_empty() && names(&["sw"], None).is_empty());
+        let status = pack.status(&tags(&["fa"]), None);
         assert!(status.files.offered);
         assert!(status.languages.iter().any(|t| t == "fa"));
+        assert!(status.languages.iter().all(|t| !t.contains('-')));
+        assert!(SpeechPack::new(Some(&dir), None).hears().is_empty());
+    }
+
+    #[test]
+    fn the_former_pack_is_deleted_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("pr3-retired-{}", std::process::id()));
+        let model = dir.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        let (name, sha256) = RETIRED[1];
+        let gone = [
+            model.join(RETIRED[0].0),
+            crate::models::partial_path(&model.join(name), sha256),
+        ];
+        let kept = model.join("Qwen3.5-4B-Q4_K_M.gguf");
+        for file in gone.iter().chain([&kept]) {
+            std::fs::write(file, b"model").unwrap();
+        }
+        let _ = built_in(&dir);
+        assert!(gone.iter().all(|file| !file.exists()) && kept.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Plays `audio` in 100 ms chunks as fast as it is read, then quiet.
@@ -313,20 +439,24 @@ mod tests {
 
     /// The pack's model behind its recognizer: two sentences the Mac's Arabic voice says,
     /// a pause between them, come back as one transcript.
+    /// script/fetch-model.sh speech ar
     /// cargo test -p pr3-app --release speech_pack -- --ignored --nocapture
-    /// PR3_ASR_DIR names the folder with the two GGUFs (default model/qwen3-asr).
+    /// PR3_ASR_DIR names the folder with the files (default model/tinyasr).
     #[test]
     #[cfg(target_os = "macos")]
-    #[ignore = "needs the speech pack in model/qwen3-asr and the Mac's Arabic voice"]
+    #[ignore = "needs the Arabic recognizer in model/tinyasr and the Mac's Arabic voice"]
     fn the_model_hears_sentences_cut_at_a_pause() {
-        let files = crate::config::Config::built_in().unwrap().speech.unwrap();
+        let pack = crate::config::Config::built_in().unwrap().speech_pack;
+        let pack = pack.unwrap();
+        let (file, language) = pack.recognizer("ar").unwrap();
         let dir = std::env::var_os("PR3_ASR_DIR").map_or_else(
-            || crate::llama::repo_models().join("qwen3-asr"),
+            || crate::llama::repo_models().join("tinyasr"),
             PathBuf::from,
         );
         let engine = Arc::new(Engine {
-            model: dir.join(&files.model.file),
-            projector: dir.join(&files.projector.file),
+            model: dir.join(&file.file),
+            detector: dir.join(&pack.detector.file),
+            language: language.to_string(),
             loaded: Mutex::default(),
         });
         let said = |text: &str| {
@@ -360,7 +490,7 @@ mod tests {
         let chunks = audio.chunks(1600).map(<[f32]>::to_vec).collect();
         let transcribe: Transcribe = {
             let engine = Arc::clone(&engine);
-            Arc::new(move |audio| engine.transcribe(audio))
+            Arc::new(move |audio| engine.transcriber()?.transcribe(&audio))
         };
         let pack = PackRecognizer::new("ar", Arc::new(Played(Mutex::new(chunks))), transcribe);
         let heard = Arc::new(Mutex::new(Vec::<String>::new()));

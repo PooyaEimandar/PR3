@@ -23,6 +23,8 @@ mod text;
 mod tool;
 mod wire;
 
+use std::sync::Arc;
+
 pub use crate::answer::{Once, answer};
 pub use crate::evidence::saved_evidence_view;
 #[doc(hidden)]
@@ -56,6 +58,19 @@ pub struct ChatMessage {
     /// Host-owned, transient saved-source view. Only this Tool message may have
     /// its evidence excerpted to fit the input budget; it never gains authority.
     pub saved_evidence: bool,
+    /// What the model thought before this step. Only the engine that wrote it fills this
+    /// in, for the message being worked on; nothing outside the engine sees it.
+    pub reasoning: Option<Arc<Reasoning>>,
+}
+
+/// A model's reasoning before one step, exactly as it was written, with the tag that
+/// ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reasoning {
+    pub text: String,
+    /// The same as the engine's tokens. Tokenizing the text again could split it
+    /// differently, and the engine would then have to read all of it once more.
+    pub tokens: Vec<i32>,
 }
 
 impl ChatMessage {
@@ -65,6 +80,7 @@ impl ChatMessage {
             content: content.into(),
             tool_calls: Vec::new(),
             saved_evidence: false,
+            reasoning: None,
         }
     }
 }

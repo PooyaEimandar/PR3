@@ -2,10 +2,12 @@
 // Model/native-device adapters are fixtures; there is no command mocking here.
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
-import { mkdtemp, writeFile, readFile, mkdir, open, rm, type FileHandle } from 'node:fs/promises';
+import { createServer as createHttpServer, type ServerResponse } from 'node:http';
+import { createHash } from 'node:crypto';
+import { mkdtemp, writeFile, readFile, readdir, mkdir, open, rm, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { remote } from 'webdriverio';
@@ -64,6 +66,9 @@ async function launch() {
   driver = await remote({ hostname: '127.0.0.1', port, capabilities: { browserName: 'tauri' }, logLevel: 'error', connectionRetryCount: 0 });
   await browser().setTimeout({ implicit: 0, script: 10000 });
   await browser().$('#text').waitForDisplayed({ timeout: 15000 });
+  // Until it has started, the app takes no input: a file attached now would be lost.
+  await browser().waitUntil(() => browser().execute(() => document.readyState === 'complete' && !document.body.inert),
+    { timeout: 15000, timeoutMsg: 'PR3 did not finish starting' });
   assert.match((await invoke('platform_info')).model, /E2E scripted model/);
 }
 
@@ -245,11 +250,11 @@ test('encrypted storage locks on key loss and recovers without resetting memorie
   await browser().saveScreenshot(resolve(artifacts, 'storage-locked.png'));
   await browser().$('#storage [aria-label="Recovery code"]').setValue('PR3-' + '0000-'.repeat(15) + '0000');
   await click('#storage button=Recover access');
-  await textIncludes('#storage [role=status]', 'locked or damaged');
+  await textIncludes('#storage form [role=status]', 'locked or damaged');
   assert.deepEqual(await readFile(resolve(dir, 'memory.sqlite')), before);
   await browser().$('#storage [aria-label="Recovery code"]').setValue(code);
   await click('#storage button=Recover access');
-  await textIncludes('#storage [role=status]', 'Close and reopen PR3');
+  await textIncludes('#storage form [role=status]', 'Close and reopen PR3');
   await stop(); await launch();
   await idle();
   await settings('memory');
@@ -432,6 +437,27 @@ test('Excel questions stay in a local workbook session and out of tasks and docu
   assert.equal((await invoke('list_documents')).length, 0);
 });
 
+test('the log says what PR3 did and when it was cut off, never what was said', { timeout: 60000 }, async () => {
+  const latest = async () => {
+    await settings('storage');
+    await click('#storage .item summary');
+    await textIncludes('#storage .event-log', 'opened on');
+    return await browser().$('#storage .event-log').getText();
+  };
+  await send('My word is marzipan');
+  assert.match(await latest(), /model asked, on this device[\s\S]*model answered after \d+ ms/);
+  await stop(); // The app has no time to say goodbye.
+  await launch();
+  const log = await latest();
+  assert.equal(log.match(/opened on/g)?.length, 2);
+  assert.match(log, /used_mb=\d+/);
+  const kept = await readFile(resolve(dir, 'log/pr3.log'), 'utf8');
+  for (const text of [log, kept]) assert.doesNotMatch(text, /marzipan|My word|pr3-native-e2e/);
+  await browser().saveScreenshot(resolve(artifacts, 'log.png'));
+  await click('#storage button=Delete log');
+  await textIncludes('#storage .event-log', 'Nothing yet.');
+});
+
 async function attachPermit() {
   await browser().execute(() => {
     const field = document.querySelector<HTMLInputElement>('#attachment-picker')!;
@@ -523,6 +549,321 @@ test('Deep work is switched on in the composer, shows its steps and time, and St
   assert.equal(await pressed(), 'false');
   await send('Say something short.');
   await textIncludes('#log', 'We can continue with: Say something short.');
+});
+
+async function chooseAbility(id: string) {
+  await browser().execute((id) => {
+    const select = document.querySelector<HTMLSelectElement>('#ability');
+    if (!select || select.disabled) throw new Error('The ability picker is not available');
+    select.value = id;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  }, id);
+}
+
+// Programming (docs RFC-004, Sec. 5) with PR3's own tools, copy, box and check; only the
+// model is scripted. The box is macOS's own.
+test('Programming works on a copy, and the user applies, undoes or discards the changes', { timeout: 180000, skip: process.platform !== 'darwin' }, async () => {
+  const mine = resolve(dir, 'project');
+  const code = (word: string) => `pub fn greeting() -> &'static str {\n    "${word}"\n}\n`;
+  const saved = () => readFile(resolve(mine, 'src/lib.rs'), 'utf8');
+  await mkdir(resolve(mine, 'src'), { recursive: true });
+  await mkdir(resolve(mine, 'tests'));
+  await writeFile(resolve(mine, 'Cargo.toml'), '[package]\nname = "greeting"\nversion = "0.1.0"\nedition = "2024"\n');
+  await writeFile(resolve(mine, 'src/lib.rs'), code('Helo'));
+  await writeFile(resolve(mine, 'tests/greeting.rs'), '#[test]\nfn greets() {\n    if greeting::greeting() == "Wait" {\n        std::thread::sleep(std::time::Duration::from_secs(120));\n    }\n    assert_eq!(greeting::greeting(), "Hello");\n}\n');
+  await writeFile(resolve(mine, '.env'), 'TOKEN=not-for-pr3\n');
+  const guide = 'Work on the project.\n';
+  const revision = '0123456789abcdef0123456789abcdef01234567';
+  const server = createHttpServer((_, response) => { response.end(guide); });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const card = '#log .project-changes';
+  const shot = async (name: string) => { await browser().saveScreenshot(resolve(artifacts, `project-${name}.png`)); };
+  const result = async () => (await browser().$$('#log .runtime-result').map(r => r.getText())).at(-1) ?? '';
+  try {
+    await stop();
+    await writeFile(resolve(dir, 'offered-abilities.json'), JSON.stringify({
+      home: `http://127.0.0.1:${address.port}`,
+      offered: { programming: {
+        name: 'Programming', about: 'Changes a program and tests it.', version: 1, needs: { device: 'mac' },
+        permissions: ['workspace.read', 'workspace.write', 'program.run'],
+        tools: ['list_files', 'search_files', 'read_file', 'replace_text', 'write_file', 'delete_file', 'run_check'], check: 'run_check',
+        guide: { revision, file: 'programming.md', size: guide.length, sha256: createHash('sha256').update(guide).digest('hex') },
+      } },
+    }));
+    await launch();
+    await settings('abilities');
+    await textIncludes('#abilities', 'Mac only');
+    await press('#abilities button', 'Download');
+    await textIncludes('#abilities', 'Version 1 on this device');
+    await click('#settings-close');
+    await chooseAbility('programming');
+
+    // Without a folder nothing is sent: PR3 asks for one and keeps the draft.
+    await browser().$('#text').setValue('Set the greeting to Hello');
+    await click('#composer button[type=submit]');
+    await textIncludes('#project-folder', 'project');
+    assert.equal(await browser().$('#text').getValue(), 'Set the greeting to Hello');
+    await shot('chosen');
+    await click('#composer button[type=submit]');
+    await browser().$(card).waitForDisplayed({ timeout: 90000 });
+    await idle();
+    assert.match(await result(), /Checked: the project’s check passed/);
+    await textIncludes('#log', 'Changed'); // the steps are told in words
+    await textIncludes(card, '1 file changed in PR3’s copy');
+    await textIncludes(card, 'Not given to PR3 (1)');
+    assert.equal(await saved(), code('Helo'), 'the folder waits for the user');
+    await click(`${card} .project-change summary`);
+    await textIncludes(`${card} .project-diff`, '"Hello"');
+    await shot('changes');
+
+    await press(`${card} button`, 'Apply to my folder');
+    await textIncludes(card, 'PR3’s changes are in your folder.');
+    assert.equal(await saved(), code('Hello'));
+    await press(`${card} button`, 'Undo');
+    await textIncludes(card, '1 file changed in PR3’s copy');
+    assert.equal(await saved(), code('Helo'));
+
+    // The chat keeps its copy and its changes over a restart.
+    await stop(); await launch();
+    await textIncludes(card, '1 file changed in PR3’s copy');
+    await textIncludes('#project-folder', 'project');
+    await press(`${card} button`, 'Apply to my folder');
+    await textIncludes(card, 'PR3’s changes are in your folder.');
+    assert.equal(await saved(), code('Hello'));
+
+    // A check that fails is told by PR3's own record, whatever the model claims.
+    await browser().$('#text').setValue('Set the greeting to Bye');
+    await click('#composer button[type=submit]');
+    await textIncludes(card, '1 file changed in PR3’s copy', 90000);
+    await idle();
+    assert.match(await result(), /the project’s check failed/);
+    await shot('failed');
+    await press(`${card} button`, 'Discard');
+    await browser().$('#remove-item-dialog').waitForDisplayed();
+    await click('#remove-item-action');
+    await browser().waitUntil(async () => !(await browser().$(card).isExisting()) || (await browser().$(card).getText()).includes('are in your folder'), { timeout: 10000, timeoutMsg: 'The changes are still shown' });
+    assert.equal(await saved(), code('Hello'));
+
+    // Stop ends the project's program as well, not only PR3's answer.
+    const running = () => execFileSync('/bin/ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').filter(c => /\/greeting-[0-9a-f]+$/.test(c.trim()) && c.includes(dir)).length;
+    await browser().$('#text').setValue('Set the greeting to Wait');
+    await click('#composer button[type=submit]');
+    await browser().waitUntil(async () => running() > 0, { timeout: 90000, interval: 100, timeoutMsg: 'The project\'s test did not start' });
+    await click('#stop-task');
+    await idle();
+    await browser().waitUntil(async () => running() === 0, { timeout: 5000, timeoutMsg: 'The project\'s test is still running' });
+    await textIncludes(card, '1 file changed in PR3’s copy');
+    await shot('stopped');
+
+    // And it ends with PR3, even when PR3 is killed.
+    await browser().$('#text').setValue('Set the greeting to Wait once more, to Wait');
+    await click('#composer button[type=submit]');
+    await browser().waitUntil(async () => running() > 0, { timeout: 90000, interval: 100, timeoutMsg: 'The project\'s test did not start again' });
+    await stop();
+    for (let n = 0; n < 50 && running() > 0; n++) await pause(100);
+    assert.equal(running(), 0, 'The project\'s test outlived PR3');
+    await launch();
+    await textIncludes(card, '1 file changed in PR3’s copy');
+
+    // A file the user changed in the meantime is never written over.
+    await browser().$('#text').setValue('Set the greeting to Servus');
+    await click('#composer button[type=submit]');
+    await textIncludes(card, '1 file changed in PR3’s copy', 90000);
+    await idle();
+    await writeFile(resolve(mine, 'src/lib.rs'), code('Mine'));
+    await press(`${card} button`, 'Apply to my folder');
+    await textIncludes(card, 'Nothing was written.');
+    assert.equal(await saved(), code('Mine'));
+    await shot('conflict');
+
+    // With its chat, PR3's copy goes as well.
+    assert.equal((await readdir(resolve(dir, 'copy'))).length, 1);
+    await taskDetail();
+    await press('#task-detail .danger', 'Delete');
+    await browser().$('#delete-dialog').waitForDisplayed();
+    await press('#delete-dialog button', 'Delete');
+    await browser().waitUntil(async () => (await readdir(resolve(dir, 'copy'))).length === 0, { timeout: 10000, timeoutMsg: 'The copy is still there' });
+    assert.equal(await saved(), code('Mine'));
+  } finally {
+    server.close();
+  }
+});
+
+// An ability (docs RFC-004) from a real server on this computer: added, stopped, resumed,
+// used, updated, killed in the middle and removed, with PR3's base as it was.
+test('An ability is added, used, updated and removed, and survives a stop and a crash', { timeout: 120000 }, async () => {
+  const revision = '0123456789abcdef0123456789abcdef01234567';
+  const guides = { 1: 'Change the note, then call check_note.\n'.repeat(40), 2: 'Change the note. Check it with check_note before you answer.\n'.repeat(40) };
+  const asked: { url: string; from: number }[] = [];
+  let stall = 0; // Bytes the next answer sends before it goes silent.
+  let silent: ServerResponse | undefined;
+  const server = createHttpServer((request, response) => {
+    const body = Object.entries(guides).find(([v]) => request.url === `/${revision}/ability/notes-${v}.md`)?.[1];
+    const from = Number(/^bytes=(\d+)-$/.exec(request.headers.range ?? '')?.[1] ?? 0);
+    asked.push({ url: request.url ?? '', from });
+    if (body === undefined) { response.writeHead(404).end(); return; }
+    const rest = body.slice(from);
+    response.writeHead(from ? 206 : 200, {
+      'content-length': rest.length, ...(from && { 'content-range': `bytes ${from}-${body.length - 1}/${body.length}` }),
+    });
+    if (stall) { response.write(rest.slice(0, stall)); stall = 0; silent = response; } else response.end(rest);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const offer = (version: 1 | 2) => writeFile(resolve(dir, 'offered-abilities.json'), JSON.stringify({
+    home: `http://127.0.0.1:${address.port}`,
+    offered: { notes: {
+      name: 'Notes', about: 'Changes a note and checks it.', version,
+      permissions: ['workspace.read', 'workspace.write', ...(version === 2 ? ['program.run'] : [])],
+      tools: ['change_note', 'check_note'], check: 'check_note',
+      guide: { revision, file: `notes-${version}.md`, size: guides[version].length,
+        sha256: createHash('sha256').update(guides[version]).digest('hex') },
+    } },
+  }));
+  const choose = chooseAbility;
+  // It works on a folder; the fixture answers the system's dialog with this one.
+  await mkdir(resolve(dir, 'project'));
+  await writeFile(resolve(dir, 'project', 'note.txt'), 'bread\n');
+  const chosen = () => browser().$('#ability').getValue();
+  const shot = async (name: string) => { await settingsAnimationDone(); await browser().saveScreenshot(resolve(artifacts, `ability-${name}.png`)); };
+  const files = async () => (await readdir(resolve(dir, 'ability', 'notes')).catch(() => [])).sort();
+  try {
+    // PR3 offers none: nothing about abilities shows.
+    await send('Remember that my cat is called Miso.');
+    await click('#settings-button');
+    assert.equal(await browser().$('[data-tab="abilities"]').isDisplayed(), false);
+    assert.equal(await browser().$('#ability-picker').isDisplayed(), false);
+
+    await stop(); await offer(1); await launch();
+    assert.equal(await browser().$('#ability-picker').isDisplayed(), false, 'offered, but not on this device');
+    await settings('abilities');
+    await textIncludes('#abilities', 'Changes a note and checks it.');
+    await textIncludes('#abilities', 'Change files in its own copy of that folder');
+    await textIncludes('#abilities', '2 KB download');
+    assert.equal(asked.length, 0, 'nothing is fetched before the user asks');
+    await shot('offered');
+
+    stall = 300;
+    await press('#abilities button', 'Download');
+    await textIncludes('#abilities', 'Downloading');
+    await focusIs('#abilities button', 'Stop');
+    await shot('downloading');
+    await press('#abilities button', 'Stop');
+    silent?.destroy();
+    await textIncludes('#abilities', 'Resume');
+    assert.equal((await browser().$('#abilities').getText()).includes('Stopped:'), false, 'the user stopped it');
+    await press('#abilities button', 'Resume');
+    await textIncludes('#abilities', 'Version 1 on this device');
+    await announced('Notes is ready.');
+    assert.deepEqual(asked.map(a => a.from), [0, 300]);
+    await shot('installed');
+    await click('#settings-close');
+
+    // Chosen for this chat; it goes with none of the other choices.
+    await browser().$('#ability-picker').waitForDisplayed();
+    assert.equal(await chosen(), '', 'never chosen by itself');
+    await click('#deep-work');
+    await choose('notes');
+    assert.equal(await browser().$('#deep-work').getAttribute('aria-pressed'), 'false');
+    for (const other of ['#deep-work', '#attach-file', '#research-online']) assert.equal(await browser().$(other).isEnabled(), false, other);
+    await shot('composer');
+    await click('#tasks-button'); await click('#new-thread');
+    assert.equal(await chosen(), '', 'a new thread starts without one');
+    await choose('notes');
+    await textIncludes('#project-folder', 'Choose folder');
+    await click('#project-folder');
+    await textIncludes('#project-folder', 'project');
+    await send('Change my note');
+    await textIncludes('#log', 'Used Notes, version 1.');
+    await textIncludes('#log .runtime-result', 'Checked: check_note passed');
+    await shot('answer');
+    // The narrowest window: nothing is cut off, and there is room to start writing.
+    await browser().setWindowSize(360, 700);
+    await browser().waitUntil(() => browser().execute(() => innerWidth <= 380), { timeout: 5000, timeoutMsg: 'The window did not become narrow' });
+    for (const id of ['notes', '']) {
+      await choose(id);
+      const narrow = await browser().execute(() => {
+        const box = (selector: string) => document.querySelector(selector)?.getBoundingClientRect() ?? new DOMRect();
+        const send = box('#composer button[type=submit]'), picker = box('#ability-picker');
+        return { page: document.documentElement.scrollWidth - innerWidth, line: Math.abs(send.bottom - picker.bottom), text: box('#text').width, picker: picker.height };
+      });
+      await shot(id ? 'narrow' : 'narrow-none');
+      assert.ok(narrow.page <= 0 && narrow.line < 8 && narrow.text >= 200 && narrow.picker >= 40, JSON.stringify(narrow));
+    }
+    await choose('notes');
+    await browser().setWindowSize(760, 780);
+    await send('Change it again and skip the check');
+    const results = async () => browser().$$('#log .runtime-result').map(r => r.getText());
+    assert.match((await results()).at(-1) ?? '', /Not checked: check_note did not run/);
+
+    // The chat keeps its ability and its records over a restart, here with a new version.
+    await stop(); await offer(2); await launch();
+    const kept = () => browser().waitUntil(async () => (await chosen()) === 'notes', { timeout: 10000, timeoutMsg: 'The chat lost its ability' });
+    await kept();
+    await browser().execute(() => { document.documentElement.dataset.beforeReload = 'yes'; setTimeout(() => location.reload(), 50); });
+    await browser().waitUntil(() => browser().execute(() => !document.documentElement.dataset.beforeReload));
+    await kept();
+    assert.match((await results()).at(-1) ?? '', /Not checked: check_note did not run/);
+    await settings('abilities');
+    await textIncludes('#abilities', 'Version 2 available');
+    await textIncludes('#abilities', 'New: Run programs on this device, without network access');
+    await shot('update');
+
+    // The app dies in the middle of the update: version 1 works, and the rest follows.
+    stall = 500;
+    await press('#abilities button', 'Allow and update');
+    await textIncludes('#abilities', 'Downloading');
+    await stop();
+    silent?.destroy();
+    await launch();
+    await settings('abilities');
+    await textIncludes('#abilities', 'Version 1 on this device');
+    await click('#settings-close');
+    await send('Change my note');
+    assert.match((await results()).at(-1) ?? '', /Checked: check_note passed/);
+    await settings('abilities');
+    await press('#abilities button', 'Resume');
+    await textIncludes('#abilities', 'Version 2 on this device');
+    assert.equal(asked.at(-1)?.from, 500);
+    assert.equal((await files()).length, 2, 'the old guide is gone');
+
+    // The chat still has it with the new version, and a new thread does not.
+    await click('#settings-close');
+    await browser().waitUntil(async () => (await chosen()) === 'notes', { timeout: 10000, timeoutMsg: 'The updated ability is not chosen again' });
+    const used = (await currentTask()).id;
+    await click('#tasks-button'); await click('#new-thread');
+    assert.equal(await chosen(), '');
+    await settings('abilities');
+
+    // Without it: PR3 as it was.
+    await press('#abilities button', 'Remove');
+    await browser().$('#remove-item-dialog').waitForDisplayed();
+    await shot('remove');
+    await click('#remove-item-action');
+    await textIncludes('#abilities', '2 KB download');
+    assert.deepEqual(await files(), []);
+    await click('#settings-close');
+    assert.equal(await browser().$('#ability-picker').isDisplayed(), false);
+    await send('Say something short.');
+    await textIncludes('#log', 'We can continue with: Say something short.');
+    assert.equal(await browser().$('#project-folder').isDisplayed(), false);
+    // The chat that used it is still whole, and goes on without it.
+    await click('#tasks-button'); await click(`#history-list [data-task="${used}"]`);
+    await browser().waitUntil(() => browser().execute(() => document.body.innerText.includes('Used Notes, version 1.')), { timeout: 10000, timeoutMsg: 'The old chat lost its record' });
+    await press('button', 'Follow up');
+    await send('And without it?');
+    await textIncludes('#log', 'We can continue with: And without it?');
+    await settings('memory');
+    await textIncludes('#memory', 'Miso');
+  } finally {
+    silent?.destroy();
+    server.close();
+  }
 });
 
 for (const existing of [false, true]) {
@@ -1299,7 +1640,7 @@ test('the speech pack: downloaded when asked, it hears Persian, which this devic
   // Persian is spoken here but not heard; the pack, not here yet, would hear it.
   await choose('#voice-language-add', 'fa-IR');
   await textIncludes('#voice-language-list', 'Speak only · Install the speech pack to listen');
-  await textIncludes('#speech-pack', '700 MB download');
+  await textIncludes('#speech-pack', '38 MB download');
   const listenable = () => browser().execute(() => Array.from(document.querySelectorAll<HTMLOptionElement>('#voice-language select option')).map(o => o.value));
   assert.deepEqual(await listenable(), ['en-US']);
 
@@ -1318,9 +1659,9 @@ test('the speech pack: downloaded when asked, it hears Persian, which this devic
   await click('#speech-pack button=Discard download');
   await textIncludes('#remove-item-dialog', 'Discard the partial download?');
   await click('#remove-item-action');
-  await textIncludes('#speech-pack', '700 MB download');
+  await textIncludes('#speech-pack', '38 MB download');
   await click('#speech-pack button=Download');
-  await textIncludes('#speech-pack', 'On this device · 700 MB');
+  await textIncludes('#speech-pack', 'On this device · 38 MB');
   await textIncludes('#voice-language-list', 'Listen with speech pack · Speak');
   assert.deepEqual(await listenable(), ['en-US', 'fa-IR']);
   await choose('#voice-language select', 'fa-IR');
@@ -1335,15 +1676,25 @@ test('the speech pack: downloaded when asked, it hears Persian, which this devic
   await idle();
   assert.equal(await browser().$('#talk').getAttribute('aria-pressed'), 'false');
 
-  // Removed, Persian is heard no more.
+  // Another language it hears takes a file of its own, and only that is fetched.
   await settings('voice');
+  await choose('#voice-language-add', 'ar');
+  await textIncludes('#speech-pack', 'On this device · 38 MB. 31 MB more for Arabic');
+  assert.deepEqual(await listenable(), ['en-US', 'fa-IR']);
+  await click('#speech-pack button=Download');
+  await textIncludes('#speech-pack', 'On this device · 69 MB');
+  await browser().waitUntil(async () => (await listenable()).includes('ar'), { timeout: 10000, timeoutMsg: 'PR3 cannot listen in Arabic' });
+  await turnLanguage('Arabic', false);
+
+  // Removed, Persian is heard no more.
   await click('#speech-pack button=Remove');
   await textIncludes('#remove-item-dialog', 'Remove the speech pack?');
   await click('#remove-item-action');
-  await textIncludes('#speech-pack', '700 MB download');
+  await textIncludes('#speech-pack', '38 MB download');
   await textIncludes('#voice-unavailable', 'Install the speech pack to listen.');
   await onlyEnglish();
   await textIncludes('#voice-language-list', 'Listen & speak');
+  await textIncludes('#speech-pack', 'Not needed for your languages');
   await click('#settings-close');
 });
 
@@ -1484,11 +1835,18 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
   await click('#licences > button:nth-of-type(2)');
   await textIncludes('#licence-dialog', 'Commercial Use Limitation');
   await click('#licence-dialog button=Close');
+  await click('#licences > button:nth-of-type(3)');
+  await textIncludes('#licence-dialog', 'Silero Team');
+  await click('#licence-dialog button=Close');
   await settings('voice');
   await click('#calls button=Download');
   await textIncludes('#calls', 'On this device · 1.6 GB');
   assert.equal((await browser().$$('#call-language option')).length, 19);
+  // Calls hear some languages with the speech pack.
+  await choose('#call-language', 'ar');
+  await textIncludes('#speech-pack', '33 MB download');
   await choose('#call-language', 'de');
+  await textIncludes('#speech-pack', 'Not needed for your languages');
   await choose('#call-voice', 'male');
   await click('#settings-close');
 

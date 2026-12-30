@@ -23,10 +23,10 @@ pub async fn files(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut dialog = rfd::AsyncFileDialog::new()
-        .set_title(if first.extension().is_some_and(|e| e == "xlsx") {
-            "Save Excel workbook"
-        } else {
-            "Export task"
+        .set_title(match first.extension().and_then(|e| e.to_str()) {
+            Some("xlsx") => "Save Excel workbook",
+            Some("txt") => "Save PR3’s log",
+            _ => "Export task",
         })
         .set_file_name(name)
         .set_parent(window);

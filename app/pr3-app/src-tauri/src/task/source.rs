@@ -70,6 +70,32 @@ impl Tasks {
         false
     }
 
+    /// Whether text from outside reached `id` other than through the tools `own` names,
+    /// which are the abilities' (docs RFC-004). A task that names what it inherited from
+    /// one no longer here counts, as nothing tells what that was.
+    pub(crate) fn read_outside(&self, id: SessionId, own: &dyn Fn(&str) -> bool) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.get(id);
+        while let Some(task) = next {
+            if !seen.insert(task.id) {
+                break;
+            }
+            let parent = task.parent.and_then(|parent| self.get(parent));
+            if (parent.is_none() && !task.inherited.is_empty())
+                || task.chat.iter().any(|(_, entry)| match entry {
+                    Entry::Tool { name, sources, .. } => {
+                        (sources.is_some() || name == pr3_tool::web::READ_WEB_PAGE) && !own(name)
+                    }
+                    _ => false,
+                })
+            {
+                return true;
+            }
+            next = parent;
+        }
+        false
+    }
+
     // Privacy deletion must not use the bounded UI source list. Scan every retained
     // result and then all descendants, including chains longer than PARENTS.
     pub(crate) fn document_dependents(

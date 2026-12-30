@@ -32,6 +32,14 @@ This is advisory planning guidance, not permission to run a call: every proposal
 - Nothing is sent, said or signed in the user's name without confirmation or a pre-approved scope.
 - The personal model and any voice or face data never leave the user's devices unencrypted.
 
+**Abilities** ([RFC-004](rfc/004-abilities.md)) add instructions and tools for one kind of work. PR3 offers none yet; the package around them and the first one, Programming, are built:
+
+- The manifest, with its permissions, tools and limits, ships inside PR3. Only the guide is downloaded, over HTTPS from a fixed commit of PR3's own repository, and it is used only while its size and SHA-256 match. GitHub sees the device's internet address and which guide it asked for.
+- Tools ship inside PR3 too. An ability gets one only if it lists it, the user agreed to what the tool needs and this version still allows it ([proven](quality-gates.md#12-build-cicd--quality-gates)). If one tool is refused, the whole ability is.
+- The base chat never sees an ability's tools, and an ability never sees the base's unless it lists them. It cannot use a tool that needs a confirmation, so it cannot send or approve anything.
+- A message with an ability carries no memory notes, web pages or documents, and an ability does not start in a thread that read outside text.
+- A record on the device that was edited to claim more permissions stops the ability. What this does not stop: a program that can write PR3's data folder can also replace the guide and its hash together, or PR3's configuration. Permissions stay capped by the running configuration.
+
 ### 7.2 Required controls
 
 1. **Capabilities, not broad access:** read-mail, create-draft, send-mail, create-calendar-event and share-file are distinct grants. Protocol clients receive only the scopes their host was granted. The app's own webview is held the same way: it may call only the commands its screens use (`app/pr3-app/src-tauri/permission/ui.toml`), and its content security policy allows no inline script, plugins, frames, base URL or form target.
@@ -54,9 +62,9 @@ This is advisory planning guidance, not permission to run a call: every proposal
 
    The capability - not a credential - is what the execution adapter receives. Field names are compared with ZeroClaw's tool-receipt format before the schema is frozen ([Sec. 5.1](related-work.md#51-zeroclaw-reuse-candidates-at-the-adapter-layer)).
 6. **Idempotency:** unique action keys and reconciliation against provider execution status; do not re-execute actions after retry/disconnection.
-7. **Data handling:** local encryption, redacted logs, retention and deletion semantics, import/export, secure device removal; deletion of all physical backup remnants cannot be guaranteed without backup control.
+7. **Data handling:** local encryption, a [log on the device](development.md#the-log-on-the-device) that has no field for what the user said or stored, retention and deletion semantics, import/export, secure device removal; deletion of all physical backup remnants cannot be guaranteed without backup control.
 8. **Supply chain:** pinned dependency versions and vendored llama.cpp commit, SBOM, signature verification, reproducible builds where feasible, periodic third-party review.
-9. **Memory safety as a measured property, not a slogan:** `#![forbid(unsafe_code)]` on every crate except `pr3-llamacpp`, `pr3-vault` and `pr3-speech`, which allow it only in the modules that call the system or llama.cpp, and the native app, which needs it for files, windows and sharing on each platform; cargo-fuzz on every parser (JSON, schema, protocol frames, model templates); Miri on `pr3-core`; panic-site allowlist check on the `no_std` artifact; fallible allocation at untrusted boundaries; ASan and libFuzzer on the audited `unsafe` code, UBSan on the C/C++ it wraps (llama.cpp and whisper.cpp shims) and on `pr3-client-c`; adversarial prompt-injection suites.
+9. **Memory safety as a measured property, not a slogan:** `#![forbid(unsafe_code)]` on every crate except `pr3-llamacpp`, `pr3-vault` and `pr3-speech`, which allow it only in the modules that call the system or llama.cpp, and the native app, which needs it for files, windows and sharing on each platform; the speech pack's recognizer, copied into `vendor/tinyasr`, has its own in its arithmetic kernels and worker threads, and is given only model files whose SHA-256 is pinned; cargo-fuzz on every parser (JSON, schema, protocol frames, model templates); Miri on `pr3-core`; panic-site allowlist check on the `no_std` artifact; fallible allocation at untrusted boundaries; ASan and libFuzzer on the audited `unsafe` code, UBSan on the C/C++ it wraps (llama.cpp and whisper.cpp shims) and on `pr3-client-c`; adversarial prompt-injection suites.
 10. **Vault discipline:** `pr3-vault` returns results or restricted capabilities, never raw master secrets; signing happens inside platform key storage (Secure Enclave, StrongBox, TPM) wherever the platform offers it.
 11. **Secrets never cross a protocol boundary:** `pr3-client-c` carries capabilities and receipts, not credentials; the node holds no approval keys.
 
@@ -75,6 +83,38 @@ On December 3, 2026, native diagnostics on a Mac and a Samsung SM-S938B compared
 | huggingface.co | X25519MLKEM768 | 41.4 → 46.0 | 46.5 → 38.7 |
 
 Seven pairs completed per device and host except for Brave on Mac, where one timeout left six pairs. These measurements include network variability and cover the endpoints reached that day. Separate credential-free HTTPS requests used the production TLS configuration on both devices. Both rejected a loopback server's self-signed certificate with `UnknownIssuer`. The signed arm64 APK grew from 25,540,772 to 27,101,348 bytes (+6.11%).
+
+#### The project folder and its box
+
+Programming ([RFC-004](rfc/004-abilities.md), Sec. 5) reads and changes a project and runs its programs. Both the project and what the model writes are treated as hostile. The code is [`pr3-workspace`](../crate/pr3-workspace), which holds no `unsafe` code.
+
+**The folder.** The user chooses it in the system's own dialog. No path comes from the page or the model.
+
+- PR3 works on a copy in its data folder. Only **Apply to my folder** and **Undo**, which the user presses, write to the folder itself. Either writes every file or none, and stops if one of them changed there in the meantime.
+- The copy leaves out what may hold secrets, such as `.env` files, keys and credentials, and also `.git`, caches, and links that lead elsewhere. The card lists what was left out. The rules go by name, so a password inside an ordinary source file is copied and reaches the model.
+- The whole disk, the home folder and PR3's own folders are refused.
+- The model can neither write hidden files nor delete a file it did not add. So it cannot plant a Git hook or an editor task.
+- What the model reads there is outside text to PR3 ([Sec. 7.2](#72-required-controls)).
+- The card shows every changed file, warns when an existing test changed, and makes characters visible that hide or turn text around.
+- The copy goes with its chat. It is not encrypted, as the folder it comes from is not either.
+
+**The box** is macOS's `sandbox-exec`, with a profile that denies everything it does not name. In it a program
+
+- reads the system, the language tools, installed packages and its own folders, and nothing else. `~/.cargo/credentials.toml` stays out of reach.
+- writes only to its own folders. It runs on a second copy, so a test cannot change the files that the user reviews.
+- has no network, not even to services on the same computer.
+- cannot signal, inspect or start programs outside, and inherits no open file from PR3.
+- ends with the check: after 5 minutes, at 8 GB of memory, 10 GB of disk or 32 MB of printed text, when the user presses **Stop**, and also when PR3 itself crashes or is killed.
+
+The tests in `sandbox/tests.rs` attack each of these rules on every macOS build.
+
+**What the box does not stop:**
+
+- Apple marks `sandbox-exec` as deprecated, although macOS still ships and uses it. A flaw in macOS's kernel or sandbox would let a program out.
+- A program that starts another in a session of its own, within a quarter of a second before it ends, can leave that one running. It stays in the box and has a limit of processor time, but not of waiting.
+- Applying a change means trusting it. The programs in the user's folder run outside the box once the user starts them.
+
+The box needs a security review by someone who did not build it before Programming is released.
 
 #### Programs the model writes
 
@@ -97,9 +137,10 @@ Spoken text is untrusted input. Both voice modes use the same chat tool checks, 
 
 #### Speech pack
 
-PR3's own recognizer for the languages a device does not hear (`app/pr3-app/src-tauri/src/speech_pack.rs`, `crate/pr3-speech/src/pack.rs`) is held to what a model is, and to what the platform's recognizers are:
+PR3's own recognizer for the languages a device does not hear (`app/pr3-app/src-tauri/src/speech_pack.rs`, `crate/pr3-speech/src/pack.rs`, `crate/pr3-speech/src/tiny.rs`) is held to what a model is, and to what the platform's recognizers are:
 
-- It is downloaded only when the user asks, only from the repository and revision `config/pr3.toml` pins, and each file is kept only if its size and SHA-256 match; on a phone only on Wi-Fi unless the user allows mobile data. Removing it deletes both files and any partial download.
+- It is downloaded only when the user asks, only from the repository and revision `config/pr3.toml` pins, and each file is kept only if its size and SHA-256 match; on a phone only on Wi-Fi unless the user allows mobile data. Only the files the user's languages need are fetched, so the download shows Hugging Face which languages those are. Removing it deletes every file and any partial download. The files of the model before it are deleted at the next start, by name, from the app's own data folder only.
+- The recognizer's code is copied from its project at one commit ([vendor](../vendor/README.md#tinyasr)). It has no dependencies, opens no connections and gets the model's bytes from PR3; on Linux and Android it reads the system's files about processor cores. Its `unsafe` code is in its arithmetic kernels and worker threads. A fault in it that Rust can catch ends that one transcription, not the call or the app.
 - Audio stays on the device. The raw microphone is read into memory, transcribed there and dropped: a stretch is let go once it is transcribed, and what is not yet read when listening stops is discarded. Nothing is written to disk. At most a minute that the recognizer has not read is held, and Android's chunks go from the plugin to Rust inside the app.
 - It asks for the microphone alone. Capture starts only when the user starts talking with PR3, and ends with it.
 - The new `unsafe` calls are `pr3-speech`'s capture functions, in its one audited boundary (`apple.rs`): Rust lends Swift a buffer of floats with its length, and Swift writes at most that many before it returns and keeps no pointer.
@@ -107,13 +148,13 @@ PR3's own recognizer for the languages a device does not hear (`app/pr3-app/src-
 
 #### Calls
 
-A call (`app/pr3-app/src-tauri/src/voice_call.rs`, `crate/pr3-speech/src/call.rs`, `crate/pr3-llamacpp/src/voice.rs`) uses LFM3-Omni for speech. When the user has installed the speech pack, a supported call can also use Qwen3-ASR for recognition on the device.
+A call (`app/pr3-app/src-tauri/src/voice_call.rs`, `crate/pr3-speech/src/call.rs`, `crate/pr3-llamacpp/src/voice.rs`) uses LFM3-Omni for speech. In the languages `config/pr3.toml` lists, a call hears with the speech pack on the device once the user has downloaded it.
 
 - The model is downloaded only when the user asks, from the repository and revision `config/pr3.toml` pins, and kept only if each file's size and SHA-256 match, as the speech pack is. Settings shows its licence, the LFM Open License v1.0, whole; it does not license commercial use by a company that, with its affiliates, makes US$10 million or more a year.
 - The call starts from the call button. The call screen or a return bar stays visible until hang-up. **Mute mic** stops user input. Output **Mute** stops playback while captions continue.
 - Audio stays in memory and is discarded after recognition or playback. Chat retains the text, tool steps and results under its usual storage rules.
 - The local model may use short excerpts from the two preceding caller turns to classify a correction, continuation or unclear utterance. This step cannot generate a search query or grant web access. An automatic search requires a separate public classification of the proposed query. A follow-up may reuse the previous query only after a successful search on the immediately preceding turn. An acknowledgment that interrupted a pending search can consume its response when the provider is still enabled and unchanged. This issues no new request. Provider names and availability come from settings. The key stays with the web client.
-- The call recognizer compares its leading token scores for each part of the transcript. If a close alternative is only part of a word, PR3 can check the same audio with the call model. It accepts a comparison only at a disputed position. The local model sees the two readings and a short excerpt from the preceding caller message. A change requires agreement with the choices in both orders. The model cannot supply new text or change search permission. An unresolved ambiguity can prompt a local clarification. Questions about local conditions use general search restricted to the last day, followed by a local check of the publication date.
+- When the call model hears the caller, it compares its leading token scores for each part of the transcript and keeps a close alternative for one whole word. The local model sees the two readings and a short excerpt from the preceding caller message. A change requires agreement with the choices in both orders. The model cannot supply new text or change search permission. An unresolved ambiguity can prompt a local clarification. Questions about local conditions use general search restricted to the last day, followed by a local check of the publication date.
 - A call holds the current thread. Only its native session can submit turns while it holds that thread. The spoken flag alone grants no access. Hang-up and interruption signal the active turn to stop. A search or page read already sent can finish under its transport timeout. The turn stops waiting, and the network worker cannot write evidence into the next turn. PR3 limits these reads to eight concurrent workers per process.
 - The host runs the same validated chat tools, source checks, approvals and memory handling for calls and released notes. An uncertain reading flagged for clarification cannot run a tool. Playback uses the final answer and does not save a second exchange.
 - Web use requires permission in the composer, Web enabled in Settings and a configured provider. Calls take the composer selection at connection time. Attachment controls stay locked until hang-up, including while the call is minimized. The search client rechecks provider access on each lookup. A local-only instruction takes precedence over a website filter, including one inherited from the thread. Follow-up searches check the combined public query before sending it. Market and local conditions lookups retain freshness checks.

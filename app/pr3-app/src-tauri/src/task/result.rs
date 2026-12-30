@@ -14,6 +14,8 @@ pub(super) struct Results {
     told: usize,
     requested: bool,
     unknown: bool,
+    /// What PR3 saw of the check of the ability that answered (docs RFC-004).
+    checked: Option<String>,
 }
 impl Results {
     pub fn record(&mut self, entry: &Entry) {
@@ -31,6 +33,7 @@ impl Results {
                 arguments,
                 ..
             } => match (name.as_str(), success) {
+                (crate::ability::RECORD, _) => self.checked = Some(output.clone()),
                 ("remember", true) if let Some(kept) = told(arguments) => match kept {
                     Kept { pending: true, .. } => self.proposed += 1,
                     Kept { replaced, .. } => {
@@ -86,6 +89,7 @@ impl Results {
         if parts.is_empty() && self.requested {
             parts.push("No new memory saved".into());
         }
+        parts.extend(self.checked.clone());
         if self.unknown {
             parts.push("Action outcome unknown; check its destination before retrying".into());
         }
@@ -95,7 +99,7 @@ impl Results {
         self.saved + self.corrected + self.known + self.proposed + self.review + self.failed
     }
     pub fn card_line(&self) -> String {
-        if self.operations() == 0 && !self.requested && !self.unknown {
+        if self.operations() == 0 && !self.requested && !self.unknown && self.checked.is_none() {
             "Reply ready".into()
         } else {
             self.line()

@@ -11,6 +11,8 @@ import { parseCanvasApp } from "./canvas-app.ts";
 import { renderToolVisual } from "./tool-visual.ts";
 import { turnStop } from "./turn-stop.ts";
 import { type DeepStep, deepLine, stepAnnouncer } from "./deep-work.ts";
+import { type AbilityView, abilityChoices, abilityOptions, abilityProgress, abilityState, abilityUse, permissionText, recordWords, unchecked, usesFolder } from "./ability.ts";
+import { type Change, changeKind, changeSize, diffRows, type ProjectView, projectState, projectStep, testWarning, visible } from "./project.ts";
 import { speechQueue } from "./speech-queue.ts";
 import { localSpeech, messageActions } from "./message-actions.ts";
 import { readAloud } from "./read-aloud.ts";
@@ -41,6 +43,9 @@ const setDraft = composerDraft(input);
 const button = find("button[type=submit]", HTMLButtonElement, form);
 const stopButton = find("#stop-task", HTMLButtonElement, form);
 const deepWork = find("#deep-work", HTMLButtonElement, form);
+const abilityPicker = find("#ability-picker", HTMLLabelElement, form);
+const abilitySelect = find("#ability", HTMLSelectElement, form);
+const folderButton = find("#project-folder", HTMLButtonElement, form);
 
 // A consequential action waiting for the user, built by the trusted side from the
 // validated intent (pr3-core's ApprovalRequest).
@@ -453,6 +458,14 @@ function toolNode(t: { name: string; arguments: string; output: string; success:
   if (live && t.success && t.name === "create_canvas_app") play = true;
   const visual = renderToolVisual(t, play);
   if (visual) return visual;
+  // What came of its check stands under the answer, as PR3's own record.
+  if (t.name === "ability") return el("div", abilityUse(t.arguments), "msg tool");
+  const step = projectStep(t);
+  if (step) {
+    const details = el("details", undefined, `msg tool${t.success ? "" : " failed"}`);
+    details.append(el("summary", step), el("pre", t.output));
+    return details;
+  }
   if (t.name === "search_documents" || t.name === "answer_documents") {
     // Citation retries belong to the model. The final answer already shows
     // the verified source, or says when no evidence could be found.
@@ -569,7 +582,7 @@ function setBusy(busy: boolean): void {
     else b.disabled = busy;
   }
   button.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall || note !== null;
-  attachButton.disabled = button.disabled;
+  attachButton.disabled = button.disabled || abilitySelect.value !== "";
   button.hidden = busy || attaching;
   stopButton.hidden = !busy && !attaching;
   stopButton.disabled = (busy && activeStop?.requested === true) || importController?.signal.aborted === true;
@@ -586,9 +599,14 @@ function setBusy(busy: boolean): void {
     chip.disabled = voiceCall !== null || endingVoiceCall;
   }
   const sourcesLocked = busy || storageLocked || note !== null || voiceCall !== null || endingVoiceCall;
-  find("#research-online", HTMLInputElement).disabled = sourcesLocked || attaching || attachments.size > 0 || photoFiles.pending || workbooks.pending;
+  const filesPending = attaching || attachments.size > 0 || photoFiles.pending || workbooks.pending;
+  // An ability brings its own tools and limits, so it goes with none of the others.
+  const withAbility = abilitySelect.value !== "";
+  find("#research-online", HTMLInputElement).disabled = sourcesLocked || filesPending || withAbility;
   find("#research-websites", HTMLInputElement).disabled = sourcesLocked;
-  deepWork.disabled = sourcesLocked;
+  deepWork.disabled = sourcesLocked || withAbility;
+  abilitySelect.disabled = sourcesLocked || filesPending;
+  folderButton.disabled = sourcesLocked || choosingFolder;
   if (note) input.placeholder = note.releasing ? "Transcribing…" : "Listening… Release to send";
   renderCallButton();
 }
@@ -645,6 +663,8 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
   if (answering || storageLocked || attaching || voiceCall || endingVoiceCall || note) return;
   // An offer to start a new task is for the message before this one.
   for (const offer of log.querySelectorAll(".msg.offer")) offer.remove();
+  // What the turn changes is shown anew after it.
+  dropChanges();
   // "New topic", "new task" or "new job", typed or said, sets the conversation's task
   // aside instead.
   if (!documentIds?.length && /^\s*new (thread|topic|task|job)[\s.!]*$/i.test(text)) {
@@ -1012,6 +1032,10 @@ async function askAgain(id: number): Promise<void> {
 }
 
 function chatControls(spoken: boolean, documents?: number[]) {
+  // Voice stays as usual while an ability is chosen.
+  if (!spoken && !documents?.length && abilitySelect.value) {
+    return { web: false, websites: "", document_ids: [], spoken, ability: abilitySelect.value, ...(needsFolder() && folder && { project: folder.id }) };
+  }
   const web = !documents?.length && !photoFiles.pending && !workbooks.pending && researchOnline.checked;
   const deep = !spoken && !deepWork.hidden && deepWork.getAttribute("aria-pressed") === "true";
   return { web, websites: web ? researchWebsites.value.trim() : "", document_ids: documents ?? [], spoken, ...(deep && { deep }) };
@@ -1028,6 +1052,262 @@ function setDeepWork(on: boolean): void {
 deepWork.addEventListener("click", () => setDeepWork(deepWork.getAttribute("aria-pressed") !== "true"));
 async function offerDeepWork(): Promise<void> {
   deepWork.hidden = !(await invoke<boolean>("deep_work_offered").catch(() => false));
+  renderAbilityPicker();
+}
+
+// Abilities (docs RFC-004): one kind of work the user added, chosen for a chat's typed
+// messages. Never chosen by PR3 itself.
+let abilities: AbilityView[] = [];
+/** The chat's choice. It outlives a time when it is not available, such as a loading model. */
+let chatAbility = "";
+function setAbility(id: string): void {
+  chatAbility = id;
+  // One that is gone, or that this model cannot run, shows none chosen.
+  const option = [...abilitySelect.options].find((o) => o.value === id && !o.disabled);
+  abilitySelect.value = option ? id : "";
+  const name = abilitySelect.value ? option?.textContent ?? "" : "";
+  find("#ability-name", HTMLElement).textContent = name;
+  abilityPicker.classList.toggle("on", name !== "");
+  abilityPicker.title = name
+    ? `Ability: ${name}. Your typed messages in this chat use it, without Web, files or deep work. Voice stays as usual.`
+    : "Ability: none";
+  if (name) {
+    researchOnline.checked = false;
+    setDeepWork(false);
+  }
+  void renderResearchScope();
+  renderFolder();
+  setBusy(answering);
+}
+function renderAbilityPicker(): void {
+  const options = abilityOptions(abilities, !deepWork.hidden).map((o) => {
+    const option = el("option", o.text);
+    option.value = o.id;
+    option.disabled = o.disabled;
+    return option;
+  });
+  const none = el("option", "No ability");
+  none.value = "";
+  abilitySelect.replaceChildren(none, ...options);
+  abilityPicker.hidden = options.length === 0;
+  setAbility(chatAbility);
+}
+abilitySelect.addEventListener("change", () => setAbility(abilitySelect.value));
+
+// The folder the chat's ability works on (project.rs), and what PR3 changed in its copy.
+let folder: ProjectView | null = null;
+let choosingFolder = false;
+let folderVersion = 0;
+const needsFolder = (): boolean => usesFolder(abilities.find((a) => a.id === abilitySelect.value));
+function renderFolder(): void {
+  folderButton.hidden = !needsFolder();
+  find("#project-name", HTMLElement).textContent = choosingFolder ? "Copying…" : folder?.name ?? "Choose folder";
+  folderButton.classList.toggle("on", folder !== null);
+  folderButton.title = folder
+    ? `PR3 works on its own copy of ${folder.path}. Click to choose another folder.`
+    : "Choose the folder PR3 may work on. It works on its own copy, and you review the changes.";
+  folderButton.setAttribute("aria-label", folder ? `Project folder: ${folder.name}. Choose another` : "Choose the project folder");
+}
+/** The chat's folder; for a chat that is about to start, the one picked for it, or the
+    one of the chat it follows up. */
+async function refreshFolder(): Promise<void> {
+  const version = ++folderVersion, chat = currentTask;
+  const of = (task: number | null) => invoke<ProjectView | null>("chat_project", { task }).catch(() => null);
+  let found = await of(chat);
+  if (!found && chat === null) {
+    const parent = log.querySelector<HTMLElement>("button.fold.following")?.dataset.task;
+    if (parent) found = await of(Number(parent));
+  }
+  if (version !== folderVersion || chat !== currentTask) return;
+  folder = found;
+  renderFolder();
+  await renderChanges();
+}
+async function chooseFolder(): Promise<void> {
+  if (choosingFolder || answering) return;
+  if (folder?.changed && !await confirmItemRemoval("Choose another folder?", `The changes in PR3’s copy of ${folder.name} that you have not applied are deleted. Your folder stays as it is.`, "Choose another")) return;
+  choosingFolder = true;
+  renderFolder();
+  setBusy(answering);
+  try {
+    const chosen = await invoke<ProjectView | null>("choose_project", { task: currentTask });
+    if (chosen) announce(`PR3 works on its own copy of ${chosen.name}.`);
+  } catch (err) {
+    show("error", String(err));
+  } finally {
+    choosingFolder = false;
+    setBusy(answering);
+    await refreshFolder();
+    input.focus();
+  }
+}
+folderButton.addEventListener("click", () => { void chooseFolder(); });
+
+function dropChanges(): void {
+  for (const card of log.querySelectorAll(".project-changes")) card.remove();
+}
+/** One card at the end of the chat: what PR3 changed, and what becomes of it. */
+async function renderChanges(problem?: string): Promise<void> {
+  const shown = folder, version = folderVersion;
+  if (!shown || answering || (!shown.changed && !shown.can_undo && !problem)) { dropChanges(); return; }
+  let changes: Change[] = [];
+  try {
+    if (shown.changed) changes = await invoke<Change[]>("project_changes", { id: shown.id });
+  } catch (err) { problem ??= String(err); }
+  if (version !== folderVersion || answering) return;
+  dropChanges();
+  const card = el("section", undefined, "msg project-changes");
+  const title = el("h3", `Changes to ${shown.name}`);
+  title.id = "project-changes-title";
+  card.setAttribute("aria-labelledby", title.id);
+  card.append(title, el("p", projectState(shown), "meta"));
+  const warning = testWarning(changes);
+  if (warning) card.append(el("p", warning, "project-warning"));
+  for (const change of changes) card.append(changeNode(change));
+  if (changes.length && shown.left_out.length) {
+    const rest = el("details", undefined, "project-left-out");
+    const list = el("ul");
+    for (const line of shown.left_out) list.append(el("li", visible(line)));
+    rest.append(el("summary", `Not given to PR3 (${shown.left_out.length})`), list);
+    card.append(rest);
+  }
+  if (problem) card.append(el("p", problem, "project-warning"));
+  const choices = el("div", undefined, "choices");
+  const act = async (command: "apply_project" | "undo_project" | "discard_project", said: string) => {
+    if (answering) return;
+    for (const b of choices.querySelectorAll("button")) b.disabled = true;
+    let failed: string | undefined;
+    try {
+      const now = await invoke<ProjectView>(command, { id: shown.id });
+      if (folder?.id === shown.id) folder = now;
+      announce(said);
+    } catch (err) { failed = String(err); }
+    if (folder?.id === shown.id) await renderChanges(failed);
+  };
+  if (shown.changed) {
+    choices.append(
+      makeButton("Apply to my folder", () => { void act("apply_project", `Applied to ${shown.name}.`); }, "small"),
+      makeButton("Discard", () => {
+        void confirmItemRemoval("Discard the changes?", `PR3’s changes to ${shown.name} are deleted. Your folder stays as it is.`, "Discard")
+          .then((sure) => { if (sure) void act("discard_project", "Discarded."); });
+      }, "secondary small"),
+    );
+  } else if (shown.can_undo) {
+    choices.append(makeButton("Undo", () => { void act("undo_project", `Taken out of ${shown.name} again.`); }, "secondary small"));
+  }
+  card.append(choices);
+  addToLog(card);
+}
+function changeNode(change: Change): HTMLElement {
+  const file = el("details", undefined, "project-change");
+  const line = el("summary");
+  line.append(el("span", changeKind(change), `kind ${change.kind}`), el("code", visible(change.path)), el("span", changeSize(change), "meta"));
+  file.append(line);
+  // Built when it is opened: a change can hold thousands of lines.
+  file.addEventListener("toggle", () => {
+    if (!file.open || file.childElementCount > 1) return;
+    if (change.hunks === null) { file.append(el("p", "This file is not text, so its content is not shown.", "meta")); return; }
+    const code = el("div", undefined, "project-diff");
+    for (const [i, hunk] of change.hunks.entries()) {
+      if (i > 0) code.append(el("div", "⋯", "gap"));
+      for (const { mark, number, text } of diffRows(hunk)) {
+        const row = el("div", undefined, mark);
+        row.append(el("span", String(number), "number"), el("span", `${mark === "added" ? "+" : mark === "removed" ? "−" : " "} ${text}`));
+        code.append(row);
+      }
+    }
+    file.append(code);
+    if (change.cut) file.append(el("p", "The rest of this change is too long to show. Read the file after applying, before you use it.", "meta"));
+  });
+  return file;
+}
+
+// Lists arrive out of order when changes follow each other; only the last one counts.
+let abilityVersion = 0;
+async function refreshAbilities(problem?: string): Promise<void> {
+  const version = ++abilityVersion;
+  const list = await invoke<AbilityView[]>("list_abilities").catch(() => []);
+  if (version !== abilityVersion) return;
+  const finished = list.filter((a) => abilities.some((b) => b.id === a.id && b.downloading && !a.downloading));
+  abilities = list;
+  for (const a of finished) {
+    announce(a.usable && a.offered === null ? `${a.name} is ready.` : a.error ? `${a.name}: ${a.error}` : `${a.name} stopped downloading.`);
+  }
+  for (const button of tabs) if (button.dataset.tab === "abilities") button.hidden = list.length === 0;
+  renderAbilityPicker();
+  if (showing("abilities")) renderAbilities(problem);
+}
+window.__TAURI__.event.listen("ability-changed", () => { void refreshAbilities(); });
+
+function renderAbilities(problem?: string): void {
+  const pane = panes.abilities;
+  // Progress draws this several times a second: the focus stays on the same card.
+  const focused = document.activeElement instanceof HTMLElement && pane.contains(document.activeElement)
+    ? document.activeElement.closest<HTMLElement>("[data-ability]")?.dataset.ability : undefined;
+  pane.replaceChildren(
+    el("h2", "Abilities"),
+    el("p", "Each adds one kind of work to PR3. PR3’s own chat, memory and models stay as they are, with or without one. An ability’s instructions are downloaded from PR3’s own project on GitHub, which sees your internet address and none of your chats or files.", "meta"),
+  );
+  if (problem) pane.append(el("p", problem, "error-text"));
+  if (!abilities.length) pane.append(el("p", "This version of PR3 offers none yet.", "meta"));
+  for (const a of abilities) pane.append(abilityCard(a));
+  if (focused !== undefined) {
+    const card = pane.querySelector<HTMLElement>(`[data-ability="${CSS.escape(focused)}"]`);
+    (card?.querySelector("button") ?? settingsBack).focus();
+  }
+}
+
+function abilityCard(a: AbilityView): HTMLElement {
+  const card = el("section", undefined, "item ability-card");
+  card.dataset.ability = a.id;
+  const title = el("h3", a.name, "name");
+  title.id = `ability-card-${a.id}`;
+  card.setAttribute("aria-labelledby", title.id);
+  card.append(title, el("p", a.about), el("p", abilityState(a), "meta"));
+  if (a.permissions.length) {
+    const list = el("ul", undefined, "ability-permissions");
+    for (const name of a.permissions) {
+      const row = el("li", permissionText(name));
+      if (a.added.includes(name)) row.prepend(el("strong", "New: "));
+      list.append(row);
+    }
+    card.append(el("p", "It may:", "meta"), list);
+  } else {
+    card.append(el("p", "It cannot read files or run programs.", "meta"));
+  }
+  if (a.downloading) {
+    const bar = el("progress");
+    bar.max = a.size;
+    bar.value = a.bytes;
+    bar.setAttribute("aria-label", `Downloading ${a.name}`);
+    card.append(bar, el("p", abilityProgress(a), "meta"));
+  }
+  if (a.problem) card.append(el("p", a.problem, "error-text"));
+  if (a.error) card.append(el("p", `Stopped: ${a.error}`, "error-text"));
+  const choices = el("div", undefined, "choices");
+  for (const { label, action } of abilityChoices(a)) {
+    const run = async () => {
+      if (action === "remove_ability") {
+        const partial = a.installed === null && !a.damaged;
+        const agreed = await confirmItemRemoval(
+          partial ? "Discard the partial download?" : `Remove ${a.name}?`,
+          partial ? `This deletes the unfinished download of ${a.name}.`
+            : `This removes ${a.name} from this device. Your chats stay, and you can download it again.`,
+          partial ? "Discard" : "Remove");
+        if (!agreed) return;
+      }
+      try {
+        await invoke(action, { id: a.id });
+        if (action === "remove_ability") announce("Removed.");
+        await refreshAbilities();
+      } catch (err) {
+        await refreshAbilities(String(err));
+      }
+    };
+    choices.append(makeButton(label, () => void run(), action === "download_ability" ? "small" : "secondary small"));
+  }
+  if (choices.childElementCount) card.append(choices);
+  return card;
 }
 
 async function sendFromComposer(text: string, spoken = false): Promise<void> {
@@ -1057,6 +1337,8 @@ form.addEventListener("submit", (event) => {
   if (note) return;
   const text = input.value.trim();
   if (!text || button.disabled) return;
+  // The draft waits until PR3 knows which folder it is about.
+  if (needsFolder() && !folder) { void chooseFolder(); return; }
   setDraft("");
   messageSources.open = false;
   void sendFromComposer(text);
@@ -1125,9 +1407,8 @@ async function setUpSpeech(): Promise<void> {
   } catch {
     return;
   }
-  await refreshSpeechPack();
   await refreshCalls();
-  setUpLanguages();
+  await setUpLanguages();
   renderVoiceStatus();
 }
 
@@ -1171,12 +1452,9 @@ interface SpeechLanguages {
   available: string[];
   /** The languages of the on-device voices. */
   voices: string[];
-  /** Heard by PR3's speech pack, which is here, where the device does not hear them. */
+  /** Heard by PR3's speech pack, whose files for them are here. */
   pack: string[];
 }
-
-// PR3 offers these even where the device has neither a recognizer nor a voice for them.
-const ALWAYS_OFFERED = ["fa", "ar"];
 
 let deviceLanguages: SpeechLanguages | null = null;
 let myLanguages: VoiceLanguage[] = parseLanguages(recall("pr3.voiceLanguages"));
@@ -1198,7 +1476,7 @@ function listeningLanguage(): string | null {
 // Which of `tag` this device hears and speaks, and whether only PR3's speech pack hears
 // it. A list the device cannot give (Android before 13, or voices before its engine is
 // up) counts the language in use.
-function supportOf(tag: string): { hears: boolean; speaks: boolean; pack: boolean } {
+function supportOf(tag: string): { hears: boolean; speaks: boolean; device: boolean; pack: boolean } {
   const inUse = speech.locale ? [speech.locale] : [];
   const heard = [...(deviceLanguages?.installed ?? []), ...(deviceLanguages?.available ?? [])];
   const voices = deviceLanguages?.voices ?? [];
@@ -1206,14 +1484,15 @@ function supportOf(tag: string): { hears: boolean; speaks: boolean; pack: boolea
   const pack = !device && hasLanguage(deviceLanguages?.pack ?? [], tag);
   return {
     hears: device || pack,
+    device,
     speaks: hasLanguage(voices.length ? voices : speech.speak ? inUse : [], tag),
     pack,
   };
 }
 
-// Whether PR3's speech pack would hear `tag` here, were it downloaded.
+// Whether PR3's speech pack would hear `tag` here, were its files for it downloaded.
 function packCanHear(tag: string): boolean {
-  return !!packStatus?.offered && !packStatus.installed && hasLanguage(packStatus.languages, tag) && !supportOf(tag).hears;
+  return !!packStatus?.offered && hasLanguage(packStatus.languages, tag) && !supportOf(tag).hears;
 }
 
 // The languages that are on and that PR3 can listen in here, in the user's order.
@@ -1230,7 +1509,7 @@ function saveLanguages(): void {
   remember("pr3.voiceLanguages", JSON.stringify(myLanguages));
 }
 
-async function setUpLanguages(): Promise<void> {
+async function setUpLanguages(problem?: string): Promise<void> {
   try {
     deviceLanguages = await invoke<SpeechLanguages>("speech_languages");
   } catch {
@@ -1242,6 +1521,7 @@ async function setUpLanguages(): Promise<void> {
     myLanguages = [{ tag: current, on: true }];
     saveLanguages();
   }
+  await refreshSpeechPack(problem);
   renderLanguages();
 }
 
@@ -1283,10 +1563,10 @@ function renderLanguages(): void {
   });
   languageList.replaceChildren(...rows);
 
-  // Languages to add: what this device hears or speaks, and PR3's own.
+  // Languages to add: what this device hears or speaks, and what the speech pack hears.
   const kept = new Set(myLanguages.map((l) => l.tag));
   const device = [...(deviceLanguages?.installed ?? []), ...(deviceLanguages?.available ?? []), ...(deviceLanguages?.voices ?? [])];
-  const offered = [...new Set([...device, ...ALWAYS_OFFERED.filter((tag) => !device.some((t) => base(t) === tag))])]
+  const offered = [...new Set([...device, ...(packStatus?.languages ?? []).filter((tag) => !hasLanguage(device, tag))])]
     .filter((tag) => !kept.has(tag))
     .map((tag) => new Option(languageName(tag), tag))
     .sort((a, b) => a.text.localeCompare(b.text));
@@ -1318,6 +1598,7 @@ function renderLanguageSwitch(): void {
 // After a language is turned on or off, added or removed: when PR3 was listening in one
 // that is now off, it listens in the next one on.
 async function languagesChanged(): Promise<void> {
+  await refreshSpeechPack();
   const listening = listeningLanguage();
   const hearing = hearingLanguages();
   if (listening && !hearing.includes(listening) && hearing.length > 0) {
@@ -1352,7 +1633,7 @@ languageAdd.addEventListener("change", () => {
   if (!tag || myLanguages.some((l) => l.tag === tag)) return;
   myLanguages.push({ tag, on: true });
   saveLanguages();
-  renderLanguages();
+  void refreshSpeechPack().then(renderLanguages);
 });
 
 // Capture the initiating finger, including a release outside the button.
@@ -2151,8 +2432,10 @@ function modelItem(m: ModelView, forced: boolean): HTMLDivElement {
 // PR3's speech pack and its call model, each shown in Settings under Voice.
 interface FilesStatus {
   offered: boolean;
+  // Those needed here are all here; their size, and that of every file here.
   installed: boolean;
   size: number;
+  stored: number;
   downloading: boolean;
   bytes: number;
   waiting: boolean;
@@ -2170,9 +2453,11 @@ interface FilesView {
   bar: HTMLProgressElement;
   error: HTMLParagraphElement;
   choices: HTMLDivElement;
-  download: string;
-  cancel: string;
+  download: () => Promise<unknown>;
+  cancel: () => Promise<unknown>;
   remove: () => Promise<void>;
+  // What is still missing, for files of which a part is of use: "for Persian".
+  missing?: () => string;
   refresh: (problem?: string) => Promise<void>;
   render: (problem?: string) => void;
   // Whether it last showed a removal waiting for a stopped download; its buttons' labels.
@@ -2189,31 +2474,35 @@ function renderFiles(view: FilesView, p: FilesStatus, problem?: string): void {
   view.bar.max = p.size;
   view.bar.value = p.bytes;
   if (p.removing) view.state.textContent = "Finishing removal…";
-  else if (p.installed) view.state.textContent = `On this device · ${amount(p.size)}`;
+  else if (p.installed || (p.size === 0 && p.stored > 0)) view.state.textContent = `On this device · ${amount(p.stored)}`;
+  else if (p.size === 0) view.state.textContent = "Not needed for your languages";
   else if (p.downloading && p.waiting) view.state.textContent = `Waiting for Wi-Fi · ${amount(p.bytes)} of ${amount(p.size)}. Enable mobile data in Models to resume.`;
   else if (p.downloading) view.state.textContent = `Downloading · ${progressText(p.bytes, p.size)}`;
+  else if (view.missing && p.stored > 0) view.state.textContent = `On this device · ${amount(p.stored)}. ${amount(p.size - p.bytes)} more ${view.missing()}`;
   else if (p.bytes > 0) view.state.textContent = `${amount(p.size)} · ${Math.floor((100 * p.bytes) / p.size)}% downloaded`;
   else view.state.textContent = `${amount(p.size)} download`;
   const error = problem ?? (p.remove_error ? `Not all removed: ${p.remove_error}` : p.error ? `Stopped: ${p.error}` : "");
   view.error.textContent = error;
   view.error.hidden = !error;
-  const act = (command: string) => () => {
-    invoke(command)
+  const act = (command: () => Promise<unknown>) => () => {
+    command()
       .then(() => view.refresh())
       .catch((err) => view.render(String(err)));
   };
   const remove = () => void view.remove();
+  // Some languages of the pack are here, and the download adds another.
+  const more = Boolean(view.missing) && p.stored > 0;
   // Settings hears when a removal is done, so it has none then.
   const choices: [string, () => void, string][] = [];
   if (p.removing) {
     // None.
-  } else if (p.installed) {
-    choices.push(["Remove", remove, "secondary small"]);
+  } else if (p.installed || p.size === 0) {
+    if (p.stored > 0) choices.push(["Remove", remove, "secondary small"]);
   } else if (p.downloading) {
     choices.push(["Cancel", act(view.cancel), "secondary small"]);
   } else {
-    choices.push([p.error ? "Try again" : p.bytes > 0 ? "Resume" : "Download", act(view.download), "small"]);
-    if (p.remove_error) choices.push(["Remove", remove, "secondary small"]);
+    choices.push([p.error ? "Try again" : p.bytes > 0 && !more ? "Resume" : "Download", act(view.download), "small"]);
+    if (p.remove_error || more) choices.push(["Remove", remove, "secondary small"]);
     else if (p.bytes > 0) choices.push(["Discard download", remove, "secondary small"]);
   }
   // Replaced only when they change, as progress renders this several times a second:
@@ -2249,9 +2538,18 @@ function followFiles(event: string, status: () => FilesStatus | null, set: (p: F
 }
 
 // PR3's speech pack (Settings, Voice; speech_pack.rs's PackStatus): downloaded only when
-// the user asks, it hears the languages the device does not.
+// the user asks, and only what their languages need, it hears those the device does not.
 interface PackStatus extends FilesStatus {
+  /** The languages it can hear, and those whose files are here. */
   languages: string[];
+  hears: string[];
+}
+
+// What the speech pack is for here: the languages that are on and the device does not
+// hear, and the language of calls, some of which hear with it.
+function packNeeds(): { languages: string[]; call: string | null } {
+  const languages = myLanguages.filter((l) => l.on && !supportOf(l.tag).device).map((l) => l.tag);
+  return { languages, call: callStatus?.installed ? callChoice().language : null };
 }
 
 let packStatus: PackStatus | null = null;
@@ -2261,11 +2559,16 @@ const packView: FilesView = {
   bar: find("#speech-pack-progress", HTMLProgressElement),
   error: find("#speech-pack-error", HTMLParagraphElement),
   choices: find("#speech-pack-choices", HTMLDivElement),
-  download: "download_speech_pack",
-  cancel: "cancel_speech_pack",
+  download: () => invoke("download_speech_pack", packNeeds()),
+  cancel: () => invoke("cancel_speech_pack"),
+  missing: () => {
+    const { languages, call } = packNeeds();
+    const wanted = languages.filter((tag) => packCanHear(tag));
+    return wanted.length || !call ? `for ${wanted.map(languageName).join(", ")}` : `for calls in ${languageName(call)}`;
+  },
   remove: async () => {
-    const partial = packStatus && !packStatus.installed ? packStatus : null;
-    const size = packStatus ? ` (${amount(packStatus.size)})` : "";
+    const partial = packStatus && packStatus.stored === 0 ? packStatus : null;
+    const size = packStatus ? ` (${amount(packStatus.stored)})` : "";
     const description = partial?.remove_error
       ? `The last removal left some of the speech pack's files: ${partial.remove_error}. PR3 tries to delete them again.`
       : partial
@@ -2287,7 +2590,7 @@ const packView: FilesView = {
 
 async function refreshSpeechPack(problem?: string): Promise<void> {
   try {
-    packStatus = await invoke<PackStatus>("speech_pack_status");
+    packStatus = await invoke<PackStatus>("speech_pack_status", packNeeds());
   } catch {
     packStatus = null;
   }
@@ -2305,8 +2608,7 @@ async function afterPackChanged(problem?: string): Promise<void> {
   try {
     speech = await invoke<SpeechStatus>("speech_status");
   } catch {}
-  await refreshSpeechPack(problem);
-  await setUpLanguages();
+  await setUpLanguages(problem);
   renderVoiceStatus();
 }
 
@@ -2346,8 +2648,8 @@ const callsView: FilesView = {
   bar: find("#calls-progress", HTMLProgressElement),
   error: find("#calls-error", HTMLParagraphElement),
   choices: find("#calls-choices", HTMLDivElement),
-  download: "download_call_model",
-  cancel: "cancel_call_model",
+  download: () => invoke("download_call_model"),
+  cancel: () => invoke("cancel_call_model"),
   remove: async () => {
     const partial = callStatus && !callStatus.installed ? callStatus : null;
     const size = callStatus ? ` (${amount(callStatus.size)})` : "";
@@ -2413,9 +2715,12 @@ function callChoice(): { language: string; voice: "female" | "male" } {
   return { language, voice: recall("pr3.callVoice") === "male" ? "male" : "female" };
 }
 
-callLanguage.addEventListener("change", () => remember("pr3.callLanguage", callLanguage.value));
+callLanguage.addEventListener("change", () => {
+  remember("pr3.callLanguage", callLanguage.value);
+  void refreshSpeechPack();
+});
 callVoice.addEventListener("change", () => remember("pr3.callVoice", callVoice.value));
-followFiles("call-model", () => callStatus, (p) => { callStatus = { ...callStatus!, ...p }; }, () => renderCalls(), () => void refreshCalls());
+followFiles("call-model", () => callStatus, (p) => { callStatus = { ...callStatus!, ...p }; }, () => renderCalls(), () => void refreshCalls().then(() => refreshSpeechPack()));
 
 // The call screen, and the call under way.
 const callScreen = find("#call-screen", HTMLElement);
@@ -2924,6 +3229,8 @@ function refreshKeptFindings(): void {
 
 const documentsPane = find("#documents", HTMLElement);
 interface LocalDocument { id: number; name: string; bytes: number; archived: boolean; has_fingerprint: boolean }
+// A file just added, and what is missing from it, if anything.
+interface ImportedDocument extends LocalDocument { notice: string | null }
 interface DocumentPassage { page?: number | null; source: string; document: number; name: string; first_line: number; last_line: number; text: string }
 function passageNode(hit: DocumentPassage): HTMLElement {
   const card = el("article", undefined, "document-passage");
@@ -3032,7 +3339,8 @@ async function renderResearchScope(): Promise<void> {
   const version = ++researchScopeVersion;
   const scope = find("#research-scope", HTMLElement);
   find("#chat-sources", HTMLDetailsElement).hidden = !researchOnline.checked;
-  scope.textContent = workbooks.pending ? "Workbook · on device" : photoFiles.pending ? "Photos · on device" : attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
+  const ability = abilitySelect.value && abilitySelect.selectedOptions[0]?.textContent;
+  scope.textContent = ability ? `${ability} · without Web or documents` : workbooks.pending ? "Workbook · on device" : photoFiles.pending ? "Photos · on device" : attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
   messageSources.classList.toggle("online", researchOnline.checked);
   scope.title = "Ask naturally in this chat. Saved sources stay with the current task.";
   if (!researchOnline.checked) return;
@@ -3054,9 +3362,18 @@ async function synchronizeChatScope(reset = false): Promise<void> {
     researchWebsites.value = "";
     savedChatScope = [];
     find("#chat-sources", HTMLDetailsElement).open = false;
+    setAbility("");
     void renderResearchScope();
+    folder = null;
+    renderFolder();
   }
+  void refreshFolder();
   const task = currentTask, value = researchWebsites.value;
+  if (reset && task !== null) {
+    void invoke<string | null>("chat_ability").catch(() => null).then((used) => {
+      if (used && currentTask === task && !chatAbility) setAbility(used);
+    });
+  }
   try {
     const websites = await invoke<string[]>("chat_scope");
     if (currentTask === task) {
@@ -3083,9 +3400,9 @@ window.__TAURI__.event.listen<ScanProgress>("document-scan", ({payload}) => {
 
 // The native importer accepts one chunk stream at a time, across both pickers.
 let importQueue: Promise<unknown> = Promise.resolve();
-function importSelectedFile(file: File, status: HTMLElement, signal: AbortSignal): Promise<LocalDocument> {
+function importSelectedFile(file: File, status: HTMLElement, signal: AbortSignal): Promise<ImportedDocument> {
   const progress = preparingData(status);
-  const next = importQueue.then(() => sendChunks<LocalDocument>(file, "import_document_chunk",
+  const next = importQueue.then(() => sendChunks<ImportedDocument>(file, "import_document_chunk",
     {name: file.name}, signal, progress));
   importQueue = next.catch(() => {});
   return next;
@@ -3212,22 +3529,23 @@ async function attachFiles(files: File[]): Promise<void> {
   const controller = new AbortController();
   importController = controller;
   setBusy(answering);
-  const errors: string[] = [];
+  const messages: string[] = [];
   try {
     for (const file of files) {
       if (controller.signal.aborted) break;
       try {
         const doc = await importSelectedFile(file, attachStatus, controller.signal);
         attachments.set(doc.id, doc.name);
+        if (doc.notice) messages.push(`${file.name}: ${doc.notice}`);
         researchOnline.checked = false;
       } catch (err) {
-        if (!controller.signal.aborted) errors.push(`${file.name}: ${String(err)}`);
+        if (!controller.signal.aborted) messages.push(`${file.name}: ${String(err)}`);
       }
     }
   } finally {
     importController = null;
     attaching = false;
-    attachStatus.textContent = errors.join(" · ");
+    attachStatus.textContent = messages.join(" · ");
     drawAttachments();
   }
 }
@@ -3267,7 +3585,10 @@ async function renderDocuments(): Promise<void> {
     stopImport.hidden = false;
     for (const file of files) {
       if (importing.signal.aborted) break;
-      try { await importSelectedFile(file, status, importing.signal); messages.push(`Added ${file.name}.`); }
+      try {
+        const {notice} = await importSelectedFile(file, status, importing.signal);
+        messages.push(`Added ${file.name}.${notice ? ` ${notice}` : ""}`);
+      }
       catch (err) { messages.push(`${file.name}: ${String(err)}`); }
     }
     stopImport.hidden = true;
@@ -3402,12 +3723,13 @@ for (const option of themes) option.addEventListener("change", () => {
   applyTheme();
   syncNativeTheme();
 });
-const TABS = ["theme", "models", "voice", "memory", "devices", "documents", "web", "storage", "licences"] as const;
+const TABS = ["theme", "models", "abilities", "voice", "memory", "devices", "documents", "web", "storage", "licences"] as const;
 type Tab = (typeof TABS)[number];
 const isTab = (name: string | null | undefined): name is Tab => TABS.some((t) => t === name);
 const panes: Record<Tab, HTMLElement> = {
   theme: find("#theme", HTMLElement),
   models: modelsPane,
+  abilities: find("#abilities", HTMLElement),
   voice: find("#voice", HTMLElement),
   memory: memoryPanel,
   devices: panel,
@@ -3432,6 +3754,7 @@ function openTab(name: Tab | null): void {
   for (const t of TABS) panes[t].hidden = t !== name;
   clearInterval(pairingTimer);
   if (name === "models") renderModels();
+  else if (name === "abilities") { renderAbilities(); void refreshAbilities(); }
   else if (name === "memory") renderMemory();
   else if (name === "devices") renderDevices();
   else if (name === "web") renderWeb();
@@ -3460,6 +3783,38 @@ async function refreshStorage(): Promise<StorageInfo> {
   find("#storage-warning", HTMLElement).hidden = !info.locked;
   setBusy(answering);
   return info;
+}
+
+// What PR3 did on this device, in its own words and numbers (event_log.rs).
+function logSection(): HTMLElement {
+  const section = el("section", undefined, "item");
+  const title = el("h3", "PR3’s log", "name");
+  title.id = "log-title";
+  section.setAttribute("aria-labelledby", title.id);
+  const status = el("p", undefined, "meta");
+  status.setAttribute("role", "status");
+  const shown = el("details");
+  const text = el("pre", undefined, "event-log");
+  text.tabIndex = 0;
+  shown.append(el("summary", "Show the latest"), text);
+  const load = async () => {
+    text.textContent = await invoke<string>("read_log").then((log) => log || "Nothing yet.", String);
+    text.scrollTop = text.scrollHeight;
+  };
+  shown.addEventListener("toggle", () => { if (shown.open) void load(); });
+  const choices = el("div", undefined, "choices");
+  choices.append(
+    makeButton("Share log", () => {
+      void invoke<string | null>("share_log").then((said) => { status.textContent = said ?? ""; }, (err) => { status.textContent = String(err); });
+    }, "secondary small"),
+    makeButton("Delete log", () => {
+      void invoke("delete_log").then(() => { status.textContent = "Deleted."; if (shown.open) void load(); }, (err) => { status.textContent = String(err); });
+    }, "secondary small"),
+  );
+  section.append(title,
+    el("p", "Times, memory and faults, to find out why PR3 stopped. Never what you say, write or keep. It stays on this device unless you share it, and takes at most 3 MB.", "meta"),
+    shown, choices, status);
+  return section;
 }
 
 let storageRender = 0;
@@ -3506,6 +3861,7 @@ async function renderStorage(): Promise<void> {
     });
     pane.append(form);
   }
+  pane.append(logSection());
 }
 
 // Focuses `target` now and again once the opening click is over: a scripted
@@ -3691,9 +4047,9 @@ function addReplyResult(bubble: HTMLElement, result: Extract<TurnEvent, { type: 
 // What the task record says came of a turn, drawn as nothing a reply's Markdown can
 // draw: a reply may write "Recorded result:" itself, under a rule.
 function resultNode(text: string): HTMLElement {
-  const result = el("div", undefined, "runtime-result");
+  const result = el("div", undefined, unchecked(text) ? "runtime-result unchecked" : "runtime-result");
   result.setAttribute("role", "note");
-  result.append(el("span", "Recorded by PR3", "runtime-result-label"), el("span", text));
+  result.append(el("span", "Recorded by PR3", "runtime-result-label"), el("span", recordWords(text)));
   return result;
 }
 
@@ -3989,6 +4345,12 @@ async function startNewTopic(): Promise<void> {
 function clearConversation(from?: Element): void {
   replies.stop();
   if (workbooks.pending) workbooks.clear();
+  // The chat that was here is closed, deleted or on the other device now.
+  if (!from) {
+    setAbility("");
+    folder = null;
+    void refreshFolder();
+  }
   for (const node of [...log.children]) {
     if (node === from) break;
     if (!from || !node.classList.contains("following")) node.remove();
@@ -4089,6 +4451,7 @@ async function startApp(): Promise<void> {
     await invoke("cancel_listening").catch(() => {}); // No recognizer on some hosts.
     void renderResearchScope();
     void offerDeepWork();
+    void refreshAbilities();
     void setUpSpeech();
     await refreshStorage();
     if (!storageLocked) void restoreConversation();

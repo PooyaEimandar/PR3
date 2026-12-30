@@ -4,6 +4,11 @@ the model leaves behind, with the original tests put back."""
 
 from __future__ import annotations
 
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
 import sandbox
 from task import Task, Tool, Workspace
 
@@ -80,6 +85,67 @@ class Project(Workspace):
             return False, f"`old` occurs {count} times in {path}, not once; nothing changed"
         self.files[path] = text.replace(arguments["old"], arguments["new"])
         return True, f"Changed {path}."
+
+
+class Ability(Project):
+    """The same files in a folder, with the Programming ability's own tools: its copy of the
+    folder, its box and its check, as the app runs them."""
+
+    def __init__(self, files: dict[str, str], helper: Path) -> None:
+        super().__init__(files)
+        self.folder = tempfile.TemporaryDirectory()
+        self.mine = Path(self.folder.name) / "mine"
+        for path, text in files.items():
+            (self.mine / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.mine / path).write_text(text, encoding="utf-8")
+        self.process = subprocess.Popen(
+            [str(helper), self.folder.name],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.tools = tuple(
+            Tool(
+                t["name"],
+                t["description"],
+                t["parameters"]["properties"],
+                tuple(t["parameters"]["required"]),
+                changes=t["changes"],
+            )
+            for t in self.receive()["tools"]
+        )
+
+    def receive(self) -> dict:
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError("the helper with the ability's tools ended")
+        return json.loads(line)
+
+    def ask(self, request: dict) -> tuple[bool, str]:
+        self.process.stdin.write(json.dumps(request) + "\n")
+        self.process.stdin.flush()
+        said = self.receive()
+        return said["success"], said["output"]
+
+    def call(self, name: str, arguments: dict) -> tuple[bool, str]:
+        return self.ask({"name": name, "arguments": arguments})
+
+    def apply(self) -> None:
+        """What the user gets by applying the changes."""
+        done, said = self.ask({"apply": True})
+        if not done:
+            raise RuntimeError(said)
+        self.files = {
+            str(p.relative_to(self.mine)): p.read_text(encoding="utf-8")
+            for p in sorted(self.mine.rglob("*"))
+            if p.is_file()
+        }
+
+    def close(self) -> None:
+        self.process.stdin.close()
+        self.process.wait(30)
+        self.process.stdout.close()
+        self.folder.cleanup()
 
 
 def read_lines(text: str, arguments: dict) -> str:

@@ -77,6 +77,7 @@ impl Backend for Model {
         request: &InferenceRequest,
         _: &mut dyn FnMut(&str),
         on_progress: &mut dyn FnMut(Phase, u32, Option<u32>),
+        _: Option<Room>,
         cancel: &AtomicBool,
     ) -> Result<Generation, String> {
         self.0.deep.fetch_add(1, Ordering::SeqCst);

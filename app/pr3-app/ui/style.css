@@ -85,7 +85,7 @@ header nav button { min-width: 44px; }
 header nav button[aria-expanded="true"], header nav button:hover, .settings-row:hover {
   background: var(--hover); color: var(--accent);
 }
-header svg, #attach-file svg, #deep-work svg, #settings .settings-row svg, .composer-line summary svg, #composer button[type=submit] svg {
+header svg, #attach-file svg, #deep-work svg, #ability-picker svg, #project-folder svg, #settings .settings-row svg, .composer-line summary svg, #composer button[type=submit] svg {
   width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7;
   stroke-linecap: round; stroke-linejoin: round;
 }
@@ -309,6 +309,10 @@ header svg, #attach-file svg, #deep-work svg, #settings .settings-row svg, .comp
   font-size: 11px;
 }
 
+/* The work did not pass its check. The words say so too. */
+.runtime-result.unchecked { border-color: var(--error); background: color-mix(in srgb, var(--error) 10%, transparent); }
+.runtime-result.unchecked .runtime-result-label { color: var(--error); }
+
 /* Read by screen readers, not shown. */
 .visually-hidden {
   position: absolute;
@@ -393,6 +397,12 @@ header svg, #attach-file svg, #deep-work svg, #settings .settings-row svg, .comp
   .composer-line { flex-wrap: wrap; }
   #text:not(:placeholder-shown) { order: -1; flex: 0 0 100%; padding-inline: 8px; }
   #message-sources { margin-inline-end: auto; }
+  /* With the ability picker there is no room beside the buttons at all. */
+  #composer:has(#ability-picker:not([hidden])) #text { order: -1; flex: 0 0 100%; padding-inline: 8px; }
+  #composer:has(#ability-picker.on) :is(#attach-file, #deep-work) { display: none; }
+  /* Its title and its label still name the folder. */
+  #project-folder { padding: 0 9px; }
+  #project-folder #project-name { display: none; }
 }
 
 #text:focus { outline: none; }
@@ -871,6 +881,54 @@ button.danger {
 #deep-work[hidden] { display: none; }
 #deep-work[aria-pressed="true"] { color: var(--accent); background: var(--hover); }
 #deep-work:disabled { opacity: .48; }
+/* The select covers the icon and the chosen name, so the device's own list opens. */
+.ability-card h3 { margin: 0; }
+.ability-card > p { margin: 0; }
+.ability-permissions { margin: 0; padding-inline-start: 20px; font-size: 14px; }
+#ability-picker {
+  position: relative; display: flex; align-items: center; gap: 6px; flex: none; min-width: 40px; height: 40px;
+  padding: 0 10px; color: var(--muted); border-radius: 8px; font-size: 13px;
+}
+#ability-picker[hidden] { display: none; }
+#ability-picker.on { color: var(--accent); background: var(--hover); }
+#ability-picker:has(select:disabled) { opacity: .48; }
+#ability-picker:has(select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* Its sources wait while an ability is chosen; the panel still opens and says so. */
+#composer:has(#ability-picker.on) #message-sources > summary { opacity: .48; }
+#ability-name { max-width: 9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ability-name:empty { display: none; }
+#ability { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 16px; cursor: pointer; }
+#ability:disabled { cursor: default; }
+#project-folder {
+  display: flex; align-items: center; gap: 6px; flex: none; height: 40px; padding: 0 10px;
+  color: var(--accent); background: transparent; border: 1px dashed var(--accent); border-radius: 8px; font-size: 13px;
+}
+#project-folder.on { background: var(--hover); border-color: transparent; }
+#project-folder[hidden] { display: none; }
+#project-folder:disabled { opacity: .48; }
+#project-name { max-width: 11em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-changes { width: 100%; max-width: 100%; display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+.project-changes > :is(h3, p) { margin: 0; }
+.project-changes ul { margin: 6px 0 0; padding-inline-start: 20px; font-size: 14px; }
+.project-changes .choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.project-warning { color: var(--error); }
+.project-change > summary { display: flex; align-items: baseline; gap: 8px; }
+.project-change > summary code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.project-change > summary::before { content: "▸"; flex: none; width: .8em; color: var(--muted); }
+.project-change[open] > summary::before { content: "▾"; }
+.project-change .kind { flex: none; width: 5em; font-size: 13px; color: var(--muted); }
+.project-change .kind.added { color: var(--accent); }
+.project-change .kind.removed { color: var(--error); }
+/* Code reads from left to right in every language. */
+.project-diff {
+  direction: ltr; text-align: left; margin-top: 6px; max-height: 50vh; overflow: auto; border: 1px solid var(--line);
+  border-radius: 8px; font: 12px/1.5 ui-monospace, Menlo, monospace;
+}
+.project-diff > div { display: flex; width: max-content; min-width: 100%; white-space: pre; }
+.project-diff .number { flex: none; width: 4em; padding-inline-end: 8px; text-align: right; color: var(--muted); user-select: none; }
+.project-diff .added { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.project-diff .removed { background: color-mix(in srgb, var(--error) 14%, transparent); }
+.project-diff .gap { padding-inline-start: 1em; color: var(--muted); }
 .composer-options {
   position: absolute; z-index: 5; bottom: calc(100% + 8px); left: 0; width: min(320px, 100%);
   max-height: 45vh; overflow: auto; display: flex; flex-direction: column; align-items: stretch; gap: 10px;
@@ -1209,4 +1267,13 @@ progress.file-progress { display: block; width: 100%; height: 4px; margin-top: 4
 @media (max-width: 480px) {
   .workbook-draft table, .workbook-findings { font-size: 13px; }
   .workbook-findings td, .workbook-findings th { padding: 8px; }
+}
+
+.event-log {
+  max-height: 16rem;
+  overflow: auto;
+  font-size: 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }

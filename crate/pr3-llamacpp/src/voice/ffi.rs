@@ -129,6 +129,20 @@ fn c_path(path: &Path) -> Result<CString, String> {
     CString::new(text).map_err(|e| e.to_string())
 }
 
+/// How the call model is loaded. Its weights stay in the mapped file, which the system
+/// may drop and read again when memory is short. By default llama.cpp copies them into
+/// memory of its own on a CPU, rearranged for speed: with the chat model's copy that
+/// held so much that Android ended PR3 in a call. Speech is made about 2% slower
+/// without the copy.
+fn model_params(gpu: bool) -> sys::llama_model_params {
+    // SAFETY: returns a plain struct and has no preconditions.
+    let mut params = unsafe { sys::llama_model_default_params() };
+    params.n_gpu_layers = if gpu { 999 } else { 0 };
+    params.load_mode = sys::LLAMA_LOAD_MODE_MMAP;
+    params.use_extra_bufts = false;
+    params
+}
+
 /// Frees what `load` made before it failed.
 struct Partial {
     model: *mut sys::llama_model,
@@ -174,9 +188,7 @@ impl Loaded {
         // parameters; every pointer is checked before use and freed by `partial` or
         // `Loaded` exactly once.
         unsafe {
-            let mut model_params = sys::llama_model_default_params();
-            model_params.n_gpu_layers = if gpu { 999 } else { 0 };
-            partial.model = sys::llama_model_load_from_file(model_path.as_ptr(), model_params);
+            partial.model = sys::llama_model_load_from_file(model_path.as_ptr(), model_params(gpu));
             let model = NonNull::new(partial.model).ok_or("the model did not load")?;
 
             let mut params = sys::llama_context_default_params();
@@ -467,7 +479,7 @@ impl Loaded {
         let gap = best.0 - second.0;
         Ok((
             best.1,
-            (gap <= crate::audio::CLOSE_MARGIN).then_some((second.1, gap)),
+            (gap <= super::reading::CLOSE_MARGIN).then_some((second.1, gap)),
         ))
     }
 
@@ -636,6 +648,15 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_call_models_weights_are_never_copied() {
+        for gpu in [false, true] {
+            let params = model_params(gpu);
+            assert_eq!(params.load_mode, sys::LLAMA_LOAD_MODE_MMAP);
+            assert!(!params.use_extra_bufts);
+        }
+    }
 
     #[test]
     fn the_declared_input_matches_the_library_layout() {

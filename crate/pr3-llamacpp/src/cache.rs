@@ -15,10 +15,13 @@ pub(crate) struct Checkpoint<S> {
     pub state: S,
 }
 
-/// The first checkpoint (the system prompt and tools, shared by every call) plus this
-/// many recent ones. Each holds a full recurrent state: about 52 MB for Qwen3.5-4B and
-/// 156 MB for Qwen3.8-27B.
-const RECENT_CHECKPOINTS: usize = 1;
+/// How many checkpoints are kept beside the first (the system prompt and tools, shared by
+/// every call). Each holds a full recurrent state: about 52 MB for Qwen3.5-4B and 156 MB
+/// for Qwen3.8-27B.
+pub(crate) const RECENT: usize = 1;
+/// In deep work, on a computer: where a step's prompt ends its history, for another try at
+/// it, and where the step's reasoning ends, for the next one.
+pub(crate) const RECENT_DEEP: usize = 2;
 
 pub(crate) struct Cache<T, S> {
     /// Tokens whose effect is in the context, at positions `0..len`.
@@ -78,15 +81,15 @@ impl<T: PartialEq, S> Cache<T, S> {
         self.checkpoints.clear();
     }
 
-    /// Records a checkpoint at the current end of the cache, evicting the oldest recent
-    /// one if there are too many; the first checkpoint is always kept.
-    pub fn add_checkpoint(&mut self, state: S) {
+    /// Records a checkpoint at the current end of the cache, evicting the oldest one after
+    /// the first until no more than `recent` are left beside it.
+    pub fn add_checkpoint(&mut self, state: S, recent: usize) {
         let pos = self.tokens.len();
         if self.checkpoints.last().is_some_and(|c| c.pos >= pos) {
             return;
         }
         self.checkpoints.push(Checkpoint { pos, state });
-        if self.checkpoints.len() > RECENT_CHECKPOINTS + 1 {
+        while self.checkpoints.len() > recent + 1 {
             self.checkpoints.remove(1);
         }
     }
@@ -157,11 +160,11 @@ mod tests {
         let mut c = cache(&[], &[]);
         for token in 0..6 {
             c.tokens.push(token);
-            c.add_checkpoint(());
+            c.add_checkpoint((), RECENT);
         }
         let kept: Vec<usize> = c.checkpoints.iter().map(|c| c.pos).collect();
         assert_eq!(kept, [1, 6]);
-        c.add_checkpoint(());
+        c.add_checkpoint((), RECENT);
         assert_eq!(c.checkpoints.len(), 2, "no duplicate at the same position");
     }
 }

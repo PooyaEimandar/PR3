@@ -8,6 +8,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::ability::Manifest;
+
 const BUILT_IN: &str = include_str!("../../../../config/pr3.toml");
 pub const FILE_NAME: &str = "pr3.toml";
 
@@ -28,13 +30,21 @@ pub struct Config {
     pub node: Node,
     #[serde(default)]
     pub web: Web,
+    // The speech pack before tinyasr, one model for every language. An older
+    // configuration that names it gets the built-in pack below instead.
+    #[serde(default, rename = "speech")]
+    pub _retired_speech: Option<serde::de::IgnoredAny>,
     /// PR3's speech pack; a configuration without one gets the built-in one.
     #[serde(default)]
-    pub speech: Option<SpeechPack>,
+    pub speech_pack: Option<SpeechPack>,
     /// The voice-to-voice call model (LFM3-Omni); a configuration without one gets the
     /// built-in one.
     #[serde(default)]
-    pub call: Option<SpeechPack>,
+    pub call: Option<SpeechModel>,
+    /// The abilities PR3 offers, by id (docs RFC-004); a configuration without the table
+    /// gets the built-in ones.
+    #[serde(default)]
+    pub ability: Option<BTreeMap<String, Manifest>>,
     /// Why the data folder's `pr3.toml` was not used, if it was not.
     #[serde(skip)]
     pub problem: Option<String>,
@@ -129,13 +139,187 @@ pub struct ModelChoice {
     pub mobile_min_memory_gb: f64,
 }
 
-/// PR3's speech pack (docs Sec. 4.3), and the call model: a speech model and its audio
-/// projector, both pinned like the models.
+/// The call model (docs Sec. 4.3): a speech model and its audio projector, both pinned
+/// like the models.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpeechModel {
+    pub model: ModelEntry,
+    pub projector: ModelEntry,
+}
+
+/// PR3's speech pack (docs Sec. 4.3): recognizers of a few languages each, from one
+/// Hugging Face repository at a fixed revision, and the file that tells speech from
+/// silence for all of them.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpeechPack {
-    pub model: ModelEntry,
-    pub projector: ModelEntry,
+    pub repo: String,
+    pub revision: String,
+    /// The repository's folder the files are in.
+    pub folder: String,
+    /// The languages calls hear with the pack; the call model hears the others itself.
+    #[serde(default)]
+    pub calls: Vec<String>,
+    pub detector: PackFile,
+    pub recognizer: Vec<PackRecognizer>,
+}
+
+/// A gzip file of the speech pack, kept only with exactly this size and SHA-256.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackFile {
+    pub file: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// A recognizer, and the languages it is used for: BCP 47 tags, each with the code the
+/// file knows it by.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackRecognizer {
+    pub file: String,
+    pub sha256: String,
+    pub size: u64,
+    pub languages: BTreeMap<String, String>,
+}
+
+/// A file to download, wherever it was configured: where it comes from, its name on this
+/// device, and what it must be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pinned {
+    pub url: String,
+    pub file: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+impl SpeechModel {
+    /// Both files, the model first.
+    pub fn files(&self) -> [Pinned; 2] {
+        [&self.model, &self.projector].map(|entry| Pinned {
+            url: entry.url(),
+            file: entry.file.clone(),
+            sha256: entry.sha256.clone(),
+            size: entry.size,
+        })
+    }
+}
+
+impl SpeechPack {
+    fn pinned(&self, file: &str, sha256: &str, size: u64) -> Pinned {
+        Pinned {
+            url: format!(
+                "https://huggingface.co/{}/resolve/{}/{}/{file}",
+                self.repo, self.revision, self.folder
+            ),
+            file: file.to_string(),
+            sha256: sha256.to_string(),
+            size,
+        }
+    }
+
+    pub fn detector(&self) -> Pinned {
+        let PackFile { file, sha256, size } = &self.detector;
+        self.pinned(file, sha256, *size)
+    }
+
+    /// Every file the pack can have, the detector first.
+    pub fn files(&self) -> Vec<Pinned> {
+        let recognizers = self
+            .recognizer
+            .iter()
+            .map(|r| self.pinned(&r.file, &r.sha256, r.size));
+        std::iter::once(self.detector())
+            .chain(recognizers)
+            .collect()
+    }
+
+    /// The recognizer for `tag`, a BCP 47 tag, and the code its file knows the language
+    /// by: the tag's own, or that of the closest tag it is a kind of ("fa" for "fa-IR").
+    pub fn recognizer(&self, tag: &str) -> Option<(Pinned, &str)> {
+        let tag = tag.replace('_', "-");
+        let mut tag = tag.as_str();
+        loop {
+            for r in &self.recognizer {
+                if let Some((_, code)) = r
+                    .languages
+                    .iter()
+                    .find(|(known, _)| known.eq_ignore_ascii_case(tag))
+                {
+                    return Some((self.pinned(&r.file, &r.sha256, r.size), code));
+                }
+            }
+            tag = tag.rsplit_once('-')?.0;
+        }
+    }
+
+    /// Whether calls in `tag` hear with the pack.
+    pub fn in_calls(&self, tag: &str) -> bool {
+        let base = |t: &str| t.split(['-', '_']).next().unwrap_or(t).to_ascii_lowercase();
+        self.calls.iter().any(|known| base(known) == base(tag))
+    }
+
+    /// File names with no folders, a repository and a revision that stay inside the
+    /// URL's path, SHA-256s in hex, and each language with one recognizer.
+    fn check(&self) -> Result<(), String> {
+        let repo = self.repo.split('/').collect::<Vec<_>>();
+        let files = std::iter::once((
+            &self.detector.file,
+            &self.detector.sha256,
+            self.detector.size,
+        ))
+        .chain(self.recognizer.iter().map(|r| (&r.file, &r.sha256, r.size)));
+        let mut names = std::collections::BTreeSet::new();
+        let mut tags = std::collections::BTreeSet::new();
+        let fine = repo.len() == 2
+            && repo.iter().all(|part| plain(part))
+            && plain(&self.revision)
+            && plain(&self.folder)
+            && files.into_iter().all(|(file, sha, size)| {
+                plain(file)
+                    && file.ends_with(".gz")
+                    && names.insert(file)
+                    && (1..=PACK_FILE_LIMIT).contains(&size)
+                    && hex_digest(sha)
+            })
+            && self.recognizer.iter().all(|r| {
+                !r.languages.is_empty()
+                    && r.languages.iter().all(|(tag, code)| {
+                        plain(tag) && !code.is_empty() && tags.insert(tag.to_ascii_lowercase())
+                    })
+            });
+        if !fine {
+            return Err(
+                "[speech_pack] needs a repo owner/name, a revision, a folder and .gz files, \
+                 each once with a SHA-256 and a size, and each language at one recognizer"
+                    .into(),
+            );
+        }
+        match self.calls.iter().find(|tag| self.recognizer(tag).is_none()) {
+            Some(tag) => Err(format!(
+                "[speech_pack] calls names '{tag}', which no recognizer hears"
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The largest a file of the speech pack may be: it is unpacked in memory.
+const PACK_FILE_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// A name that stays one part of a path or URL.
+fn plain(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn hex_digest(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 /// A GGUF and any additional shards from the same Hugging Face repository at a fixed
@@ -202,25 +386,15 @@ impl ModelEntry {
     /// A file name with no folders, a repository `owner/name` and a revision that stay
     /// inside the URL's path, and a SHA-256 in hex.
     fn check(&self, table: &str) -> Result<(), String> {
-        let plain = |s: &str| {
-            !s.is_empty()
-                && s != "."
-                && s != ".."
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        };
         let repo = self.repo.split('/').collect::<Vec<_>>();
         let fine = plain(&self.file)
             && self.file.ends_with(".gguf")
             && repo.len() == 2
             && repo.iter().all(|part| plain(part))
             && plain(&self.revision)
-            && self.files().all(|(file, size, sha)| {
-                plain(file)
-                    && size > 0
-                    && sha.len() == 64
-                    && sha.bytes().all(|c| c.is_ascii_hexdigit())
-            })
+            && self
+                .files()
+                .all(|(file, size, sha)| plain(file) && size > 0 && hex_digest(sha))
             && self
                 .files()
                 .try_fold(0u64, |total, (_, size, _)| total.checked_add(size))
@@ -294,7 +468,7 @@ impl Config {
     /// The data folder's `pr3.toml` if there is one, otherwise the built-in config. A
     /// broken override still lets the app start, on the built-in config, but closed:
     /// whatever the user turned off or kept there may be what failed to read, so
-    /// web reading is off, no task is erased, and [`Config::problem`] says why.
+    /// web reading is off, no ability is offered, no task is erased, and [`Config::problem`] says why.
     pub fn load(data_dir: Option<&Path>) -> Result<Self, String> {
         let path = data_dir.map(|dir| dir.join(FILE_NAME));
         if let Some(path) = path.filter(|p| p.is_file()) {
@@ -303,10 +477,14 @@ impl Config {
                 .and_then(|text| Self::parse(&text))
             {
                 Ok(mut config) => {
-                    if config.speech.is_none() || config.call.is_none() {
+                    if config.speech_pack.is_none()
+                        || config.call.is_none()
+                        || config.ability.is_none()
+                    {
                         let built_in = Self::built_in()?;
-                        config.speech = config.speech.or(built_in.speech);
+                        config.speech_pack = config.speech_pack.or(built_in.speech_pack);
                         config.call = config.call.or(built_in.call);
+                        config.ability = config.ability.or(built_in.ability);
                     }
                     return Ok(config);
                 }
@@ -315,9 +493,10 @@ impl Config {
                     let mut config = Self::built_in()?;
                     config.web.enabled = false;
                     config.tasks.keep_days = u64::MAX;
+                    config.ability = None;
                     config.problem = Some(format!(
                         "{} could not be read, so PR3 runs on its built-in settings with \
-                         web reading disabled and no task erased: {e}",
+                         web reading disabled, no ability offered and no task erased: {e}",
                         path.display()
                     ));
                     return Ok(config);
@@ -346,17 +525,19 @@ impl Config {
         {
             return Err("invalid desktop memory thresholds".into());
         }
-        for pack in config.speech.iter().chain(&config.call) {
-            if !pack.model.shards.is_empty() || !pack.projector.shards.is_empty() {
-                return Err("speech and call models require single files".into());
-            }
+        if let Some(call) = &config.call
+            && !(call.model.shards.is_empty() && call.projector.shards.is_empty())
+        {
+            return Err("the call model requires single files".into());
         }
         for (id, entry) in &config.models {
             entry.check(&format!("models.\"{id}\""))?;
         }
-        if let Some(pack) = &config.speech {
-            pack.model.check("speech.model")?;
-            pack.projector.check("speech.projector")?;
+        for (id, manifest) in config.ability.iter().flatten() {
+            manifest.check(id)?;
+        }
+        if let Some(pack) = &config.speech_pack {
+            pack.check()?;
         }
         if let Some(pack) = &config.call {
             pack.model.check("call.model")?;
@@ -523,35 +704,68 @@ mod tests {
 
     #[test]
     fn the_speech_pack_is_pinned_and_an_older_override_gets_it() {
-        let pack = Config::built_in().unwrap().speech.unwrap();
-        assert!(
-            pack.model
-                .url()
-                .starts_with("https://huggingface.co/mradermacher/")
-        );
-        assert!(pack.projector.file.contains("mmproj"));
-        let broken = BUILT_IN.replace(
-            "file = \"Qwen3-ASR-0.6B.mmproj-Q8_0.gguf\"",
-            "file = \"../mmproj.gguf\"",
-        );
-        assert!(
-            Config::parse(&broken)
-                .unwrap_err()
-                .contains("speech.projector")
-        );
+        let pack = Config::built_in().unwrap().speech_pack.unwrap();
+        let files = pack.files();
+        assert_eq!(files[0], pack.detector());
+        assert!(files.iter().all(|f| {
+            f.url
+                .starts_with("https://huggingface.co/TelegramMessenger/TinyASR/resolve/")
+                && f.url.ends_with(&format!("/models/{}", f.file))
+        }));
+        for (from, to, why) in [
+            ("file = \"fa.tzf.gz\"", "file = \"../fa.gz\"", "each once"),
+            ("file = \"fa.tzf.gz\"", "file = \"ar.tzf.gz\"", "each once"),
+            ("fa = \"fa\"", "ar = \"fa\"", "one recognizer"),
+            ("folder = \"models\"", "folder = \"a/b\"", "a folder"),
+            ("calls = [\"ar\"", "calls = [\"xx\"", "calls names 'xx'"),
+        ] {
+            assert!(BUILT_IN.contains(from), "{from}");
+            let broken = Config::parse(&BUILT_IN.replace(from, to)).unwrap_err();
+            assert!(broken.contains(why), "{to}: {broken}");
+        }
 
-        // A pr3.toml written before the speech pack still has it.
+        // A pr3.toml written before the speech pack still has it, and so has one that
+        // names the pack PR3 had before.
         let dir = std::env::temp_dir().join(format!("pr3-config-pack-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let start = BUILT_IN.find("[speech.model]").unwrap();
+        let start = BUILT_IN.find("# PR3's speech pack").unwrap();
         let end = BUILT_IN.find("# PR3's call model").unwrap();
-        let older = format!("{}{}", &BUILT_IN[..start], &BUILT_IN[end..]);
-        assert!(Config::parse(&older).unwrap().speech.is_none());
-        std::fs::write(dir.join(FILE_NAME), older).unwrap();
-        let loaded = Config::load(Some(&dir)).unwrap();
-        assert!(loaded.problem.is_none());
-        assert_eq!(loaded.speech.unwrap().model.sha256, pack.model.sha256);
+        let without = format!("{}{}", &BUILT_IN[..start], &BUILT_IN[end..]);
+        let before = "[speech.model]\nrepo = \"a/b\"\nfile = \"old.gguf\"\n";
+        for older in [without.clone(), format!("{without}\n{before}")] {
+            assert!(Config::parse(&older).unwrap().speech_pack.is_none());
+            std::fs::write(dir.join(FILE_NAME), older).unwrap();
+            let loaded = Config::load(Some(&dir)).unwrap();
+            assert!(loaded.problem.is_none());
+            assert_eq!(loaded.speech_pack.unwrap().files(), files);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_language_gets_the_recognizer_of_its_closest_tag() {
+        let pack = Config::built_in().unwrap().speech_pack.unwrap();
+        for (tag, file, code) in [
+            ("fa", "fa.tzf.gz", "fa"),
+            ("fa-IR", "fa.tzf.gz", "fa"),
+            ("FA_af", "fa.tzf.gz", "fa"),
+            ("en-GB", "en-es-it-pt.tzf.gz", "en"),
+            ("ar", "ar.tzf.gz", "ar"),
+            ("ar-AE", "ar.tzf.gz", "ar-Gulf"),
+            ("ar-001", "ar.tzf.gz", "ar"),
+            ("nb-NO", "nl-sv-no-da-is-af.tzf.gz", "no-Bokmål"),
+            ("zh-CN", "zh.tzf.gz", "zh-Hans"),
+            ("zh-Hant-TW", "zh.tzf.gz", "zh-Hant"),
+            ("zh-HK", "yue.tzf.gz", "yue"),
+        ] {
+            let (found, as_code) = pack.recognizer(tag).unwrap();
+            assert_eq!((found.file.as_str(), as_code), (file, code), "{tag}");
+        }
+        for tag in ["", "sw", "sw-KE", "-", "f"] {
+            assert!(pack.recognizer(tag).is_none(), "{tag}");
+        }
+        // English calls hear with the call model, which hears it better.
+        assert!(pack.in_calls("ar-SA") && pack.in_calls("tr") && !pack.in_calls("en-GB"));
     }
 
     #[test]
@@ -584,7 +798,7 @@ mod tests {
         let loaded = Config::load(Some(&dir)).unwrap();
         assert!(loaded.problem.is_none());
         assert_eq!(loaded.call.unwrap().model.sha256, pack.model.sha256);
-        assert!(loaded.speech.is_some());
+        assert!(loaded.speech_pack.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -660,6 +874,7 @@ mod tests {
             );
             assert!(!config.web.enabled, "{broken}");
             assert_eq!(config.tasks.keep_days, u64::MAX);
+            assert!(config.ability.is_none(), "{broken}");
             assert!(
                 config
                     .problem

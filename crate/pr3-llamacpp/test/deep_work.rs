@@ -39,6 +39,80 @@ fn memory(when: &str) {
     }
 }
 
+/// Three steps of one task: each reads only what is new since the step before, and none of
+/// what was thought is ever shown. Without tools, as for the answer to the user, the prompt
+/// has none of it.
+fn a_task_goes_on_from_its_own_reasoning(engine: &Engine, deep: &DeepWork) {
+    let tools = [ToolDef {
+        report: false,
+        read_only: true,
+        name: "read_page".to_string(),
+        description: "Reads one page of the book. Each page says which page to read next."
+            .to_string(),
+        parameters:
+            r#"{"type":"object","properties":{"page":{"type":"integer"},"book":{"type":"string"}},"required":["page","book"]}"#
+                .to_string(),
+    }];
+    let mut messages = vec![
+        ChatMessage::new(ChatRole::System, "You are PR3. Answer briefly."),
+        ChatMessage::new(
+            ChatRole::User,
+            "Follow the pages of the book \"Maps\" from page 1 until one names a town. Read \
+             one page at a time.",
+        ),
+    ];
+    let thinks = engine.format().opens_think(true);
+    let mut before: Option<pr3_llamacpp::ChatOutput> = None;
+    for next in [4, 9, 2] {
+        let out = engine
+            .answer_deep(&messages, &tools, deep, &mut |_| true, &mut |_| {})
+            .expect("takes a step");
+        eprintln!(
+            "  step: read {} of {}, wrote {}, {:?}",
+            out.prompt_tokens - out.reused_tokens,
+            out.prompt_tokens,
+            out.completion_tokens,
+            out.tool_calls
+        );
+        assert!(!out.text.contains("think"), "{out:?}");
+        if out.tool_calls.is_empty() {
+            assert!(before.is_some(), "it never called: {out:?}");
+            break;
+        }
+        if let Some(before) = &before {
+            // All of the last prompt and what was thought after it or, without thinking,
+            // all but the opening of the last answer.
+            let known = if thinks {
+                before.prompt_tokens + 8
+            } else {
+                before.prompt_tokens - 8
+            };
+            assert!(out.reused_tokens >= known, "{before:?} then {out:?}");
+        }
+        messages.push(ChatMessage {
+            tool_calls: out.tool_calls.clone(),
+            ..ChatMessage::new(ChatRole::Assistant, "")
+        });
+        let page = format!("{}Go on with page {next}.", "Rivers and hills. ".repeat(40));
+        for _ in &out.tool_calls {
+            messages.push(ChatMessage::new(ChatRole::Tool, page.as_str()));
+        }
+        before = Some(out);
+    }
+    // Once deep work ended nothing of it is left, so the same prompt is shorter.
+    let asked = |deep: &DeepWork| {
+        engine
+            .answer_deep(&messages, &tools, deep, &mut |_| true, &mut |_| {})
+            .expect("takes a step")
+            .prompt_tokens
+    };
+    let with = asked(deep);
+    engine.rest();
+    let without = asked(deep);
+    eprintln!("  the same step's prompt: {with} tokens, {without} after deep work ended");
+    assert_eq!(with > without, thinks);
+}
+
 #[test]
 #[ignore = "needs the models in model/"]
 fn deep_work_opens_a_larger_window_and_leaves_the_engine_as_it_was() {
@@ -190,6 +264,8 @@ fn deep_work_opens_a_larger_window_and_leaves_the_engine_as_it_was() {
             !out.tool_calls.is_empty() || out.text.contains("36"),
             "{out:?}"
         );
+
+        a_task_goes_on_from_its_own_reasoning(&engine, &deep);
 
         // An ordinary question meanwhile, and after, is answered as before.
         assert_eq!(engine.chat(&short, &mut |_| {}).expect("answers"), before);

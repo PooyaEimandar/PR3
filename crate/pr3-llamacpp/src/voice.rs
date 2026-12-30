@@ -8,7 +8,8 @@
 //! [`VoiceChat::hear`] while the user talks: the model hears it as it comes, under its
 //! speech-recognition prompt ("Perform ASR in Arabic."), so once the user stops
 //! ([`VoiceChat::answer`]) what they said is written out in about a tenth of a second.
-//! With a dedicated recognizer, the current turn is buffered in memory instead.
+//! With a [`Recognizer`] of the caller's, the turn is kept in memory and heard by that
+//! once it ends instead.
 //! A configured writer can take the question first. Otherwise the speech model
 //! drafts an answer, greedily as the model card advises for text, on a
 //! copy of the conversation. On replayed live calls it answered clear turns well, in
@@ -33,6 +34,7 @@
 //! version.
 
 mod ffi;
+mod reading;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -41,6 +43,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use self::reading::{Alternatives, term};
 use crate::{EngineError, backend};
 use pr3_prompt::Utf8Stream;
 
@@ -108,8 +111,9 @@ pub struct VoiceConfig {
     /// CPU threads for the model's work: by default as many as the device has, up to
     /// four.
     pub threads: usize,
-    /// Optional local speech pack. The call model handles unsupported or long turns.
-    pub recognizer: Option<Arc<crate::Transcriber>>,
+    /// Hears the user in place of the call model, which still hears the turns this one
+    /// makes nothing of, and very long ones.
+    pub recognizer: Option<Arc<dyn Recognizer>>,
     /// Answers selected turns directly and replaces poor drafts. Without one,
     /// the model's own is always said.
     pub writer: Option<Arc<dyn Writer>>,
@@ -118,6 +122,18 @@ pub struct VoiceConfig {
     /// and the phone's speaker ran dry dozens of times in each market answer, with a
     /// click each time.
     pub writer_waits: bool,
+}
+
+/// Hears what the user said in a call.
+pub trait Recognizer: Send + Sync {
+    /// The text of one turn, 16 kHz mono audio.
+    fn transcribe(&self, audio: &[f32]) -> Result<String, String>;
+}
+
+impl std::fmt::Debug for dyn Recognizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recognizer")
+    }
 }
 
 /// Writes an answer before or in place of the speech model. Told the call's
@@ -786,6 +802,8 @@ const LONGEST_ANSWER: usize = 400;
 const DECIDE_ON: usize = 2;
 /// Tokens of what the user said in one turn.
 const LONGEST_HEARD: usize = 300;
+/// The longest turn kept for a [`Recognizer`], a minute. The app ends a turn sooner.
+const LONGEST_RECORDING: usize = 60 * HEARD_RATE as usize;
 /// A turn with less speech than this, 0.1 s, is not heard: in silence the model's
 /// hearing wrote "you". The caller decides when someone talks; this is a floor.
 const QUIETEST_TURN: usize = HEARD_RATE as usize / 10;
@@ -808,7 +826,7 @@ pub fn reading_change<'a>(
                 let tail = &text[next..];
                 let start = text.len() - tail.trim_start().len();
                 next = start + raw.len();
-                let word = crate::audio::term(raw);
+                let word = term(raw);
                 start..start + word.len()
             })
             .collect()
@@ -843,35 +861,6 @@ pub fn reading_change<'a>(
     Some((range, second))
 }
 
-/// A runner-up token alone is weak evidence. Only ask the chat model to
-/// arbitrate when a separate reading of the audio backs the same alternative.
-/// Keep identifiers and symbols intact when comparing the recognizers.
-fn corroborated(candidate: &str, second: &str) -> bool {
-    candidate
-        .split_whitespace()
-        .map(crate::audio::term)
-        .map(str::to_lowercase)
-        .eq(second
-            .split_whitespace()
-            .map(crate::audio::term)
-            .map(str::to_lowercase))
-}
-
-/// Replaying the audio is useful only if the recognizers actually disagree
-/// where the pack was unsure. Never copy a change elsewhere in the sentence.
-fn rechecked(heard: &str, second: &str, uncertain: &[usize]) -> Option<String> {
-    let (range, replacement) = reading_change(heard, second)?;
-    if !uncertain
-        .iter()
-        .any(|at| (range.start..=range.end).contains(at))
-    {
-        return None;
-    }
-    let mut result = heard.to_owned();
-    result.replace_range(range, replacement);
-    Some(result)
-}
-
 /// The samples of `audio` in frames loud enough to be speech.
 fn voiced(audio: &[f32]) -> usize {
     audio
@@ -900,8 +889,8 @@ struct Conversation {
     closing: &'static str,
     /// A failure while hearing, reported by the next answer.
     failed: Option<EngineError>,
-    recognizer: Option<Arc<crate::Transcriber>>,
-    /// Only while using the optional speech pack, at most one turn.
+    recognizer: Option<Arc<dyn Recognizer>>,
+    /// The turn being heard, for the recognizer.
     recording: Vec<f32>,
     /// Samples of the turn being heard that are loud enough to be speech.
     voiced: usize,
@@ -1110,7 +1099,7 @@ impl Conversation {
     fn warm_up(&mut self) -> f64 {
         let stop = AtomicBool::new(false);
         let _ = self.hear(&[0.0; HEARD_RATE as usize / 2]);
-        let _ = self.transcribe(&stop);
+        let _ = self.transcribe();
         let opening = format!("{BEGIN}{USER}Hi{END}{ASSISTANT}");
         if !self.hosted && self.write(ffi::TALK, 0, &opening, true).is_ok() {
             let _ = self.llama.pick_text();
@@ -1225,13 +1214,12 @@ impl Conversation {
         }
         self.voiced += voiced(samples);
         if self.turn.is_none() && self.recognizer.is_some() {
-            if self.recording.len() + samples.len() <= crate::LONGEST_SECONDS * HEARD_RATE as usize
-            {
+            if self.recording.len() + samples.len() <= LONGEST_RECORDING {
                 self.recording.extend_from_slice(samples);
                 return Ok(());
             }
-            // The pack truncates at 24 seconds. Replay the prefix once and
-            // stream the rest to the call model without losing the last words.
+            // Replay what was kept once and stream the rest to the call model, without
+            // losing the last words.
             let prefix = std::mem::take(&mut self.recording);
             self.stream_audio(&prefix)?;
         }
@@ -1250,61 +1238,22 @@ impl Conversation {
 
     /// What the user said in the turn just heard, as text; the turn's sequence is
     /// emptied.
-    fn transcribe(&mut self, stop: &AtomicBool) -> Result<(String, Option<String>), EngineError> {
+    fn transcribe(&mut self) -> Result<(String, Option<String>), EngineError> {
         if !self.recording.is_empty() {
             let audio = std::mem::take(&mut self.recording);
             if let Some(recognizer) = &self.recognizer
-                && let Ok((transcript, other)) =
-                    recognizer.readings(audio.clone(), self.writer.is_some())
-                && transcript.text.chars().any(char::is_alphanumeric)
+                && let Ok(text) = recognizer.transcribe(&audio)
+                && text.chars().any(char::is_alphanumeric)
             {
-                use crate::audio::Alternative;
-                let alternative = match other {
-                    Some(Alternative::Word(word)) => self
-                        .second_reading(&audio, stop)
-                        .filter(|second| corroborated(&word, second))
-                        .map(|_| word),
-                    Some(Alternative::Recheck(positions)) => self
-                        .second_reading(&audio, stop)
-                        .and_then(|second| rechecked(&transcript.text, &second, &positions)),
-                    None => None,
-                };
-                return Ok((transcript.text, alternative));
+                return Ok((text, None));
             }
             // An empty result or a model error shouldn't swallow a question.
             self.stream_audio(&audio)?;
         }
-        self.transcribe_stream(None)
+        self.transcribe_stream()
     }
 
-    fn second_reading(&mut self, audio: &[f32], stop: &AtomicBool) -> Option<String> {
-        // Never replay an entire long turn in a single uninterruptible decode.
-        let result = audio
-            .chunks(HEARD_RATE as usize)
-            .try_for_each(|chunk| {
-                if stop.load(Ordering::Acquire) {
-                    return Err(EngineError::Stopped);
-                }
-                self.stream_audio(chunk)
-            })
-            .and_then(|()| {
-                self.transcribe_stream(Some((stop, crate::audio::transcript_budget(audio.len()))))
-            });
-        match result {
-            Ok((second, _)) => Some(second),
-            Err(_) => {
-                // A failed verification must never poison the next turn.
-                self.turn = None;
-                self.llama.clear(ffi::HEARING);
-                None
-            }
-        }
-    }
-
-    fn transcribe_stream(
-        &mut self,
-        replay: Option<(&AtomicBool, usize)>,
-    ) -> Result<(String, Option<String>), EngineError> {
+    fn transcribe_stream(&mut self) -> Result<(String, Option<String>), EngineError> {
         let Some((stream, _)) = self.turn.as_mut() else {
             return Ok((String::new(), None));
         };
@@ -1314,20 +1263,15 @@ impl Conversation {
             return Ok((String::new(), None));
         };
         at += self.write(ffi::HEARING, at, &format!("{END}{ASSISTANT}"), true)?;
-        let mut candidates = crate::audio::Alternatives::default();
+        let mut candidates = Alternatives::default();
         let mut heard = Vec::new();
-        for index in 0..LONGEST_HEARD {
-            if replay.is_some_and(|(stop, limit)| index >= limit || stop.load(Ordering::Acquire)) {
-                heard.clear();
-                break;
-            }
+        for _ in 0..LONGEST_HEARD {
             let (token, other) = self.llama.pick_reading().map_err(failed)?;
             if self.llama.ends(token) {
                 break;
             }
             let piece = self.llama.piece(token);
-            if replay.is_none()
-                && self.writer.is_some()
+            if self.writer.is_some()
                 && let Some((id, gap)) = other
             {
                 candidates.consider(heard.len(), &piece, &self.llama.piece(id), gap);
@@ -1358,7 +1302,7 @@ impl Conversation {
             self.llama.clear(ffi::HEARING);
             (String::new(), None)
         } else {
-            self.transcribe(stop)?
+            self.transcribe()?
         };
         self.voiced = 0;
         let mut clarify = false;
@@ -1992,75 +1936,6 @@ fn speakable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_independent_support_for_the_same_word_needs_a_model_vote() {
-        assert!(corroborated("Use the large box.", "Use the LARGE box!"));
-        assert!(corroborated("No, use Rust.", "no use  rust"));
-        for second in [
-            "Use the first box.",
-            "Use the large bin.",
-            "Use the box.",
-            "",
-        ] {
-            assert!(!corroborated("Use the large box.", second));
-        }
-        assert!(!corroborated("Try X++.", "Try X."));
-        assert!(!corroborated("Version 1.2", "Version 12"));
-    }
-
-    #[test]
-    fn independent_readings_can_only_dispute_the_low_confidence_term() {
-        for (first, again, weak, expected) in [
-            (
-                "Wait, I want to use C.",
-                "wait I want to use C++",
-                "C",
-                "Wait, I want to use C++.",
-            ),
-            ("Try Rust here.", "Try Trust here", "Ru", "Try Trust here."),
-            (
-                "Which café opens?",
-                "Which cafés opens",
-                "café",
-                "Which cafés opens?",
-            ),
-            (
-                "Use a part here.",
-                "Use apart here",
-                "a part",
-                "Use apart here.",
-            ),
-            (
-                "Which tool works?",
-                "Which tool work",
-                "tool work",
-                "Which tool work?",
-            ),
-        ] {
-            let at = first.find(weak).unwrap() + weak.len();
-            assert_eq!(rechecked(first, again, &[at]).as_deref(), Some(expected));
-        }
-        for second in [
-            "Use this option",
-            "Use THIS option!",
-            "Choose this option",
-            "Use the other option",
-            "Use this",
-            "Use this other option",
-            "Use this option now",
-        ] {
-            assert_eq!(
-                rechecked("Use this option.", second, &[11]),
-                None,
-                "{second}"
-            );
-        }
-        assert_eq!(
-            rechecked("Use this option.", "Use this function.", &[2]),
-            None
-        );
-    }
 
     #[test]
     fn every_spoken_language_has_one_tag_and_one_name() {

@@ -1,6 +1,6 @@
-# Cargo dependency patches
+# Local copies of dependencies
 
-The root manifest applies these patches to the workspace. None of the local packages are published. Run `cargo audit --deny warnings` and `cargo tree --target all --locked` when updating dependencies. Cargo audit checks registry packages, so review changes to the local sources separately.
+The root manifest applies these patches to the workspace; `tinyasr` is a path dependency of `pr3-speech`. None of the local packages are published. Run `cargo audit --deny warnings` and `cargo tree --target all --locked` when updating dependencies. Cargo audit checks registry packages, so review changes to the local sources separately.
 
 ## GTK 3
 
@@ -21,3 +21,9 @@ These two compatibility packages contain only re-exports. New uses of unsupporte
 ## Snow
 
 The Snow manifest documents its curve25519-dalek dependency update. Remove that patch when the upstream release supports the required version.
+
+## tinyasr
+
+The speech pack's recognizer: the Rust source of [tinyasr](https://github.com/dkaraush/tinyasr) at commit `c2e03f26442ab2e4b9e14c3919a85eede2f86d84` (29 December 2026, Apache-2.0), unchanged. The release on crates.io is older and has another license. Only `Cargo.toml` is PR3's own: it leaves out the static library, so that no C interface is exported, and quiets lints. `rustfmt.toml` keeps `cargo fmt` off the source. The models are not here. `config/pr3.toml` pins them.
+
+To update, replace `src/` with the new commit's, change the commit in `Cargo.toml` and here, pin the matching model files, and run `cargo test -p pr3-speech --release --test pack -- --ignored`. Remove the copy once crates.io has a release under the Apache license that reads these model files.

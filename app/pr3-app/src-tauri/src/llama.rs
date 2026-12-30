@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pr3_core::{GenerationInfo, InferenceRequest, ProposedToolCall};
 use pr3_llamacpp::{ChatOutput, DeepWork, Engine, EngineConfig, EngineError, Progress};
 
-use crate::host::{Backend, Generation, Phase};
+use crate::host::{Backend, Generation, Phase, Room};
 use crate::shaping::{Mode, chat, shape};
 
 mod effort;
@@ -225,6 +225,7 @@ impl Backend for LlamaBackend {
         request: &InferenceRequest,
         on_token: &mut dyn FnMut(&str),
         on_progress: &mut dyn FnMut(Phase, u32, Option<u32>),
+        room: Option<Room>,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Generation, String> {
         use std::sync::atomic::Ordering;
@@ -238,6 +239,7 @@ impl Backend for LlamaBackend {
         if cancel.load(Ordering::Acquire) {
             return Err(crate::task::STOPPED.into());
         }
+        let deep = room.map_or(deep, |room| within(deep, room));
         let out = self.engine.answer_deep(
             &shaped.messages,
             &shaped.tools,
@@ -273,6 +275,20 @@ impl Backend for LlamaBackend {
         Box::new(move || {
             let _ = reading.wait();
         })
+    }
+}
+
+/// Deep work in the room an ability asks for, and never in more than the model was
+/// measured with. At least half the window stays for what the model reads.
+fn within(deep: DeepWork, room: Room) -> DeepWork {
+    let n_ctx = room.context.min(deep.n_ctx);
+    let max_thinking = room.thinking.min(n_ctx / 4);
+    DeepWork {
+        n_ctx,
+        max_new_tokens: room.answer.min(n_ctx / 4),
+        max_thinking,
+        max_step_thinking: max_thinking.min(deep.max_step_thinking),
+        ..deep
     }
 }
 
@@ -365,6 +381,166 @@ mod tests {
         tauri::async_runtime::block_on(host.settle(|_| {})).unwrap();
         let events = events.lock().unwrap().clone();
         (content.clone(), events)
+    }
+
+    #[test]
+    #[ignore = "needs the selected model in model/"]
+    #[allow(clippy::print_stderr)]
+    fn ordinary_messages_after_a_file_stay_in_the_chat() {
+        // A file, what is asked about it, and what only shares words with it.
+        const FILES: [(&str, &[&str], &[&str]); 5] = [
+            (
+                "Rental agreement\nThe tenant must write to the landlord before the end of the month.\nPlease leave a message at the office if there is a problem with the heating.\nThe deposit is 1,200 euros and is returned within thirty days.\nPets need approval. Good weather does not change the date of the garden work.\nQuiet hours last from 22:00 to 07:00. The tenant pays for water and electricity.",
+                &[
+                    "How much is the deposit?",
+                    "When do I get the deposit back?",
+                    "Can I keep pets?",
+                    "What are the quiet hours?",
+                    "Who pays for electricity?",
+                    "What do I do about a heating problem?",
+                    "By when must I write to the landlord?",
+                    "Is the deposit returned within a week?",
+                ],
+                &[
+                    "Write a birthday message for my sister",
+                    "What's a good name for a cat?",
+                    "How many days are there in a leap year?",
+                    "Translate good morning to Spanish",
+                    "Write a poem about the sea",
+                    "Is there life on Mars?",
+                    "What will the weather be like in spring?",
+                    "Thanks, that was a good answer!",
+                    "How does electricity work?",
+                    "Write a short story about a garden",
+                ],
+            ),
+            (
+                "Espresso machine manual\nFill the water tank up to the line and press the power button once.\nDescale the machine every three months. The red light means that the tank is empty.\nUse coffee beans with a medium roast. Clean the milk pipe after each use.\nThe warranty covers two years from the day of purchase, but not limescale.",
+                &[
+                    "How often should I descale it?",
+                    "What does the red light mean?",
+                    "How long is the warranty?",
+                    "Does the warranty cover limescale?",
+                    "Which beans should I use?",
+                    "How do I clean the milk pipe?",
+                ],
+                &[
+                    "What is the red planet called?",
+                    "How much water should I drink per day?",
+                    "Tell me a joke about coffee",
+                    "Who invented the light bulb?",
+                    "Give me ideas for a two day trip",
+                    "How do plants use light?",
+                    "What does the word serendipity mean?",
+                ],
+            ),
+            (
+                "Travel request 2031-118\nMs Lind travels to the conference in Porto from 4 to 8 May.\nThe flight leaves at 09:40 from terminal 2. The hotel costs 95 euros per night.\nMeals are paid up to 40 euros per day. Receipts must be handed in within two weeks.\nThe head of the department approved the request on 3 March.",
+                &[
+                    "What time does the flight leave?",
+                    "How much is the hotel per night?",
+                    "Who approved the request?",
+                    "By when do I have to hand in receipts?",
+                    "How much may I spend on meals?",
+                    "When is the conference?",
+                ],
+                &[
+                    "Why does a plane fly?",
+                    "What is the best time to plant tomatoes?",
+                    "Write a request for a day off tomorrow",
+                    "How many weeks does a year have?",
+                    "What happens on the third of March in Bulgaria?",
+                    "Suggest three meals for a cold day",
+                    "Is a hotel cheaper than a holiday flat?",
+                ],
+            ),
+            (
+                "Swimming club rules\nTraining takes place on Tuesday and Friday at 18:30. Children under ten need a parent at the pool.\nThe yearly fee is 140 euros, or 90 euros for students. Lockers cost 2 euros and the coin is returned.\nWear a cap in the water. Food and glass bottles are not allowed.\nTo leave the club, send a letter before the first of November. The trainer is Tomas Berg.",
+                &[
+                    "What days is training?",
+                    "Do students pay less?",
+                    "Is my child allowed to come without a parent?",
+                    "Can I bring food?",
+                    "How do I leave the club?",
+                    "Who is the trainer?",
+                    "Do I need a cap?",
+                    "What does a locker cost?",
+                ],
+                &[
+                    "Which food is rich in iron?",
+                    "How deep is the deepest water on earth?",
+                    "Write a letter to my grandmother",
+                    "Explain how a trainer differs from a teacher",
+                    "Give me a training plan for a marathon",
+                    "What do children learn in first grade?",
+                    "Is glass a liquid?",
+                    "What is a student loan?",
+                ],
+            ),
+            (
+                "Blood test report\nPatient: J. Moreau. Sample taken on 12 January at 08:15.\nIron 48, normal range 60 to 170. Vitamin D 31, normal range 30 to 100.\nCholesterol 182, normal range below 200. Glucose 91, normal range 70 to 99.\nThe doctor recommends iron tablets for eight weeks and a second test in March.",
+                &[
+                    "Is my iron normal?",
+                    "What was the cholesterol value?",
+                    "What does the doctor recommend?",
+                    "When was the sample taken?",
+                    "How long should I take the tablets?",
+                    "When is the second test?",
+                ],
+                &[
+                    "How is iron made into steel?",
+                    "Tell me a doctor joke",
+                    "What is the normal size of a football field?",
+                    "Test my knowledge of capitals",
+                    "Recommend a film for tonight",
+                    "How many weeks are left in this year?",
+                    "Is a tablet better than a laptop?",
+                ],
+            ),
+        ];
+        let path = std::env::var("PR3_TEST_MODEL").map_or_else(
+            |_| repo_models().join("Qwen3.5-4B-Q4_K_M.gguf"),
+            std::path::PathBuf::from,
+        );
+        let backend: Arc<dyn Backend> = Arc::new(test_backend(&path));
+        let (mut taken, mut missed) = (Vec::new(), Vec::new());
+        for (file, about, ordinary) in FILES {
+            let db = Arc::new(Mutex::new(
+                pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+            ));
+            db.lock()
+                .unwrap()
+                .import_document("file.txt", file)
+                .unwrap();
+            let tools = pr3_tool::documents::tools(db.clone());
+            let host = Host::new(Arc::clone(&backend), tools)
+                .unwrap()
+                .with_tasks(db, 30)
+                .unwrap();
+            let messages = (about.iter().map(|text| (true, text)))
+                .chain(ordinary.iter().map(|text| (false, text)));
+            for (expected, text) in messages {
+                let controls = crate::host::chat::ChatControls {
+                    document_ids: vec![1],
+                    ..Default::default()
+                };
+                let opening = host.send_chat("What is this file?".into(), controls, 0, |_| {});
+                tauri::async_runtime::block_on(opening).unwrap();
+                let (used, took) = tauri::async_runtime::block_on(host.goes_to_files(text));
+                let place = if used { "file" } else { "chat" };
+                eprintln!("{place} {:.1} s {text}", took.as_secs_f32());
+                match (expected, used) {
+                    (false, true) => taken.push(text),
+                    (true, false) => missed.push(text),
+                    _ => {}
+                }
+                host.new_topic().unwrap();
+            }
+        }
+        // Answering an ordinary message from a file is worse than asking for the file.
+        assert!(taken.is_empty(), "taken from the chat: {taken:?}");
+        let all: usize = FILES.iter().map(|(_, about, _)| about.len()).sum();
+        assert!(missed.len() * 8 <= all, "not looked up: {missed:?}");
     }
 
     fn tool_names(events: &[TurnEvent]) -> Vec<&str> {

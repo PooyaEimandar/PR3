@@ -1,5 +1,11 @@
 # Build once on main. A manual promotion publishes those signed bytes, even
 # if main has moved. PRs and manual builds without a run ID cannot deploy.
+# A pull request builds the phone apps, which nothing else compiles. The desktop
+# packages repeat what CI builds and tests there, so they wait for main; after a change
+# to the packaging itself, run this workflow by hand on the branch.
+# Only jobs that also run on pull requests keep a build cache. GitHub holds 10 GB and
+# drops what was used longest ago: with the desktop packages' caches in it, the iOS one
+# was lost, and pull requests waited for a full iOS build.
 name: CD
 run-name: ${{ inputs.nightly_run_id && format('Release nightly {0}', inputs.nightly_run_id) || github.event.head_commit.message || github.event.pull_request.title || 'Build packages' }}
 
@@ -177,9 +183,6 @@ jobs:
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           tool: tauri-cli@2.12.3
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: |
           out=app/pr3-app/src-tauri/gen/android/app/build/outputs/apk/universal
@@ -292,6 +295,7 @@ jobs:
     # under Privacy & Security. A Developer ID signature and notarization would drop
     # that step.
     needs: meta
+    if: github.event_name != 'pull_request'
     runs-on: macos-15
     env:
       PR3_VERSION: ${{ needs.meta.outputs.name }}
@@ -314,9 +318,6 @@ jobs:
           stable="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$stable" --profile minimal --component llvm-tools
           echo "RUSTUP_TOOLCHAIN=$stable" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The Apple Silicon Tauri CLI, as in the ios job.
       - name: Tauri CLI
         env:
@@ -355,6 +356,7 @@ jobs:
   windows:
     # x64, as an installer. Unsigned: Windows asks once before running it.
     needs: meta
+    if: github.event_name != 'pull_request'
     runs-on: windows-latest
     env:
       PR3_VERSION: ${{ needs.meta.outputs.name }}
@@ -386,9 +388,6 @@ jobs:
           stable="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$stable" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$stable" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tauri CLI
         shell: pwsh
         env:
@@ -429,6 +428,7 @@ jobs:
     # x64, as an AppImage and a .deb, built on the oldest Ubuntu the runners offer so
     # they also run on distributions as old as it. llama.cpp as on Windows.
     needs: meta
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-22.04
     env:
       PR3_VERSION: ${{ needs.meta.outputs.name }}
@@ -467,9 +467,6 @@ jobs:
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           tool: tauri-cli@2.12.3
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The packages' version is the Windows one, which also orders the .deb correctly.
       - name: Build
         working-directory: app/pr3-app
@@ -521,9 +518,6 @@ jobs:
           stable="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$stable" --profile minimal --target wasm32-unknown-unknown
           echo "RUSTUP_TOOLCHAIN=$stable" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: browser
       - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
         with:
           tool: wasm-bindgen-cli@0.2.129

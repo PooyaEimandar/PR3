@@ -8,7 +8,7 @@ export type Payload =
     | ({ kind: "analyze"; bytes: Uint8Array<ArrayBuffer> } & Question)
     | { kind: "revise"; bytes: Uint8Array<ArrayBuffer>; edits: Edit[] };
 export interface Results {
-    pdf: { pages: string[]; ocr_pages: number[] };
+    pdf: { pages: string[]; ocr_pages: number[]; notice: string | null };
     scan: Grid;
     save: Uint8Array;
     analyze: WorkbookAnswer & { prompt?: WorkbookPrompt };

@@ -47,21 +47,28 @@ export function renderLicences(panel: HTMLElement, target: "native" | "browser")
     panel.append(row);
   }
 
-  entry(target === "native" ? "PR3 and Qwen3-ASR speech pack" : "PR3", "Apache License 2.0", "apache-2.0.txt");
+  entry(target === "native" ? "PR3 and tinyasr speech pack" : "PR3", "Apache License 2.0", "apache-2.0.txt");
   if (target === "native") {
     entry("LFM3-Omni call model", "LFM Open License v1.0", "lfm-open-license.txt",
       "Liquid AI restricts commercial use by companies with annual revenue of US$10 million or more, including affiliates.");
+    entry("Silero VAD, in the speech pack", "MIT License", "silero-vad-license.txt");
   } else {
     entry("wllama", "MIT License", "inference/LICENCE");
   }
-  const credits = document.createElement("div");
-  credits.className = "item";
-  credits.textContent = "Ocrs models by Robert Knight";
-  for (const line of ["CC BY-SA 4.0 · Unmodified models", "https://huggingface.co/robertknight/ocrs", "https://creativecommons.org/licenses/by-sa/4.0/"]) {
-    const detail = document.createElement("p");
-    detail.className = "meta";
-    detail.textContent = line;
-    credits.append(detail);
+  function credit(name: string, ...lines: string[]): void {
+    const credits = document.createElement("div");
+    credits.className = "item";
+    credits.textContent = name;
+    for (const line of lines) {
+      const detail = document.createElement("p");
+      detail.className = "meta";
+      detail.textContent = line;
+      credits.append(detail);
+    }
+    panel.append(credits);
   }
-  panel.append(credits);
+  credit("Ocrs models by Robert Knight", "CC BY-SA 4.0 · Unmodified models", "https://huggingface.co/robertknight/ocrs", "https://creativecommons.org/licenses/by-sa/4.0/");
+  if (target === "native") {
+    credit("YODAS v3 by ESPnet, which tinyasr learned from", "CC BY 3.0", "https://huggingface.co/datasets/espnet/yodas3", "https://creativecommons.org/licenses/by/3.0/");
+  }
 }

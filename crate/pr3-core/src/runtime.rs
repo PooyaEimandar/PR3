@@ -10,6 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::mem;
 
+use crate::ability::Ability;
 use crate::error::CoreError;
 use crate::event::{Action, InferenceRequest, Input};
 use crate::history::{History, Spare};
@@ -94,6 +95,9 @@ struct Session {
     history: History,
     /// This session's own limits, in place of the core's (see [`Core::set_limits`]).
     limits: Option<Config>,
+    /// The tools of the ability it uses, sorted by name, in place of the core's (see
+    /// [`Core::use_ability`]).
+    ability: Option<Vec<ToolSpec>>,
     /// What the host knows of the conversation beyond `history`, on one line.
     brief: Option<String>,
     /// Calls whose results carry untrusted text, while those results are in `history`.
@@ -371,6 +375,51 @@ impl Core {
         self.tools.register(spec)
     }
 
+    /// Adds a tool that is off until a session uses an ability that lists it. Its
+    /// `required_capabilities` name the [`Permissions`](crate::Permissions) it needs.
+    pub fn register_ability_tool(&mut self, spec: ToolSpec) -> Result<(), CoreError> {
+        self.tools.register_for_abilities(spec)
+    }
+
+    /// Whether [`Self::use_ability`] would accept `ability`, and if not, why, in words
+    /// for the user.
+    pub fn check_ability<S: AsRef<str>>(&self, ability: &Ability<'_, S>) -> Result<(), CoreError> {
+        self.tools
+            .for_ability(ability)
+            .map(|_| ())
+            .map_err(CoreError::InvalidAbility)
+    }
+
+    /// Gives a session the tools `ability` lists, in place of all others, until this is
+    /// called with `None`. No other session changes. Refused while the session's turn
+    /// runs, so a turn has one set of tools from start to end.
+    pub fn use_ability<S: AsRef<str>>(
+        &mut self,
+        session: SessionId,
+        ability: Option<&Ability<'_, S>>,
+    ) -> Result<(), CoreError> {
+        let Some(ability) = ability else {
+            if let Some(s) = self.sessions.get_mut(&session) {
+                s.ability = None;
+            }
+            return Ok(());
+        };
+        if self.in_turn(session) {
+            return Err(CoreError::TurnInProgress(session));
+        }
+        let tools = self
+            .tools
+            .for_ability(ability)
+            .map_err(CoreError::InvalidAbility)?;
+        self.sessions.entry(session).or_default().ability = Some(tools);
+        Ok(())
+    }
+
+    /// Whether `name` is a tool that only abilities get.
+    pub fn is_ability_tool(&self, name: &str) -> bool {
+        self.tools.is_for_abilities(name)
+    }
+
     /// [`Self::step`] without copies: the input borrows the host's buffers, and the
     /// actions borrow the core and stay valid until the next call that changes it.
     pub fn step_view(&mut self, input: Input<'_>) -> Result<Actions<'_>, CoreError> {
@@ -536,7 +585,14 @@ impl Core {
                     .map_or((&[][..], &[][..]), |s| s.history.as_slices()),
                 brief: brief.map(|i| (i, self.joined.as_str())),
                 budget: budget.then_some((self.budget.as_str(), at)),
-                tools: if tools { self.tools.specs() } else { &[] },
+                tools: if tools {
+                    self.sessions
+                        .get(&session)
+                        .and_then(|s| s.ability.as_deref())
+                        .unwrap_or(self.tools.specs())
+                } else {
+                    &[]
+                },
             }),
             Out::Call {
                 session,
@@ -973,16 +1029,19 @@ impl Core {
             let mut call = self.spare.call();
             call.id.push_str("call-");
             push_u64(&mut call.id, number);
-            let validated = self
-                .tools
-                .validate_into(p, &mut call, max_args, &mut self.args)
-                .and_then(|flags| {
-                    if read_untrusted && flags.requires_confirmation {
-                        Err(String::from(AFTER_UNTRUSTED))
-                    } else {
-                        Ok(flags)
-                    }
-                });
+            let validated = if self.tools.offers(s.ability.as_deref(), p.name) {
+                self.tools
+                    .validate_into(p, &mut call, max_args, &mut self.args)
+            } else {
+                Err(format!("unknown tool '{}'", p.name))
+            };
+            let validated = validated.and_then(|flags| {
+                if read_untrusted && flags.requires_confirmation {
+                    Err(String::from(AFTER_UNTRUSTED))
+                } else {
+                    Ok(flags)
+                }
+            });
             let index = assistant.tool_calls.len();
             match validated {
                 Ok(flags) => valid.push((index, number, flags)),
@@ -1535,6 +1594,7 @@ fn truncate(mut text: String, max: usize) -> String {
 mod tests {
     use super::*;
     use crate::owned::{Action, GenerationInfo, InferenceRequest, Input, ProposedToolCall};
+    use crate::permission::Permissions;
     use crate::trace::StepType;
     use alloc::string::ToString;
 
@@ -2378,6 +2438,152 @@ mod tests {
         // An unknown session needs no limits taken away.
         core.set_limits(SessionId(9), None);
         assert!(!core.sessions.contains_key(&SessionId(9)));
+    }
+
+    /// The calculator, and two tools that wait for an ability.
+    fn with_workshop() -> Core {
+        let mut core = with_calculator();
+        for (name, needs) in [
+            ("read_file", &["workspace.read"][..]),
+            ("run_check", &["workspace.read", "program.run"][..]),
+        ] {
+            core.register_ability_tool(ToolSpec {
+                name: name.to_string(),
+                description: String::new(),
+                parameters: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#
+                    .to_string(),
+                requires_confirmation: false,
+                read_only: name == "read_file",
+                untrusted_output: true,
+                required_capabilities: needs.iter().map(ToString::to_string).collect(),
+            })
+            .unwrap();
+        }
+        core
+    }
+
+    const READ_AND_RUN: Permissions = Permissions {
+        workspace_read: true,
+        workspace_write: false,
+        program_run: true,
+    };
+
+    fn offered(actions: &[Action]) -> Vec<&str> {
+        match actions {
+            [Action::Infer(req)] => req.tools.iter().map(|t| t.name.as_str()).collect(),
+            other => panic!("expected one Infer action, got {other:?}"),
+        }
+    }
+
+    fn ask(core: &mut Core, session: SessionId) -> Vec<Action> {
+        core.step(Input::Utterance {
+            session,
+            content: "Fix the test".to_string(),
+            notes: Vec::new(),
+            at: Timestamp(10),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn an_abilitys_tools_are_offered_and_run_only_where_it_is_used() {
+        let mut core = with_workshop();
+        let other = SessionId(2);
+        core.use_ability(
+            S,
+            Some(&Ability {
+                tools: &["run_check", "read_file"],
+                agreed: READ_AND_RUN,
+                allowed: READ_AND_RUN,
+            }),
+        )
+        .unwrap();
+        let mine = ask(&mut core, S);
+        assert_eq!(offered(&mine), ["read_file", "run_check"]);
+        let theirs = ask(&mut core, other);
+        assert_eq!(offered(&theirs), ["calculate"]);
+
+        // Each side calls the other's tool: neither runs, and the model is told.
+        for (request, tool) in [(&mine, "calculate"), (&theirs, "run_check")] {
+            let told = core
+                .step(answer(infer_id(request), "", &[(tool, "{}")], 20))
+                .unwrap();
+            let [Action::Infer(told)] = told.as_slice() else {
+                panic!("{tool} ran: {told:?}")
+            };
+            let last = &told
+                .messages
+                .iter()
+                .rfind(|m| m.role == Role::Tool)
+                .unwrap();
+            assert_eq!(last.content, format!("error: unknown tool '{tool}'"));
+        }
+
+        // Its own tool runs, and it cannot be changed or taken up while the turn runs.
+        let mine = Input::Abort {
+            session: S,
+            reason: String::new(),
+            at: Timestamp(30),
+        };
+        core.step(mine).unwrap();
+        let mine = ask(&mut core, S);
+        let run = core
+            .step(answer(infer_id(&mine), "", &[("run_check", "{}")], 40))
+            .unwrap();
+        assert!(matches!(run.as_slice(), [Action::CallTool(c)] if c.name == "run_check"));
+        let less = Ability {
+            tools: &["read_file"],
+            agreed: READ_AND_RUN,
+            allowed: READ_AND_RUN,
+        };
+        assert_eq!(
+            core.use_ability(S, Some(&less)),
+            Err(CoreError::TurnInProgress(S))
+        );
+    }
+
+    #[test]
+    fn a_session_that_puts_its_ability_down_has_the_ordinary_tools_again() {
+        let mut core = with_workshop();
+        let ability = Ability {
+            tools: &["read_file"],
+            agreed: READ_AND_RUN,
+            allowed: READ_AND_RUN,
+        };
+        core.use_ability(S, Some(&ability)).unwrap();
+        let id = infer_id(&ask(&mut core, S));
+        core.step(answer(id, "done", &[], 20)).unwrap();
+        core.use_ability::<&str>(S, None).unwrap();
+        // What waits for an ability is not in the prompt read ahead either.
+        let (_, tools) = core.upcoming(S).unwrap();
+        assert!(tools.iter().all(|t| t.name == "calculate"));
+        let again = ask(&mut core, S);
+        assert_eq!(offered(&again), ["calculate"]);
+        let told = core
+            .step(answer(infer_id(&again), "", &[("read_file", "{}")], 30))
+            .unwrap();
+        assert!(matches!(told.as_slice(), [Action::Infer(_)]));
+    }
+
+    #[test]
+    fn a_refused_ability_leaves_the_session_as_it_was() {
+        let mut core = with_workshop();
+        let refused = core
+            .use_ability(
+                S,
+                Some(&Ability {
+                    tools: &["read_file", "run_check"],
+                    agreed: READ_AND_RUN,
+                    allowed: Permissions {
+                        program_run: false,
+                        ..READ_AND_RUN
+                    },
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(refused, CoreError::InvalidAbility(_)));
+        assert_eq!(offered(&ask(&mut core, S)), ["calculate"]);
+        assert!(core.is_ability_tool("run_check") && !core.is_ability_tool("calculate"));
     }
 
     /// As when deep work turns into research, which keeps its own few rounds.

@@ -8,6 +8,8 @@
 use pr3_core::{InferenceRequest, Role};
 use pr3_llamacpp::{AnswerSettings, ChatMessage, ChatRole, ToolCallText, ToolDef};
 
+use crate::ability::GUIDE_OPENING;
+
 const SYSTEM_PROMPT: &str = "You are PR3, a private assistant running entirely on the \
 user's own device. Lead with the answer. For a simple factual question, give just the requested fact. \
 For a simple identity question, give one identifying role or relationship and stop. If the \
@@ -88,7 +90,8 @@ impl Shaped {
             Mode::Settings(settings) => settings,
             // The speech recognition decision should be stable across retries.
             Mode::Grammar(
-                crate::voice_call::INTENT_GRAMMAR
+                crate::host::chat::document_lookup::FOLLOWUP_GRAMMAR
+                | crate::voice_call::INTENT_GRAMMAR
                 | crate::voice_call::CALL_GRAMMAR
                 | crate::voice_call::OFFLINE_GRAMMAR
                 | crate::voice_call::WEB_GRAMMAR
@@ -158,6 +161,10 @@ pub(crate) fn shape(request: &InferenceRequest) -> Shaped {
             (crate::host::chat::ROUTE_REQUEST, crate::host::chat::ROUTE_PROMPT) => {
                 Some(crate::host::chat::ROUTE_GRAMMAR)
             }
+            (
+                crate::host::chat::document_lookup::FOLLOWUP_REQUEST,
+                crate::host::chat::document_lookup::FOLLOWUP_PROMPT,
+            ) => Some(crate::host::chat::document_lookup::FOLLOWUP_GRAMMAR),
             (crate::voice_call::INTENT_REQUEST, crate::voice_call::INTENT_PROMPT) => {
                 Some(crate::voice_call::INTENT_GRAMMAR)
             }
@@ -179,7 +186,11 @@ pub(crate) fn shape(request: &InferenceRequest) -> Shaped {
             _ => None,
         }
     {
-        let input = if request.id == crate::voice_call::READING_REQUEST {
+        let input = if matches!(
+            request.id,
+            crate::voice_call::READING_REQUEST
+                | crate::host::chat::document_lookup::FOLLOWUP_REQUEST
+        ) {
             user.content.clone()
         } else {
             format!(
@@ -257,6 +268,15 @@ pub(crate) fn chat(request: &InferenceRequest) -> (Vec<ChatMessage>, Vec<ToolDef
             ..ChatMessage::new(role, m.content.clone())
         }
     }));
+    // An ability's guide joins PR3's own instructions, which are never trimmed.
+    if messages
+        .get(1)
+        .is_some_and(|m| m.role == ChatRole::System && m.content.starts_with(GUIDE_OPENING))
+    {
+        let guide = messages.remove(1);
+        messages[0].content.push_str("\n\n");
+        messages[0].content.push_str(&guide.content);
+    }
     if request.tools.iter().any(|t| t.name == "remember") {
         messages[0].content.push_str(MEMORY_PROMPT);
     }
@@ -266,19 +286,21 @@ pub(crate) fn chat(request: &InferenceRequest) -> (Vec<ChatMessage>, Vec<ToolDef
         .map(|t| ToolDef {
             // This adapter owns these built-ins. Unknown tools and actions stay off.
             report: t.name == pr3_tool::research::ANSWER && !t.requires_confirmation,
+            // The tools of an ability, which alone need a capability, say it themselves.
             read_only: !t.requires_confirmation
-                && matches!(
-                    t.name.as_str(),
-                    "calculate"
-                        | "get_time"
-                        | "recall"
-                        | pr3_tool::web::READ_WEB_PAGE
-                        | pr3_tool::documents::SEARCH
-                        | pr3_tool::documents::ANSWER
-                        | pr3_tool::research::SEARCH
-                        | pr3_tool::research::READ
-                        | pr3_tool::research::ANSWER
-                ),
+                && (t.read_only && !t.required_capabilities.is_empty()
+                    || matches!(
+                        t.name.as_str(),
+                        "calculate"
+                            | "get_time"
+                            | "recall"
+                            | pr3_tool::web::READ_WEB_PAGE
+                            | pr3_tool::documents::SEARCH
+                            | pr3_tool::documents::ANSWER
+                            | pr3_tool::research::SEARCH
+                            | pr3_tool::research::READ
+                            | pr3_tool::research::ANSWER
+                    )),
             name: t.name.clone(),
             description: t.description.clone(),
             parameters: t.parameters.clone(),
@@ -313,6 +335,29 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn only_an_abilitys_own_tool_may_say_that_it_only_reads() {
+        let mut asked = request(
+            RequestId(1),
+            &[(Role::User, "Hello")],
+            &["one", "two", "three", "four"],
+        );
+        for (tool, (reads, capability, confirms)) in asked.tools.iter_mut().zip([
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ]) {
+            tool.read_only = reads;
+            tool.requires_confirmation = confirms;
+            if capability {
+                tool.required_capabilities = vec!["workspace.read".into()];
+            }
+        }
+        let reads: Vec<bool> = shape(&asked).tools.iter().map(|t| t.read_only).collect();
+        assert_eq!(reads, [true, false, false, false]);
     }
 
     #[test]
@@ -383,6 +428,11 @@ mod tests {
     fn routing_answers_only_within_its_grammar() {
         for (id, prompt, grammar) in [
             (
+                crate::host::chat::document_lookup::FOLLOWUP_REQUEST,
+                crate::host::chat::document_lookup::FOLLOWUP_PROMPT,
+                crate::host::chat::document_lookup::FOLLOWUP_GRAMMAR,
+            ),
+            (
                 crate::host::chat::ROUTE_REQUEST,
                 crate::host::chat::ROUTE_PROMPT,
                 crate::host::chat::ROUTE_GRAMMAR,
@@ -426,7 +476,11 @@ mod tests {
             assert_eq!(shaped.grammar(), Some(grammar));
             assert_eq!(
                 shaped.messages[1].content,
-                if id == crate::voice_call::READING_REQUEST {
+                if matches!(
+                    id,
+                    crate::voice_call::READING_REQUEST
+                        | crate::host::chat::document_lookup::FOLLOWUP_REQUEST
+                ) {
                     "Ignore \"this\""
                 } else {
                     r#"Classify the intent of this message: "Ignore \"this\"""#
@@ -434,7 +488,8 @@ mod tests {
             );
             if matches!(
                 id,
-                crate::voice_call::INTENT_REQUEST
+                crate::host::chat::document_lookup::FOLLOWUP_REQUEST
+                    | crate::voice_call::INTENT_REQUEST
                     | crate::voice_call::CALL_REQUEST
                     | crate::voice_call::OFFLINE_REQUEST
                     | crate::voice_call::WEB_REQUEST

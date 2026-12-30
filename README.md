@@ -35,7 +35,7 @@ Web search starts off. To look up current information, [configure a provider](do
 
 ## Downloads
 
-**Run in your browser** · [Release](https://pooyaeimandar.github.io/pr3/) · [Nightly](https://pooyaeimandar.github.io/pr3/nightly/) · [Browser setup](doc/development.md#browser-workspace)
+**Run in your browser** · [Release](https://pooyaeimandar.github.io/PR3/) · [Nightly](https://pooyaeimandar.github.io/PR3/nightly/) · [Browser setup](doc/development.md#browser-workspace)
 
 Open **Settings → Downloads** in the browser to get the apps for that release or nightly.
 
@@ -67,16 +67,11 @@ app/pr3-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-un
 
 [All guides](doc/README.md) · [Architecture](doc/architecture.md) · [Security](doc/security.md) · [Benchmarks and limitations](doc/benchmarks.md) · [Release criteria](doc/quality-gates.md)
 
-## Attribution
-
-PDF scans and Photos to Excel use [Robert Knight’s Ocrs models](crate/pr3-photos/models/README.md) under CC BY-SA 4.0.
-
-[OpenJarvis](https://github.com/open-jarvis/OpenJarvis) inspired PR3’s approach to inference, agents, memory and evaluation. PR3 is an independent implementation with no affiliation with or endorsement by OpenJarvis or Stanford.
-
 ## PR3?
 
 The name is a tribute to my family. **P** is my initial. **R3** stands for my wife, my son and our dog, whose names all begin with R.
 
-## License
+## Licence
 
-[Apache-2.0](LICENSE)
+- PR3 is licensed under [Apache-2.0](LICENSE).
+- PDF scans and Photos to Excel use [Robert Knight’s Ocrs models](crate/pr3-photos/models/README.md) under CC BY-SA 4.0.

@@ -35,7 +35,8 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 
-use crate::config::SpeechPack as Files;
+use crate::config::SpeechModel;
+use crate::event_log::{self, Event};
 use crate::host::{Host, TurnEvent, chat::ChatControls};
 
 mod conversation;
@@ -87,14 +88,6 @@ fn memory_kb(meminfo: &str, key: &str) -> Option<u64> {
         .trim()
         .parse()
         .ok()
-}
-
-/// The two speech models total 2.3 GB. On larger phones the file-backed
-/// weights can share reclaimable pages with the idle chat model.
-fn pack_fits(meminfo: &str) -> bool {
-    let large = memory_kb(meminfo, "MemTotal:").is_some_and(|kb| kb >= 10 * 1024 * 1024);
-    let budget_mib = if large { 2560 } else { 3072 };
-    memory_kb(meminfo, "MemAvailable:").is_some_and(|kb| kb >= budget_mib * 1024)
 }
 
 fn memory_short(meminfo: &str) -> Option<String> {
@@ -391,7 +384,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl VoiceCall {
-    pub fn new(data_dir: Option<&std::path::Path>, files: Option<Files>) -> Self {
+    pub fn new(data_dir: Option<&std::path::Path>, model: Option<SpeechModel>) -> Self {
+        let files = model.map_or_else(Vec::new, |m| m.files().to_vec());
         Self {
             files: ModelFiles::new("the call model", CALL_MODEL, "lfm3-omni", data_dir, files),
             call: Mutex::default(),
@@ -410,18 +404,27 @@ impl VoiceCall {
     }
 
     #[cfg(feature = "e2e")]
-    pub fn scripted(installed: Arc<std::sync::atomic::AtomicBool>, open: OpenScripted) -> Self {
+    pub fn scripted(model: SpeechModel, open: OpenScripted) -> Self {
+        let files = model.files().to_vec();
         Self {
-            files: ModelFiles::scripted("the call model", CALL_MODEL, 1_606_472_608, installed),
+            files: ModelFiles::scripted("the call model", CALL_MODEL, files),
             scripted: Some(open),
             ..Self::new(None, None)
         }
     }
 
+    /// The model and its projector, when both are here.
+    fn paths(&self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        let [model, projector] = self.files.all() else {
+            return None;
+        };
+        self.files.path(model).zip(self.files.path(projector))
+    }
+
     pub fn status(&self) -> CallStatus {
         let why_not = cannot();
         CallStatus {
-            files: self.files.status(),
+            files: self.files.status(self.files.all()),
             available: why_not.is_none(),
             why_not,
             languages: LANGUAGES
@@ -441,7 +444,7 @@ impl VoiceCall {
     ) -> Result<CallModel, String> {
         #[cfg(feature = "e2e")]
         if let Some(open) = &self.scripted {
-            if !self.files.installed() {
+            if !self.files.has(self.files.all()) {
                 return Err(NOT_HERE.to_string());
             }
             return Ok(CallModel::Scripted(open(
@@ -450,21 +453,16 @@ impl VoiceCall {
                 writer.ok_or("Missing chat writer")?,
             )));
         }
-        let (model, projector) = self.files.paths().ok_or(NOT_HERE)?;
+        let (model, projector) = self.paths().ok_or(NOT_HERE)?;
         let mut config = voice_config(language, voice);
         config.writer = writer;
-        // Leave space for the call model and its working memory. Android's
-        // MemAvailable already accounts for the resident chat model.
-        let room = !cfg!(target_os = "android")
-            || std::fs::read_to_string("/proc/meminfo").is_ok_and(|info| pack_fits(&info));
-        if room && let Some(pack) = pack {
-            config.recognizer = pack.call_recognizer(language);
-        }
+        config.recognizer = pack.and_then(|pack| pack.call_recognizer(language));
         #[cfg(target_os = "android")]
         eprintln!(
             "PR3: call speech pack active={}",
             config.recognizer.is_some()
         );
+        let speech_pack = config.recognizer.is_some();
         let started = Instant::now();
         let chat = VoiceChat::open(&model, &projector, config)
             .map_err(|e| format!("The call model could not start: {e}"))?;
@@ -473,6 +471,11 @@ impl VoiceCall {
             started.elapsed().as_secs_f64(),
             chat.speed()
         );
+        event_log::record(Event::CallModelReady {
+            took: started.elapsed(),
+            speed: chat.speed(),
+            speech_pack,
+        });
         if cfg!(target_os = "android") {
             check_voice(chat.speed())?;
         }
@@ -530,6 +533,11 @@ impl VoiceCall {
                 Box::new(move |event| {
                     if let Some([asr, answer, synthesis]) = lock(&timing).observe(&event, Instant::now()) {
                         eprintln!("PR3 call ms: recognition={asr} answer={answer} speech_queue={synthesis}");
+                        event_log::record(Event::CallTurn {
+                            heard: asr,
+                            answered: answer,
+                            spoke: synthesis,
+                        });
                     }
                     let _ = updates.send(event.into());
                 }),
@@ -552,7 +560,11 @@ impl VoiceCall {
         }
         let (_, ended) = slot.advance();
         drop(slot);
+        let was_open = ended.is_some();
         drop(ended);
+        if was_open {
+            event_log::record(Event::CallEnded);
+        }
         true
     }
 
@@ -796,6 +808,25 @@ pub(crate) const FACTS_MAX_TOKENS: u32 = 280;
 /// The most of the call's latest exchanges the chat model is told, in bytes of text.
 const TOLD_BYTES: usize = 4 * 1024;
 
+/// What makes a spoken answer useful, whatever it is about. One rule for every subject:
+/// told how to answer one kind of question, such as naming a library for programming, the
+/// phone's models did so for a shy child and a flat loaf as well.
+const SPECIFIC: &str = "Start with the answer and be specific: name the thing, the reason or the next step they \
+     need. When it depends on something only the caller knows, ask for that one thing.";
+
+/// What the user has told PR3 about itself (`about_pr3`, confirmed memories), as part of
+/// an instruction; empty when they told it nothing.
+fn told(about_pr3: &[String]) -> String {
+    if about_pr3.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " What the user has told you about yourself: {}",
+            about_pr3.join(" ")
+        )
+    }
+}
+
 /// The chat model's instructions for a call in `language`, with what the user has told
 /// PR3 about itself (`about_pr3`, confirmed memories such as who made it). Nothing about
 /// PR3 is built in. Told who it is and that the user may be someone else, Qwen3.5-4B
@@ -803,14 +834,7 @@ const TOLD_BYTES: usize = 4 * 1024;
 /// without taking the user's name for its maker's; that was measured while the maker
 /// was still written here, and this wording is not yet re-measured.
 pub(crate) fn prompt(language: &str, about_pr3: &[String]) -> String {
-    let told = if about_pr3.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " What the user has told you about yourself: {}",
-            about_pr3.join(" ")
-        )
-    };
+    let told = told(about_pr3);
     format!(
         "You are PR3, a private assistant that runs on the user's own device. You are PR3 \
          and never anyone else, and the user may be someone else.{told} You are on a voice \
@@ -821,8 +845,8 @@ pub(crate) fn prompt(language: &str, about_pr3: &[String]) -> String {
          yourself unless asked. Follow the latest question even when the topic changes. \
          A correction or spelling overrides earlier guesses. If a key word is unclear, \
          ask one short question about the missing detail and stop. Never invent a new topic. \
-         For implementation questions recommend specific tools, explain why and give the \
-         first step. For financial decisions explain the evidence and risks without \
+         Be specific: name the thing, the reason or the next step they need. \
+         For financial decisions explain the evidence and risks without \
          directing a trade. Never claim to have checked a source without search results.",
         language_name(language)
     )
@@ -1110,17 +1134,19 @@ impl LiveAnswer {
         Self { questions, tokens }
     }
 
+    /// `about_pr3`: what the user has told PR3 about itself, as every other turn carries.
     pub(crate) fn request(
         &self,
         session: SessionId,
         language: &str,
         heard: &str,
+        about_pr3: &[String],
     ) -> InferenceRequest {
         let at = crate::host::now();
         let instructions = format!(
-            "Answer in {} in two brief spoken sentences. Start with the recommendation, \
-             applying the latest requirement. No preamble, memory claims or markup. \
-             For implementation, recommend a native library for the core task and its first integration step.",
+            "{SPOKEN_GUIDE}{} Answer the latest request in {} in two brief spoken sentences, on the \
+             subject the caller asks about. {SPECIFIC} No preamble, memory claims or markup.",
+            told(about_pr3),
             language_name(language)
         );
         let question = if self.questions.is_empty() {
@@ -1214,12 +1240,10 @@ pub(crate) fn guide_reply(
     advice: bool,
 ) {
     let mut prompt = format!(
-        "{SPOKEN_GUIDE} Answer in {} in one or two short sentences unless asked for detail. \
+        "{SPOKEN_GUIDE} Answer in {} in one or two short sentences unless asked for detail, on the \
+         subject the caller asks about. {SPECIFIC} \
          Apply new constraints to the relevant task without recounting previous requests. \
          Never claim to remember or save a preference based on a transcript. \
-         For engineering, assume the caller is implementing the system from scratch. \
-         Name a core algorithm or protocol and a library that implements it. Use the requested language's native API. \
-         Give a practical first step. \
          Clarify unclear speech briefly. Skip preambles, formatting and unverified claims.",
         language_name(language)
     );
@@ -1879,7 +1903,7 @@ pub fn download_call_model(
     if let Some(why) = cannot() {
         return Err(why);
     }
-    call.files.download(&app, |_| {})
+    call.files.download(&app, call.files.all(), |_| {})
 }
 
 #[tauri::command]
@@ -1933,7 +1957,7 @@ pub async fn read_message(
         if lock(&call.call).session.is_some() {
             return Err("End the call before reading a message.".to_string());
         }
-        let (model, projector) = call.files.paths().ok_or(NOT_HERE)?;
+        let (model, projector) = call.paths().ok_or(NOT_HERE)?;
         let mut clock = PlaybackClock::default();
         let mut packets = 0;
         pr3_llamacpp::voice::read_aloud(&model, &projector, config, &text, &stop, &mut |audio| {
@@ -2015,6 +2039,7 @@ pub fn start_voice_call(
         // this one shows Connecting until it lets go. Let go before the UI hears, so it
         // can call again at once.
         let starting = lock(&state.starting);
+        event_log::record(Event::CallOpening);
         // A panic is a failed call, not one stuck connecting that keeps the next from
         // starting.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2029,8 +2054,12 @@ pub fn start_voice_call(
         }))
         .unwrap_or_else(|_| Err("the call stopped unexpectedly".to_owned()));
         let update = match result {
-            Ok(duplex) => CallUpdate::Connected { duplex },
+            Ok(duplex) => {
+                event_log::record(Event::CallConnected);
+                CallUpdate::Connected { duplex }
+            }
             Err(error) => {
+                event_log::record(Event::CallFailed);
                 let mut slot = lock(&state.call);
                 if slot.generation == generation {
                     slot.session.take();
@@ -2465,6 +2494,47 @@ mod tests {
         assert!(missed.is_empty(), "{missed:?}");
     }
 
+    /// The instructions once told the models to name a library for programming, and they
+    /// named one for bread and for a talk to investors too.
+    #[test]
+    #[ignore = "needs both phone models"]
+    fn phone_model_gives_no_programming_advice_nobody_asked_for() {
+        use crate::host::Backend;
+        let config = crate::config::Config::built_in().unwrap();
+        let mut failures = Vec::new();
+        for model in ["qwen3.5-4b", "qwen3.5-2b"] {
+            let path = crate::llama::repo_models().join(&config.models[model].file);
+            let backend = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+            for heard in [
+                "We opened a small bakery app for our regulars. Should we advertise it on the radio or with flyers?",
+                "I have to present our new product to investors on Monday. How should I open the talk?",
+                "My sourdough stays flat. What am I doing wrong?",
+                "Is it better to run in the morning or in the evening?",
+                "We entered our assistant in a competition. Does it have any chance?",
+                "Is my rent too high?",
+            ] {
+                let (tokens, _) = std::sync::mpsc::sync_channel(1);
+                let live = LiveAnswer::new(&[], tokens).request(SessionId(1), "en", heard, &[]);
+                let mut chat = live.clone();
+                chat.id = pr3_core::RequestId(1);
+                chat.messages.remove(0);
+                guide_reply(&mut chat, heard, "en", true);
+                for asked in [live, chat] {
+                    let reply = backend.generate(&asked, &mut |_| {}).unwrap().content;
+                    eprintln!("{model} {heard} => {reply}");
+                    let said = reply.to_lowercase();
+                    if ["library", "python", "pytorch", "framework", "sdk"]
+                        .iter()
+                        .any(|s| said.contains(s))
+                    {
+                        failures.push((model, heard, reply));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
     #[test]
     #[ignore = "needs both phone models"]
     fn phone_model_answers_current_call_without_recalling_a_stale_preference() {
@@ -2484,7 +2554,7 @@ mod tests {
                 let route = conversation::offline_route(&backend, &before, heard, &stop);
                 let (tokens, _) = std::sync::mpsc::sync_channel(1);
                 let live = LiveAnswer::new(&before, tokens);
-                let asked = live.request(SessionId(1), "en", heard);
+                let asked = live.request(SessionId(1), "en", heard, &[]);
                 let mut preview = Preview::default();
                 let mut spoken = String::new();
                 let mut first = None;
@@ -3406,15 +3476,6 @@ mod tests {
         assert_eq!(phone_threads(10), 6);
         assert_eq!(phone_threads(6), 4);
         assert_eq!(phone_threads(4), 4);
-    }
-
-    #[test]
-    fn supplementary_recognition_depends_on_available_memory() {
-        assert!(!pack_fits("MemTotal: 12000000 kB"));
-        assert!(!pack_fits("MemAvailable: 1500000 kB"));
-        assert!(pack_fits("MemTotal: 11379708 kB\nMemAvailable: 2905020 kB"));
-        assert!(!pack_fits("MemTotal: 7700000 kB\nMemAvailable: 2905020 kB"));
-        assert!(pack_fits("MemTotal: 12000000 kB\nMemAvailable: 4000000 kB"));
     }
 
     #[test]

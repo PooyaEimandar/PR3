@@ -13,6 +13,15 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true, features = ["std"] }
+# The speech pack's recognizer (src/tiny.rs), from source in this repository; its models
+# are gzip files.
+tinyasr = { path = "../../vendor/tinyasr" }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+# Folders are named in the singular, so Cargo is told where the test is.
+[[test]]
+name = "pack"
+path = "test/pack.rs"
 
 # Builds the Swift half (swift/) on Apple platforms; the same version Tauri uses. Only a
 # Mac builds Swift, and Cargo matches this against the machine that builds, so Linux and

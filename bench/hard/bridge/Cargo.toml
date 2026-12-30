@@ -11,8 +11,18 @@ publish = false
 [lints]
 workspace = true
 
+[[bin]]
+name = "pr3-bench-hard"
+path = "src/main.rs"
+
+[[bin]]
+name = "pr3-bench-project"
+path = "src/project.rs"
+
 [dependencies]
 pr3-core = { workspace = true, features = ["std"] }
 pr3-llamacpp = { path = "../../../crate/pr3-llamacpp" }
+pr3-tool = { path = "../../../crate/pr3-tool" }
+pr3-workspace = { path = "../../../crate/pr3-workspace" }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
