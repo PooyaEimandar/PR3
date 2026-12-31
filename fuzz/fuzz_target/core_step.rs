@@ -7,6 +7,8 @@
 //! change in the middle of the turn, as deep work changes them. A tool that waits for an
 //! ability (docs RFC-004) runs only in a turn whose ability lists it, was agreed to all it
 //! needs and is still allowed all of it, and that turn runs no tool the ability leaves out.
+//! The host is asked for all that a turn waits for: once every action is answered, more
+//! come or the turn is over, and only then is its trace there.
 
 #![no_main]
 
@@ -298,8 +300,11 @@ fuzz_target!(|turn: Turn| {
                 next.extend(actions);
             }
             read |= reads;
+            let ended = !core.in_turn(session);
+            assert_eq!(core.finished_trace(session).is_some(), ended);
         }
         if next.is_empty() {
+            assert!(!core.in_turn(session), "the turn waits for what no action asked for");
             return;
         }
         pending = next;

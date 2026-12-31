@@ -106,6 +106,38 @@ fn photo_export(name: &str, rows: &[Row], width: usize) -> bool {
         && rows.get(1).is_some_and(|r| r.get(0).starts_with("Photo "))
 }
 
+fn populated(row: &Row, start: usize, end: usize) -> usize {
+    (start..end)
+        .filter(|&i| !row.get(i).trim().is_empty())
+        .count()
+}
+
+fn labels(row: &Row, start: usize, end: usize) -> bool {
+    (start..end).all(|i| {
+        let value = row.get(i).trim();
+        value.is_empty()
+            || (analysis::number(value).is_none()
+                && !value.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+// Titles above a table fill one cell each. They count only when a row of at
+// least two labels follows, so a one-column list keeps its rows. OCR can
+// capture a heading without any data. It still identifies that photo's layout.
+fn title_rows(rows: &[Row], start: usize, end: usize, photo: bool) -> usize {
+    let titles = rows
+        .iter()
+        .take_while(|r| {
+            populated(r, start, end) == 1
+                && (start..end).all(|i| analysis::number(r.get(i)).is_none())
+        })
+        .count();
+    let headed = rows.len() > titles + usize::from(!photo)
+        && populated(&rows[titles], start, end) >= 2
+        && labels(&rows[titles], start, end);
+    if headed { titles } else { 0 }
+}
+
 impl Sheet {
     fn formula(&self, row: u32, col: usize) -> Option<&str> {
         self.details
@@ -139,20 +171,33 @@ impl Sheet {
     fn exclude_footer(&mut self, photo: bool) {
         let start = usize::from(photo);
         let end = self.headers.len() - start;
-        if self.rows.len() > 1
-            && self.rows.last().is_some_and(|r| {
-                (self.subtotals.len() < 2 || !self.subtotals.contains_key(&r.number))
-                    && matches!(
-                        r.get(start).trim().to_ascii_lowercase().as_str(),
-                        "total" | "grand total" | "subtotal"
-                    )
-                    && (start + 1..end).any(|i| analysis::number(r.get(i)).is_some())
-            })
-            && let Some(footer) = self.rows.pop()
-        {
-            self.subtotals.remove(&footer.number);
-            self.notes
-                .push(format!("Excluded totals footer at row {}.", footer.number));
+        // Matching photos share a logical sheet, but each can end in a
+        // separate total. Inspect boundaries before removing any rows.
+        let mut footers = Vec::new();
+        for group in self.rows.chunk_by(|a, b| !photo || a.get(0) == b.get(0)) {
+            if group.len() > 1
+                && let Some(r) = group.last()
+                && (self.subtotals.len() < 2 || !self.subtotals.contains_key(&r.number))
+                && matches!(
+                    r.get(start).trim().to_ascii_lowercase().as_str(),
+                    "total" | "grand total" | "subtotal"
+                )
+                && (start + 1..end).any(|i| analysis::number(r.get(i)).is_some())
+            {
+                footers.push(r.number);
+            }
+        }
+        if !footers.is_empty() {
+            let mut footers = footers.into_iter().peekable();
+            self.rows.retain(|row| {
+                if footers.next_if_eq(&row.number).is_none() {
+                    return true;
+                }
+                self.subtotals.remove(&row.number);
+                self.notes
+                    .push(format!("Excluded totals footer at row {}.", row.number));
+                false
+            });
         }
     }
 
@@ -176,29 +221,13 @@ impl Sheet {
         }
         let start = usize::from(photo);
         let end = width - start;
-        let populated = |r: &Row| {
-            (start..end)
-                .filter(|&i| !r.get(i).trim().is_empty())
-                .count()
-        };
-        if !photo
-            && rows.len() >= 3
-            && populated(&rows[0]) == 1
-            && populated(&rows[1]) >= 2
-            && (0..end).all(|i| analysis::number(rows[1].get(i)).is_none())
-        {
-            notes.push(format!("Treated row {} as a title.", rows[0].number));
-            rows.remove(0);
+        let titles: Vec<_> = rows.drain(..title_rows(&rows, start, end, photo)).collect();
+        for title in &titles {
+            notes.push(format!("Treated row {} as a title.", title.number));
         }
-        let is_header = rows.first().is_some_and(|r| {
-            populated(r) > 0
-                && (start..end).all(|i| {
-                    let value = r.get(i).trim();
-                    value.is_empty()
-                        || (analysis::number(value).is_none()
-                            && !value.starts_with(|c: char| c.is_ascii_digit()))
-                })
-        });
+        let is_header = rows
+            .first()
+            .is_some_and(|r| populated(r, start, end) > 0 && labels(r, start, end));
         let header_row = rows.first().filter(|_| is_header).map(|r| r.number);
         if is_header {
             let first = rows.remove(0);
@@ -209,8 +238,32 @@ impl Sheet {
                 }
             }
             notes.push(format!("Headings from row {}.", first.number));
+            // Only remove a repeated header block at a photo boundary. Rows
+            // inside a table can legitimately have the same text as its title.
             if photo {
-                rows.retain(|r| !(start..end).all(|i| r.get(i) == first.get(i)));
+                let mut skip = Vec::new();
+                let mut index = 0;
+                for group in rows.chunk_by(|a, b| a.get(0) == b.get(0)) {
+                    let count = titles.len() + 1;
+                    if group[0].get(0) != first.get(0)
+                        && group.len() >= count
+                        && titles
+                            .iter()
+                            .chain([&first])
+                            .zip(group)
+                            .all(|(top, row)| (start..end).all(|i| row.get(i) == top.get(i)))
+                    {
+                        skip.push(index..index + count);
+                    }
+                    index += group.len();
+                }
+                let mut removed = skip.into_iter().flatten().peekable();
+                let mut index = 0;
+                rows.retain(|_| {
+                    let keep = removed.next_if_eq(&index).is_none();
+                    index += 1;
+                    keep
+                });
             }
         } else if width > 0 {
             notes.push("Using column letters. The first row is included in calculations.".into());

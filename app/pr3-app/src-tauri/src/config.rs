@@ -137,6 +137,10 @@ pub struct ModelChoice {
     /// For phones with less than `mobile_min_memory_gb` of memory.
     pub mobile_small: String,
     pub mobile_min_memory_gb: f64,
+    /// The languages the models understand, as the first subtags of BCP 47 tags; empty
+    /// when the configuration does not say.
+    #[serde(default)]
+    pub languages: Vec<String>,
 }
 
 /// The call model (docs Sec. 4.3): a speech model and its audio projector, both pinned
@@ -638,6 +642,16 @@ mod tests {
     fn built_in_config_is_valid_and_picks_per_device() {
         let config = Config::built_in().unwrap();
         assert_eq!(config.tasks.keep_days, 30);
+        // Every language of calls is one the chat models understand; not every one the
+        // speech pack hears is.
+        let understood = |tag: &str| {
+            let base = tag.split('-').next().unwrap();
+            config.model.languages.iter().any(|known| known == base)
+        };
+        for (tag, _) in pr3_llamacpp::voice::LANGUAGES {
+            assert!(understood(tag), "{tag}");
+        }
+        assert!(understood("ur") && !understood("ku") && !understood("fa"));
         assert_eq!(
             config
                 .model_for(Device::Desktop { memory: None })

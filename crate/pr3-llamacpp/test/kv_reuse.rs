@@ -206,6 +206,19 @@ fn conversation_stays_correct_while_reusing_the_cache() {
             engine.label()
         );
 
+        // Ended for something else, it keeps what it read, and the next goes on from there.
+        let mut longer = messages.clone();
+        longer.push(ChatMessage::new(
+            ChatRole::Assistant,
+            "The number is 42. ".repeat(80),
+        ));
+        let reading = engine.read_ahead(&longer, &[calculator()], "");
+        engine.end_reading();
+        let ended = reading.wait().expect("ends");
+        assert!(ended.read_tokens < ended.tokens, "{ended:?}");
+        let rest = read_ahead(&engine, &longer, "");
+        assert_eq!(rest.read_tokens, rest.tokens, "{rest:?}");
+
         // A new conversation that opens with a summary of an earlier one, as a follow-up
         // does: read before its question, however the question starts, which then reads
         // only the rest.
@@ -240,6 +253,123 @@ fn conversation_stays_correct_while_reusing_the_cache() {
                 engine.label()
             );
         }
+    }
+}
+
+/// The short steps a call takes before each answer: from the second time a step reads only
+/// its words, it decides as it would on its own, and the conversation goes on from where
+/// it was.
+#[test]
+#[ignore = "needs the models in model/"]
+fn steps_beside_a_conversation_leave_it_where_it_was() {
+    const COLOUR: &str = "Does the message name a colour? Answer yes or no.";
+    const NUMBER: &str = "Does the message contain a number? Answer yes or no.";
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model");
+    let gpu_layers = std::env::var("PR3_TEST_GPU_LAYERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(if cfg!(target_os = "macos") { 999 } else { 0 });
+    let settings = AnswerSettings {
+        temperature: Some(0.0),
+        ..AnswerSettings::default()
+    };
+    for path in MODELS[..3].iter().map(|file| dir.join(file)) {
+        if !path.is_file() {
+            continue;
+        }
+        let config = EngineConfig {
+            gpu_layers,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::load(&path, config).expect("model loads");
+        let label = engine.label();
+        let step = |about: &str, words: &str| {
+            let messages = [
+                ChatMessage::new(ChatRole::System, about),
+                ChatMessage::new(ChatRole::User, words),
+            ];
+            let started = Instant::now();
+            let out = engine
+                .step(
+                    &messages,
+                    Some("root ::= \"yes\" | \"no\"\n"),
+                    settings,
+                    &mut |_| true,
+                )
+                .expect("decides");
+            eprintln!(
+                "{label} step: {:.2?}, prompt {} tokens, {} reused: {}",
+                started.elapsed(),
+                out.prompt_tokens,
+                out.reused_tokens,
+                out.text
+            );
+            out
+        };
+        // What the model decides with nothing kept.
+        let alone = |about: &str, words: &str| {
+            let messages = [
+                ChatMessage::new(ChatRole::System, about),
+                ChatMessage::new(ChatRole::User, words),
+            ];
+            engine
+                .answer(
+                    &messages,
+                    &[],
+                    Some("root ::= \"yes\" | \"no\"\n"),
+                    settings,
+                    &mut |_| true,
+                )
+                .expect("decides")
+                .text
+        };
+        let asked = [
+            (COLOUR, "The door is green."),
+            (NUMBER, "The door is green."),
+            (COLOUR, "The bus was late today."),
+            (NUMBER, "There were 12 of them."),
+            (COLOUR, "I painted the wall blue."),
+        ];
+        let expected = asked.map(|(about, words)| alone(about, words));
+
+        let mut messages = vec![
+            ChatMessage::new(ChatRole::System, "You are PR3. Answer briefly."),
+            ChatMessage::new(ChatRole::User, "My name is Ada, and my cat is called Miso."),
+        ];
+        let first = engine
+            .chat_with_tools(&messages, &[], &mut |_| {})
+            .expect("generates");
+        messages.push(ChatMessage::new(ChatRole::Assistant, first.text));
+
+        for (at, ((about, words), answer)) in asked.into_iter().zip(expected).enumerate() {
+            let out = step(about, words);
+            assert_eq!(out.text, answer, "{label}: {words}");
+            // Each of the two instructions is read once.
+            assert_eq!(out.reused_tokens > 0, at >= 2, "{label}: {out:?}");
+        }
+
+        // The conversation, as if there had been no steps.
+        messages.push(ChatMessage::new(ChatRole::User, "What is my cat called?"));
+        let started = Instant::now();
+        let out = engine
+            .chat_with_tools(&messages, &[], &mut |_| {})
+            .expect("generates");
+        eprintln!(
+            "{label} goes on: {:.2?}, prompt {} tokens, {} reused",
+            started.elapsed(),
+            out.prompt_tokens,
+            out.reused_tokens
+        );
+        assert!(out.text.contains("Miso"), "{label}: {out:?}");
+        // The first question and all before it.
+        assert!(
+            out.reused_tokens + 16 > first.prompt_tokens,
+            "{label}: {out:?} after {} tokens",
+            first.prompt_tokens
+        );
+
+        engine.forget_steps();
+        assert_eq!(step(COLOUR, "The door is green.").reused_tokens, 0);
     }
 }
 

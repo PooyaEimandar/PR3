@@ -1189,13 +1189,24 @@ fn live_advice_uses_interrupted_question_and_skips_stale_task_context() {
         ) -> Result<Generation, String> {
             assert_eq!(req.id, crate::voice_call::REQUEST);
             assert!(req.tools.is_empty());
-            assert_eq!(req.messages.len(), 2);
-            // What the user told PR3 about itself comes along, as on every other turn.
-            assert!(req.messages[0].content.contains("PR3 was made by Ada."));
-            let question = &req.messages[1].content;
-            assert!(question.contains("Which material for the roof?"));
-            assert!(question.ends_with("It needs to be waterproof."));
-            assert!(!question.contains("straw") && !question.contains("cardboard"));
+            // The recalled fact reaches the model separately from its instructions.
+            assert_eq!(req.messages[0].role, Role::System);
+            assert!(!req.messages[0].content.contains("PR3 was made by Ada."));
+            assert_eq!(req.messages[1].role, Role::Context);
+            assert!(req.messages[1].content.contains("PR3 was made by Ada."));
+            // Then the call as it went, and nothing from the chat before it.
+            let told: Vec<_> = req.messages[2..]
+                .iter()
+                .map(|m| (m.role, m.content.as_str()))
+                .collect();
+            assert_eq!(
+                told,
+                [
+                    (Role::User, "Which material for the roof?"),
+                    (Role::Assistant, "Use cardboard."),
+                    (Role::User, "It needs to be waterproof."),
+                ]
+            );
             emit("Try ");
             emit("slate.");
             Ok(Generation {
@@ -1250,6 +1261,142 @@ fn live_advice_uses_interrupted_question_and_skips_stale_task_context() {
             .any(|a| matches!(a, Action::Reply {content, ..} if content == "Try slate."))
     );
     assert_eq!(chunks.into_iter().collect::<Vec<_>>(), ["Try ", "slate."]);
+}
+
+#[test]
+#[ignore = "needs the mobile GGUF in model/"]
+fn phone_model_distinguishes_recalled_facts_from_new_words() {
+    let config = crate::config::Config::built_in().unwrap();
+    let path = crate::llama::repo_models().join(&config.models[&config.model.mobile].file);
+    let mut failures = Vec::new();
+    for seed in [7, 19, 41] {
+        let model = Arc::new(crate::llama::LlamaBackend::load_seeded(&path, seed).unwrap());
+        for spoken in [false, true] {
+            for question in [
+                "Name three primary colours.",
+                "Name a good book about space.",
+                "What is my name?",
+                "My sister Mina loves tea.",
+            ] {
+                let store = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+                let memory: SharedMemory = store.clone();
+                crate::memory::add(&memory, "The user's name is ليلى.", now()).unwrap();
+                let host = crate::compose_host(model.clone(), Some(store), None, 30, None).unwrap();
+                let (reply, events) = chat(
+                    &host,
+                    question,
+                    ChatControls {
+                        spoken,
+                        ..Default::default()
+                    },
+                );
+                let called_remember = events.iter().any(
+                    |event| matches!(event, TurnEvent::Tool { name, .. } if name == "remember"),
+                );
+                let facts = memory.lock().unwrap().recent(10, now()).unwrap();
+                let ok = match question {
+                    "What is my name?" => {
+                        !called_remember && (reply.contains("ليلى") || reply.contains("Layla"))
+                    }
+                    "My sister Mina loves tea." => {
+                        facts.iter().any(|fact| fact.text.contains("Mina"))
+                    }
+                    _ => {
+                        !called_remember
+                            && !reply.contains("ليلى")
+                            && !reply.contains("Layla")
+                            && !reply.trim().is_empty()
+                    }
+                };
+                eprintln!(
+                    "seed={seed} spoken={spoken} ok={ok} remember={called_remember} {question} -> {reply:.110}"
+                );
+                if !ok {
+                    failures.push((seed, spoken, question));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+#[ignore = "needs the mobile GGUF in model/"]
+fn phone_model_does_not_replay_a_personal_answer_on_acknowledgment() {
+    let config = crate::config::Config::built_in().unwrap();
+    let path = crate::llama::repo_models().join(&config.models[&config.model.mobile].file);
+    let mut failures = Vec::new();
+    for (seed, acknowledgment) in [(7, "Okay."), (19, "Got it."), (41, "Understood.")] {
+        let model = Arc::new(crate::llama::LlamaBackend::load_seeded(&path, seed).unwrap());
+        let store = Arc::new(Mutex::new(SqliteMemory::open_in_memory().unwrap()));
+        let memory: SharedMemory = store.clone();
+        crate::memory::add(&memory, "The user's name is ليلى.", now()).unwrap();
+        let host = crate::compose_host(model, Some(store), None, 30, None).unwrap();
+        let spoken = ChatControls {
+            spoken: true,
+            ..Default::default()
+        };
+        let (answer, _) = chat(&host, "What is my name?", spoken.clone());
+        let (reply, events) = chat(&host, acknowledgment, spoken.clone());
+        let named = |s: &str| {
+            s.contains("ليلى")
+                || ["layla", "leila", "liya"]
+                    .iter()
+                    .any(|n| s.to_lowercase().contains(n))
+        };
+        let (again, _) = chat(&host, "What is my name?", spoken);
+        eprintln!("seed={seed} recall={answer} {acknowledgment} -> {reply} recall={again}");
+        if !named(&answer)
+            || !named(&again)
+            || named(&reply)
+            || reply.trim().is_empty()
+            || reply.contains("No action was recorded")
+            || events
+                .iter()
+                .any(|e| matches!(e, TurnEvent::Tool {name, ..} if name == "remember"))
+        {
+            failures.push(seed);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+#[ignore = "needs the mobile GGUF in model/"]
+fn phone_model_uses_saved_memory_over_an_earlier_spoken_guess() {
+    let config = crate::config::Config::built_in().unwrap();
+    let path = crate::llama::repo_models().join(&config.models[&config.model.mobile].file);
+    let model = crate::llama::LlamaBackend::load_seeded(&path, 7).unwrap();
+    let store = library();
+    let memory: SharedMemory = store.clone();
+    crate::memory::add(&memory, "The user's test notebook is purple.", now()).unwrap();
+    let host = crate::compose_host(Arc::new(model), Some(store), None, 30, None).unwrap();
+    {
+        let mut tasks = host.tasks().unwrap();
+        let (id, _) = tasks.begin("Name three primary colors.", now());
+        tasks.end(
+            id,
+            Ok("The three primary colours are red, blue, and yellow.".into()),
+            now(),
+        );
+        let (id, _) = tasks.begin("My color is my test notebook.", now());
+        tasks.end(
+            id,
+            Ok("Your test notebook is red, blue, and yellow.".into()),
+            now(),
+        );
+    }
+    let question = "Can you tell me the color of my test notebook?";
+    assert!(!pr3_tool::memory::found_notes(&memory, question, now()).is_empty());
+    let (answer, _) = chat(
+        &host,
+        question,
+        ChatControls {
+            spoken: true,
+            ..Default::default()
+        },
+    );
+    assert!(answer.to_lowercase().contains("purple"), "{answer}");
 }
 
 #[test]

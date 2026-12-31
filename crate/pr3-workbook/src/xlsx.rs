@@ -270,21 +270,33 @@ fn date_time(raw: &str, fmt: Format, epoch_1904: bool) -> Option<String> {
 fn photo_tables(name: String, mut rows: Vec<Row>, width: usize) -> Result<Vec<Sheet>> {
     let mut sources = BTreeSet::new();
     let mut split = false;
-    for row in rows.iter().skip(1) {
-        let source = row.get(0);
+    // Determine each heading block inside its own photo. Do not borrow
+    // rows from the next photo to interpret an incomplete first capture.
+    let mut first: Option<&[Row]> = None;
+    for group in rows[1..].chunk_by(|a, b| a.get(0) == b.get(0)) {
+        let source = group[0].get(0);
         if source.len() > 8
             || !source
                 .strip_prefix("Photo ")
                 .is_some_and(|n| n.parse::<u8>().is_ok_and(|num| (1..=12).contains(&num)))
-            || row.cells.len() > width
+            || group.iter().any(|r| r.cells.len() > width)
         {
             return Err(INVALID);
         }
-        if sources.insert(source) {
-            if sources.len() > 12 {
-                return Err(INVALID);
-            }
-            split |= (1..width - 1).any(|i| rows[1].get(i) != row.get(i));
+        if sources.insert(source) && sources.len() > 12 {
+            return Err(INVALID);
+        }
+        let titles = super::title_rows(group, 1, width - 1, true);
+        let top = &group[..=titles];
+        if let Some(expected) = first {
+            split |= top.len() != expected.len()
+                || !super::labels(&group[titles], 1, width - 1)
+                || top
+                    .iter()
+                    .zip(expected)
+                    .any(|(row, other)| (1..width - 1).any(|i| row.get(i) != other.get(i)));
+        } else {
+            first = Some(top);
         }
     }
     if !split {

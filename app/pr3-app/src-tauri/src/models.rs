@@ -682,6 +682,11 @@ impl Models {
         self.config.as_ref().map_err(Clone::clone)
     }
 
+    /// The languages the models understand; none when the configuration does not say.
+    pub fn languages(&self) -> &[String] {
+        self.config().map_or(&[], |config| &config.model.languages)
+    }
+
     fn entry(&self, id: &str) -> Result<&ModelEntry, String> {
         self.config()?
             .models

@@ -77,7 +77,7 @@ impl From<ShapedChat> for Chat {
                 .map(|m| ChatMessage {
                     role: match m.role {
                         Role::System => ChatRole::System,
-                        Role::User => ChatRole::User,
+                        Role::User | Role::Context => ChatRole::User,
                         Role::Assistant => ChatRole::Assistant,
                         Role::Tool => ChatRole::Tool,
                     },

@@ -44,6 +44,38 @@ function formatPassages(hits: Hit[]) {
     return hits.map((hit, i) => "[" + (i + 1) + "] " + hit.title + "\n" + hit.excerpt).join("\n\n");
 }
 
+// Check references before the reply enters either the conversation or its trace.
+// IDs are local to these passages. A generated link cannot replace the source URL.
+function checkedReply(content: string, hits: Hit[]): string {
+    let cited = false;
+    const invalid = () => Error("I couldn’t match the answer’s citations to the web sources. Check the passages above.");
+    for (const match of content.matchAll(/\[([^\[\]\n]*)(\]\(?)?/gu)) {
+        const group = match[1]!.trim();
+        if (match[2] !== "]") throw invalid();
+        if (!/\p{N}/u.test(group)) continue;
+        if (!/^[1-9]\d*(?:\s*,\s*[1-9]\d*)*$/u.test(group)
+            || group.split(",").some(id => Number(id) > hits.length)) throw invalid();
+        cited = true;
+    }
+    if (cited) return content;
+    // Recover an omitted citation only for a literal answer in the text
+    // actually sent to the model. Never assign a source to a paraphrase.
+    const quote = content.trim();
+    const sentences = typeof Intl.Segmenter === "function"
+        ? new Intl.Segmenter(undefined, { granularity: "sentence" }) : null;
+    const source = hits.findIndex(hit => {
+        if (hit.excerpt.trim() === quote) return true;
+        if (sentences) {
+            for (const { segment } of sentences.segment(hit.excerpt)) {
+                if (segment.trim() === quote) return true;
+            }
+        }
+        return false;
+    });
+    if (quote && source >= 0) return quote + " [" + (source + 1) + "]";
+    throw invalid();
+}
+
 /** Drive each correlated action through the core, including tool errors and cancellation. */
 export async function runTurn(core: BrowserCore, text: string, model: ChatModel | null, signal: AbortSignal,
     show: (action: View) => void, search: Search | null = null) {
@@ -67,29 +99,33 @@ export async function runTurn(core: BrowserCore, text: string, model: ChatModel 
                 let input: Input;
                 try {
                     if (searchError) throw Error(searchError);
-                    let routing;
+                    let routing: Awaited<ReturnType<ChatModel["routeSearch"]>> | undefined;
                     if (routePending && model) {
                         routePending = false;
                         routing = /^research online:\s*\S/i.test(text)
                             ? { search: true, info: { model: "Research online", engine: "command", prompt_tokens: 0, completion_tokens: 0 } }
                             : await model.routeSearch(text, signal);
-                        authorizedSearch = routing.search;
+                        // Even valid JSON at the token limit is not a completed decision.
+                        authorizedSearch = routing.search && !routing.info.truncated;
                     }
                     // Ordinary inference cannot send chat history to search. Only
                     // the current message's local routing decision can issue this call.
                     action.tools = searched ? [] : action.tools.filter(tool => tool.name !== "search_web");
-                    const answer = routing?.search
+                    const answer = routing && authorizedSearch
                         ? { content: "", tool_calls: [{ name: "search_web", arguments: "{}" }], info: routing.info }
                         : model ? await model.infer(action, signal, evidence) : demoResponse(action);
-                    if (routing && !routing.search) {
+                    if (routing && !authorizedSearch) {
                         answer.info.prompt_tokens += routing.info.prompt_tokens;
                         answer.info.completion_tokens += routing.info.completion_tokens;
                     }
                     if (evidence) {
                         show({ type: "sources", hits: evidence.hits });
+                        if (answer.tool_calls.length || answer.info.truncated) {
+                            throw Error("The model did not return a complete source-based answer.");
+                        }
+                        answer.content = checkedReply(answer.content, evidence.hits);
                         evidence = undefined;
                     }
-                    if (searched && answer.tool_calls.length) throw Error("The model did not return a source-based answer.");
                     truncated = !!answer.info.truncated && !answer.tool_calls.length;
                     input = { type: "model_output", request: action.id, ...answer };
                 } catch (error) {

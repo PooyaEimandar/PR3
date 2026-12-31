@@ -414,7 +414,6 @@ impl Turn<'_> {
                 }
                 Action::Reply { content, .. } => return Ok(Ok(content)),
                 Action::Failed { reason, .. } => return Ok(Err(reason)),
-                Action::Trace(_) => continue,
             };
             match core.step(input) {
                 Ok(actions) => queue.extend(actions),
@@ -544,7 +543,7 @@ impl Turn<'_> {
             .iter()
             .rev()
             .find(|m| m.role == Role::User)
-            .map(|m| excerpt(m.conversational_text(), 1024))
+            .map(|m| excerpt(&m.content, 1024))
             .unwrap_or_default();
         let result = self.engine.answer(
             &[
@@ -591,7 +590,7 @@ fn chat_messages(system: &str, request: &InferenceRequest) -> Vec<ChatMessage> {
     messages.extend(request.messages.iter().map(|m| {
         let role = match m.role {
             Role::System => ChatRole::System,
-            Role::User => ChatRole::User,
+            Role::User | Role::Context => ChatRole::User,
             Role::Assistant => ChatRole::Assistant,
             Role::Tool => ChatRole::Tool,
         };

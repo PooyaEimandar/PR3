@@ -183,6 +183,152 @@ fn unrelated_photo_tables_do_not_mix_values() {
     assert_eq!(book[0].rows.len(), 2);
 }
 
+/// The price list from a printed page: a title above the headings, one row twice.
+fn price_list(photo: u16, above: &[&str]) -> Vec<Row> {
+    let table = [
+        ["Item", "Units", "Price", "Cost"],
+        ["Coffee", "12", "24.50", "294.00"],
+        ["Tea", "20", "11.75", "235.00"],
+        ["Sugar", "35", "4.20", "147.00"],
+        ["Milk", "48", "6.90", "331.20"],
+        ["Tea", "20", "11.75", "235.00"],
+        ["Water", "60", "2.15", "129.00"],
+    ];
+    above
+        .iter()
+        .map(|&title| [title, "", "", ""])
+        .chain(table)
+        .map(|cells| Row {
+            photo,
+            cells: cells.map(String::from).to_vec(),
+        })
+        .collect()
+}
+
+#[test]
+fn photo_titles_above_the_headings_do_not_hide_the_columns() {
+    for above in [
+        &[][..],
+        &["Price list"],
+        &["Price list", "December"],
+        &["Price list", "30.12.2026"],
+    ] {
+        for numbers in [false, true] {
+            let file = workbook(&price_list(1, above), numbers).unwrap();
+            let book = read(&file).unwrap();
+            let headers = ["Source", "Item", "Units", "Price", "Cost", "Review"];
+            assert_eq!(book[0].headers, headers, "{above:?}");
+            let total = analyze(&book, "Total Cost", None, None).unwrap();
+            assert!(total.summary.starts_with("1371.2 "), "{}", total.summary);
+            assert!(total.summary.contains("6 of 6 rows"), "{}", total.summary);
+            let same = analyze(&book, "Find duplicate rows", None, None).unwrap();
+            assert_eq!(same.rows.len(), 2);
+            for (i, _) in above.iter().enumerate() {
+                let note = format!("Treated row {} as a title.", i + 2);
+                assert!(book[0].notes.contains(&note), "{:?}", book[0].notes);
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_photo_headings_do_not_remove_matching_data() {
+    let mut rows = price_list(1, &["Stock"]);
+    rows.push(rows[0].clone());
+    rows.push(rows[1].clone());
+    rows.extend(price_list(2, &["Stock"]));
+    let book = read(&workbook(&rows, true).unwrap()).unwrap();
+    assert_eq!(book[0].rows.len(), 14);
+    assert_eq!(book[0].rows[6].get(1), "Stock");
+    assert_eq!(book[0].rows[7].get(1), "Item");
+}
+
+#[test]
+fn a_single_numeric_value_above_text_is_data() {
+    let rows = price_list(1, &["250"]);
+    let book = read(&workbook(&rows, true).unwrap()).unwrap();
+    assert_eq!(book[0].rows[0].get(1), "250");
+}
+
+#[test]
+fn an_incomplete_capture_cannot_relabel_another_photos_data() {
+    for numbers in [true, false] {
+        let mut first = price_list(1, &["Shop", "December"]);
+        first.truncate(3);
+        let mut second = price_list(2, &["Shop", "December"]);
+        second[2].cells[3] = "Stock".into();
+        for rows in [
+            [first.clone(), second.clone()].concat(),
+            [second.clone(), first.clone()].concat(),
+        ] {
+            let book = read(&workbook(&rows, numbers).unwrap()).unwrap();
+            assert_eq!(book.len(), 2);
+            let stock = analyze(&book, "Sum Stock", Some("Photo 2"), None).unwrap();
+            assert!(stock.summary.starts_with("1371.2 "), "{stock:?}");
+            assert!(
+                book.iter()
+                    .find(|s| s.name == "Photo 1")
+                    .unwrap()
+                    .rows
+                    .is_empty()
+            );
+        }
+        first.extend(price_list(2, &["Shop", "December"]));
+        let book = read(&workbook(&first, numbers).unwrap()).unwrap();
+        assert_eq!(book.len(), 1);
+        assert_eq!(book[0].rows.len(), 6);
+    }
+}
+
+#[test]
+fn matching_photos_exclude_each_footer_and_keep_physical_row_numbers() {
+    let row = |photo, item: &str, cost: &str| Row {
+        photo,
+        cells: vec![item.into(), cost.into()],
+    };
+    let rows = [
+        row(1, "Item", "Cost"),
+        row(1, "Hat", "10"),
+        row(1, "Total", "10"),
+        row(2, "Item", "Cost"),
+        row(2, "Lamp", "20"),
+        row(2, "Grand Total", "20"),
+    ];
+    for numbers in [true, false] {
+        let book = read(&workbook(&rows, numbers).unwrap()).unwrap();
+        assert_eq!(book.len(), 1);
+        assert_eq!(
+            book[0].rows.iter().map(|r| r.number).collect::<Vec<_>>(),
+            [3, 6]
+        );
+        for question in ["Sum Cost", "Total Cost"] {
+            let answer = analyze(&book, question, None, None).unwrap();
+            assert!(answer.summary.starts_with("30 "), "{answer:?}");
+        }
+    }
+}
+
+#[test]
+fn photos_with_one_title_join_only_when_their_headings_agree() {
+    let mut rows = price_list(1, &["Price list"]);
+    rows.extend(price_list(2, &["Price list"]));
+    let book = read(&workbook(&rows, true).unwrap()).unwrap();
+    assert_eq!(book.len(), 1);
+    assert_eq!(book[0].rows.len(), 12);
+    let total = analyze(&book, "Total Cost", None, None).unwrap();
+    assert!(total.summary.starts_with("2742.4 "), "{}", total.summary);
+
+    // The same title over other columns: a stock count is not a cost.
+    rows[9].cells[3] = "Stock".into();
+    let book = read(&workbook(&rows, true).unwrap()).unwrap();
+    assert_eq!(book.len(), 2);
+    let ask = |question, sheet| analyze(&book, question, Some(sheet), None).unwrap();
+    let total = ask("Total Cost", "Photo 1");
+    assert!(total.summary.starts_with("1371.2 "), "{}", total.summary);
+    let stock = ask("Total Stock", "Photo 2");
+    assert!(stock.summary.starts_with("1371.2 "), "{}", stock.summary);
+}
+
 fn package(sheet: &str) -> Vec<u8> {
     styled(sheet, "<styleSheet/>")
 }

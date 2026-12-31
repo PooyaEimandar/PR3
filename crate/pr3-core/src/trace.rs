@@ -128,9 +128,9 @@ fn finish_reason(calls: (usize, usize), truncated: bool) -> &'static str {
 }
 
 /// A turn's trace as the core records it: typed steps over one text buffer, kept from
-/// turn to turn so a steady-state turn allocates nothing. It writes exactly the JSON a
+/// turn to turn so it allocates nothing in a steady-state turn. It writes exactly the JSON a
 /// [`Trace`] writes, and [`TraceView::to_owned`] builds the [`Trace`] itself on request.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct TraceBuilder {
     text: String,
     trace_id: Span,
@@ -210,6 +210,16 @@ impl TraceBuilder {
 
     fn str(&self, span: Span) -> &str {
         self.text.get(span.start..span.end).unwrap_or("")
+    }
+
+    /// Whether no turn has begun in it yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// The reply or the reason for the failure, once [`Self::finish`] ended the trace.
+    pub(crate) fn result(&self) -> &str {
+        self.str(self.result)
     }
 
     fn push(&mut self, since: Timestamp, at: Timestamp, kind: Kind) {
@@ -335,7 +345,7 @@ pub(crate) const OVER_LIMIT: &str = "(calls over the limit)";
 /// A finished turn's trace, lent by the core with the session's history, which holds its
 /// tool calls and results. It serializes to exactly the JSON of the [`Trace`] that
 /// [`Self::to_owned`] builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct TraceView<'c> {
     pub(crate) trace: &'c TraceBuilder,
     pub(crate) history: &'c History,
@@ -347,7 +357,7 @@ impl<'c> TraceView<'c> {
     }
 
     pub fn result(&self) -> &'c str {
-        self.s(self.trace.result)
+        self.trace.result()
     }
 
     pub fn outcome(&self) -> Outcome {

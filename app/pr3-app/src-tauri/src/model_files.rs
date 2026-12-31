@@ -1,4 +1,4 @@
-//! Speech files downloaded only when the user asks in Settings, under Voice: PR3's speech
+//! Speech files downloaded only when the user asks in Settings, under Language & Voice: PR3's speech
 //! pack (`speech_pack`), of which a device has only the files its languages need, and its
 //! call model (`voice_call`), a model and its audio projector. Like a model, each file
 //! comes from its pinned repository and revision, is kept only if its size and SHA-256

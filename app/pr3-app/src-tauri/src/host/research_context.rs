@@ -40,7 +40,7 @@ impl Host {
         query: &str,
         spoken_lookup: bool,
     ) -> Result<Option<ProposedToolCall>, HostError> {
-        let Some(last_user) = request.messages.iter().rposition(|m| m.role == Role::User) else {
+        let Some(last_user) = request.latest_turn_start() else {
             return Ok(None);
         };
         // Earlier reports/tool transcripts are not evidence for a new answer. Keep
@@ -103,6 +103,7 @@ impl Host {
         // The protected report continuation repeats only the current question,
         // rather than doubling all remembered details and research scope notes.
         if let Some(user) = request.messages.first_mut()
+            && user.role == Role::User
             && let Some(context) = user
                 .content
                 .strip_suffix(query)
@@ -528,7 +529,7 @@ impl Host {
         let fallback = request
             .messages
             .first()
-            .filter(|m| m.role == Role::User && m.content != query)
+            .filter(|m| matches!(m.role, Role::User | Role::Context) && m.content != query)
             .map(|m| m.content.as_str())
             .unwrap_or_default();
         let (bytes, limit) = if brief { (650, 2) } else { (1200, 4) };

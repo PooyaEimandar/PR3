@@ -336,6 +336,34 @@ impl Engine {
         )
     }
 
+    /// Answers a short step beside the conversation, such as what kind of question was
+    /// just asked: `messages` are instructions that come back and the words they are
+    /// about, without tools. The engine keeps where the instructions end, so the next such
+    /// step reads only its words, and goes on with the conversation after it without
+    /// reading that again. [`Engine::forget_steps`] frees what this takes.
+    pub fn step(
+        &self,
+        messages: &[ChatMessage],
+        grammar: Option<&str>,
+        settings: AnswerSettings,
+        on_text: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<ChatOutput, EngineError> {
+        self.answer_once(
+            messages,
+            &[],
+            grammar,
+            AnswerMode::Step(settings),
+            on_text,
+            &mut |_| {},
+        )
+    }
+
+    /// Frees what [`Engine::step`] keeps, once the engine has answered what was asked
+    /// before. Returns at once.
+    pub fn forget_steps(&self) {
+        self.tell(Job::ForgetSteps);
+    }
+
     /// Allow a bounded reasoning block for this conversational generation only.
     /// Tool results always take the normal guarded path. A model without a
     /// template-controlled reasoning block uses its ordinary chat settings.
@@ -425,11 +453,22 @@ impl Engine {
     /// Ends deep work: the engine goes back to its own window and frees the memory of the
     /// larger one, once it has answered what was asked before. Returns at once.
     pub fn rest(&self) {
+        self.tell(Job::Rest);
+    }
+
+    /// Ends a reading ahead ([`Engine::read_ahead`]) after the few dozen tokens it is at,
+    /// keeping what it read, for something else that needs the processor. Returns at once.
+    pub fn end_reading(&self) {
+        self.tell(Job::EndReading);
+    }
+
+    /// Queues a job without a conversation or an answer.
+    fn tell(&self, job: Job) {
         if let Some(requests) = &self.requests {
             let _ = requests.send(Request {
                 messages: Vec::new(),
                 tools: Vec::new(),
-                job: Job::Rest,
+                job,
             });
         }
     }

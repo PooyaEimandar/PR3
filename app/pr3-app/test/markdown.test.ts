@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 // The few DOM calls markdown.ts makes, recorded as a tree that prints compactly.
-type Made = { tag: string; className: string; textContent: string; start?: number; children: (Made | { text: string })[] };
+type Made = { tag: string; className: string; dir?: string; textContent: string; start?: number; children: (Made | { text: string })[] };
 class Element implements Made {
   tag: string;
   className = '';
   textContent = '';
   start?: number;
+  dir?: string;
+  style: { listStyleType?: string } = {};
   children: (Made | { text: string })[] = [];
   constructor(tag: string) { this.tag = tag; }
   append(...nodes: (Made | { text: string })[]): void { this.children.push(...nodes); }
@@ -43,6 +45,26 @@ test('the subset renders and everything else stays text', () => {
   assert.equal(shown('<script>alert(1)</script>'), '<p><script>alert(1)</script></p>');
   assert.equal(shown('*unclosed [link'), '<p>*unclosed [link</p>');
   assert.equal(shown('**a __b__ *c* d**'), '<p><strong>a <strong>b</strong> <em>c</em> d</strong></p>');
+});
+
+test('Arabic text is drawn with Arabic numerals, outside code', () => {
+  assert.equal(shown('فيها **7** إمارات و`x = 7`.'), '<p>فيها <strong>٧</strong> إمارات و<code>x = 7</code>.</p>');
+  const list = (markdown('1. أبوظبي\n2. دبي 2') as unknown as Element).children[0] as Element;
+  assert.equal(list.style.listStyleType, 'arabic-indic');
+  assert.equal(printed(list), '<ol><li>أبوظبي</li><li>دبي ٢</li></ol>');
+  assert.equal(plain('فيها **7** إمارات'), 'فيها 7 إمارات');
+});
+
+test('every block runs in the direction of its words', () => {
+  const directions = (text: string) => (markdown(text) as unknown as Element).children.map((block) => (block as Element).dir);
+  assert.deepEqual(directions('## Heading\n\nWords.\n\n- one\n\n> said'), ['auto', 'auto', 'auto', 'auto']);
+  // Also when the first letters are a name's.
+  assert.deepEqual(
+    directions('## PR3 والمدن\n\nPR3 يعمل على هاتفك.\n\n1. Abu Dhabi\n2. دبي\n\n> قال ذلك.'),
+    ['rtl', 'rtl', 'rtl', 'rtl'],
+  );
+  // English words quoted in an Arabic answer keep their own direction, and code has none.
+  assert.deepEqual(directions('هذه هي الجملة التي طلبتها مني اليوم:\n\nIt works.\n\n```\nx = 7\n```'), ['rtl', 'auto', undefined]);
 });
 
 test('plain() leaves the words to speak', () => {

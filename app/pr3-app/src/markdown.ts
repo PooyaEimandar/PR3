@@ -3,7 +3,10 @@
 // HTML: it builds elements for a small subset - paragraphs, headings, lists, quotes,
 // rules, code, bold, italic and strikethrough - and sets their text, so anything else,
 // raw HTML included, stays text. A link shows its words and where it goes, as text, never
-// as something to tap; an image is its words.
+// as something to tap; an image is its words. Arabic text gets Arabic numerals, outside
+// code, and every block the direction of its words.
+
+import { directionOf, numeralsOf, withNumerals } from "./numerals.ts";
 
 type List = { indent: number; ordered: boolean; list: HTMLOListElement | HTMLUListElement };
 
@@ -23,11 +26,13 @@ export function markdown(text: string): DocumentFragment {
   let paragraph: string[] = [];
   let quote: string[] = [];
   let lists: List[] = [];
+  const zero = numeralsOf(text);
 
   const withBreaks = (into: HTMLElement, from: string[]) => {
+    into.dir = directionOf(from.join(" "), zero !== null);
     from.forEach((line, i) => {
       if (i) into.append(node("br"));
-      inline(line, into);
+      inline(line, into, zero);
     });
   };
   const end = () => {
@@ -81,7 +86,7 @@ export function markdown(text: string): DocumentFragment {
         for (const value of headings) {
           const th = node("th");
           th.scope = "col";
-          inline(value.trim(), th);
+          inline(value.trim(), th, zero);
           head.append(th);
         }
         const body = table.createTBody();
@@ -91,9 +96,10 @@ export function markdown(text: string): DocumentFragment {
           if (values.length !== headings.length) break;
           i++;
           const row = body.insertRow();
-          for (const value of values) inline(value.trim(), row.insertCell());
+          for (const value of values) inline(value.trim(), row.insertCell(), zero);
         }
         const scroll = node("div", undefined, "answer-table");
+        scroll.dir = zero === null ? "auto" : "rtl";
         scroll.append(table);
         block(scroll);
         continue;
@@ -102,7 +108,8 @@ export function markdown(text: string): DocumentFragment {
     const heading = headingWords(line);
     if (heading !== null) {
       const h = node("p", undefined, "heading");
-      inline(heading, h);
+      h.dir = directionOf(heading, zero !== null);
+      inline(heading, h, zero);
       block(h);
       continue;
     }
@@ -110,7 +117,7 @@ export function markdown(text: string): DocumentFragment {
     if (item) {
       end();
       const number = item[3];
-      lists = addItem(out, lists, (item[1] ?? "").length, number === undefined ? null : Number(number), item[4] ?? "");
+      lists = addItem(out, lists, (item[1] ?? "").length, number === undefined ? null : Number(number), item[4] ?? "", zero);
       continue;
     }
     const quoted = /^\s{0,3}>\s?(.*)$/.exec(line);
@@ -124,7 +131,7 @@ export function markdown(text: string): DocumentFragment {
     const last = lists[lists.length - 1]?.list.lastElementChild;
     if (last && /^\s/.test(line) && !paragraph.length) {
       last.append(node("br"));
-      inline(line.trim(), last);
+      inline(line.trim(), last, zero);
       continue;
     }
     if (quote.length) end();
@@ -158,7 +165,7 @@ function headingWords(line: string): string | null {
 
 /** Adds a list item at `indent`, nesting it under the item before when it is indented
  * further; returns the lists still open. `start` is an ordered item's number. */
-function addItem(out: DocumentFragment, open: List[], indent: number, start: number | null, text: string): List[] {
+function addItem(out: DocumentFragment, open: List[], indent: number, start: number | null, text: string, zero: number | null): List[] {
   const lists = open.filter((l) => l.indent <= indent);
   const ordered = start !== null;
   let top = lists[lists.length - 1];
@@ -169,12 +176,15 @@ function addItem(out: DocumentFragment, open: List[], indent: number, start: num
   if (!top || top.indent < indent) {
     const list = ordered ? node("ol") : node("ul");
     if (list instanceof HTMLOListElement && start !== null && start !== 1) list.start = start;
+    // For the whole list, as its markers stand on one side.
+    list.dir = zero === null ? "auto" : "rtl";
+    if (ordered && zero !== null) list.style.listStyleType = zero === 0x0660 ? "arabic-indic" : "persian";
     (top?.list.lastElementChild ?? out).append(list);
     top = { indent, ordered, list };
     lists.push(top);
   }
   const li = node("li");
-  inline(text, li);
+  inline(text, li, zero);
   top.list.append(li);
   return lists;
 }
@@ -195,25 +205,25 @@ const MAX_NESTING = 8;
 
 /** Appends `text` to `into`, with code, emphasis and links; marks without a partner stay
  * text. */
-function inline(text: string, into: Node, depth = 0): void {
+function inline(text: string, into: Node, zero: number | null, depth = 0): void {
   if (depth >= MAX_NESTING) {
-    into.appendChild(document.createTextNode(text));
+    into.appendChild(document.createTextNode(withNumerals(text, zero)));
     return;
   }
   const ends = new Ends(text);
   let from = 0;
   let i = 0;
   while (i < text.length) {
-    const found = span(text, i, ends, depth);
+    const found = span(text, i, ends, zero, depth);
     if (!found) {
       i++;
       continue;
     }
-    if (i > from) into.appendChild(document.createTextNode(text.slice(from, i)));
+    if (i > from) into.appendChild(document.createTextNode(withNumerals(text.slice(from, i), zero)));
     into.appendChild(found.made);
     i = from = found.end;
   }
-  if (from < text.length) into.appendChild(document.createTextNode(text.slice(from)));
+  if (from < text.length) into.appendChild(document.createTextNode(withNumerals(text.slice(from), zero)));
 }
 
 /** For each position in `text`, the first at or after it where `at` holds, or -1. */
@@ -268,7 +278,7 @@ class Ends {
 }
 
 /** The span that starts at `i`, if one does. */
-function span(text: string, i: number, ends: Ends, depth: number): { made: Node; end: number } | null {
+function span(text: string, i: number, ends: Ends, zero: number | null, depth: number): { made: Node; end: number } | null {
   const c = text[i];
   if (c === "`") {
     const close = text.indexOf("`", i + 1);
@@ -284,7 +294,7 @@ function span(text: string, i: number, ends: Ends, depth: number): { made: Node;
     const words = text.slice(open + 1, close);
     const to = text.slice(close + 2, stop);
     const shown = c === "!" || words === to ? words : `${words} (${to})`;
-    return { made: document.createTextNode(shown), end: stop + 1 };
+    return { made: document.createTextNode(withNumerals(shown, zero)), end: stop + 1 };
   }
   for (const [mark, tag] of MARKS) {
     if (!text.startsWith(mark, i)) continue;
@@ -298,7 +308,7 @@ function span(text: string, i: number, ends: Ends, depth: number): { made: Node;
     const close = ends.closer(mark, start);
     if (close === -1) continue;
     const made = node(tag);
-    inline(text.slice(start, close), made, depth + 1);
+    inline(text.slice(start, close), made, zero, depth + 1);
     return { made, end: close + mark.length };
   }
   return null;

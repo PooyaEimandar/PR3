@@ -7,6 +7,7 @@ import { photosToExcel, photoQueue, photoCommand, isPhoto, type Grid } from "./p
 import { announcer } from "./announce.ts";
 import { documentQuotes, researchAnswer, researchReplyText, showRecordedResult } from "./research-answer.ts";
 import { markdown, plain, withoutResultLines } from "./markdown.ts";
+import { shownNumerals, showWords } from "./numerals.ts";
 import { parseCanvasApp } from "./canvas-app.ts";
 import { renderToolVisual } from "./tool-visual.ts";
 import { turnStop } from "./turn-stop.ts";
@@ -17,7 +18,7 @@ import { speechQueue } from "./speech-queue.ts";
 import { localSpeech, messageActions } from "./message-actions.ts";
 import { readAloud } from "./read-aloud.ts";
 import { type CallOutput, changeCallOutput, sentencesOf, voiceNote } from "./call.ts";
-import { type VoiceLanguage, base, byLanguage, callLanguageFor, hasLanguage, nextLanguage, parseLanguages } from "./language.ts";
+import { base, byLanguage, callLanguage, callLanguageChoices, callLanguageFor, hasLanguage, nameOf, nextLanguage, parseLanguages } from "./language.ts";
 
 const { invoke, Channel } = window.__TAURI__.core;
 
@@ -156,11 +157,18 @@ type Action =
 function show(kind: string, text: string): HTMLDivElement {
   const el = document.createElement("div");
   el.className = `msg ${kind}`;
-  el.textContent = text;
+  showWords(el, text);
   if (!kind.includes("pending")) timed(el);
   addToLog(el);
   if (kind === "error") announce(text);
   return el;
+}
+
+/** What the user said, as a bubble. */
+function userWords(text: string): HTMLDivElement {
+  const bubble = el("div", undefined, "msg user");
+  showWords(bubble, text);
+  return bubble;
 }
 
 function showWorking(bubble: HTMLElement, text = "Working…"): void {
@@ -190,6 +198,8 @@ function timed<T extends HTMLElement>(node: T, at = Date.now(), responseMs?: num
   const time = el("time", new Date(at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }), "at");
   time.dateTime = new Date(at).toISOString();
   const footer = el("div", undefined, "message-meta");
+  // English, also under Arabic words.
+  footer.dir = "ltr";
   if (node.classList.contains("assistant")) replies.add(node, footer, spoken);
   if (responseMs !== undefined) footer.append(responseTime(responseMs));
   footer.append(time);
@@ -869,7 +879,7 @@ async function answerTaskWords(text: string): Promise<boolean> {
   if (!answer) return false;
   const responseMs = performance.now() - start;
   if (!tasksSection.hidden) showTasks(false);
-  const said = timed(el("div", text, "msg user"));
+  const said = timed(userWords(text));
   const titles = (cards: TaskCard[]) => cards.map((c) => c.title).join("; ");
   switch (answer.type) {
     case "finished": {
@@ -1420,9 +1430,10 @@ function renderVoiceStatus(): void {
   speakToggle.setAttribute("aria-pressed", String(canSpeak && speakReplies));
   speakToggle.title = !canSpeak ? "Spoken replies unavailable" : speakReplies ? "Disable voice" : "Enable voice";
   const listening = listeningLanguage();
-  const pack = listening && packCanHear(listening) ? " Install the speech pack to listen." : "";
-  voiceUnavailable.textContent = speech.listen ? "" : (speech.why_not || "PR3 cannot listen here.") + pack;
-  voiceUnavailable.hidden = speech.listen;
+  // The speech pack would help: the note under the default language says so.
+  const pack = listening !== null && packCanHear(listening);
+  voiceUnavailable.textContent = speech.listen || pack ? "" : speech.why_not || "PR3 cannot listen here.";
+  voiceUnavailable.hidden = !voiceUnavailable.textContent;
 }
 
 speakToggle.addEventListener("click", () => {
@@ -1432,14 +1443,15 @@ speakToggle.addEventListener("click", () => {
   if (!speakReplies) replies.stopAutomatic();
 });
 
-// The user's languages (Settings, Voice): PR3 listens in one of those that are on at a
-// time, picked here or with the switch beside the microphone, and says each reply with
-// a voice for the language it is written in.
+// The user's languages (Settings, Language & Voice). One of them is the default: PR3
+// listens in it and holds calls in it. It is picked here, with the switch beside the
+// microphone or during a call. Each reply is said with a voice for the language it is
+// written in.
 const languageField = find("#voice-language", HTMLLabelElement);
 const languageSelect = find("select", HTMLSelectElement, languageField);
 const languagesSection = find("#voice-languages", HTMLElement);
-const languageList = find("#voice-language-list", HTMLDivElement);
-const languageAdd = find("#voice-language-add", HTMLSelectElement);
+const languageNote = find("#voice-language-note", HTMLParagraphElement);
+const languageChoices = find("#voice-language-choices", HTMLDivElement);
 const languageSwitch = find("#voice-language-switch", HTMLButtonElement);
 
 // The languages this device hears and speaks (speech.rs's SpeechLanguages).
@@ -1454,23 +1466,33 @@ interface SpeechLanguages {
   voices: string[];
   /** Heard by PR3's speech pack, whose files for them are here. */
   pack: string[];
+  /** The languages the chat models understand; empty when that is not known. */
+  understood: string[];
+  /** What the device calls them, where the web view may not know. */
+  names: Record<string, string>;
 }
 
 let deviceLanguages: SpeechLanguages | null = null;
-let myLanguages: VoiceLanguage[] = parseLanguages(recall("pr3.voiceLanguages"));
+let myLanguages: string[] = parseLanguages(recall("pr3.voiceLanguages"));
 
 const languageName = ((): ((tag: string) => string) => {
   try {
     const names = new Intl.DisplayNames([navigator.language], { type: "language" });
-    return (tag) => names.of(tag) || tag;
+    return (tag) => nameOf(tag, (code) => names.of(code), deviceLanguages?.names ?? {});
   } catch {
     return (tag) => tag;
   }
 })();
 
-// The language PR3 listens in now: the user's pick, else the system's as recognized.
+// The default language, which PR3 listens in now: the user's pick, else the system's as recognized.
 function listeningLanguage(): string | null {
   return speech.chosen ?? speech.locale;
+}
+
+// Whether the chat models understand `tag`; so it is taken when that is not known.
+function isUnderstood(tag: string): boolean {
+  const understood = deviceLanguages?.understood ?? [];
+  return understood.length === 0 || hasLanguage(understood, tag);
 }
 
 // Which of `tag` this device hears and speaks, and whether only PR3's speech pack hears
@@ -1495,18 +1517,33 @@ function packCanHear(tag: string): boolean {
   return !!packStatus?.offered && hasLanguage(packStatus.languages, tag) && !supportOf(tag).hears;
 }
 
-// The languages that are on and that PR3 can listen in here, in the user's order.
-function hearingLanguages(): string[] {
-  return myLanguages.filter((l) => l.on && supportOf(l.tag).hears).map((l) => l.tag);
+// The same for calls, which hear some languages with the pack even where the device does.
+function callsLackPack(tag: string): boolean {
+  return !!packStatus?.offered && hasLanguage(packStatus.calls, tag) && !hasLanguage(packStatus.hears, tag);
 }
 
-// The languages that are on and that have a voice here.
+// Whether all that Settings downloads for `tag` is here.
+function isReady(tag: string): boolean {
+  return packStatus !== null && !packCanHear(tag) && !callsLackPack(tag);
+}
+
+// The user's languages that PR3 can listen in here, in their order.
+function hearingLanguages(): string[] {
+  return myLanguages.filter((tag) => supportOf(tag).hears);
+}
+
+// The languages calls speak, once the call model is here.
+function callTags(): string[] {
+  return hasCallVoice() ? callStatus!.languages.map((l) => l.tag) : [];
+}
+
+// The user's languages that have a voice here.
 function speakingLanguages(): string[] {
-  return myLanguages.filter((l) => l.on && supportOf(l.tag).speaks).map((l) => l.tag);
+  return myLanguages.filter((tag) => supportOf(tag).speaks);
 }
 
 function saveLanguages(): void {
-  remember("pr3.voiceLanguages", JSON.stringify(myLanguages));
+  remember("pr3.voiceLanguages", JSON.stringify(myLanguages.map((tag) => ({ tag }))));
 }
 
 async function setUpLanguages(problem?: string): Promise<void> {
@@ -1515,72 +1552,90 @@ async function setUpLanguages(problem?: string): Promise<void> {
   } catch {
     deviceLanguages = null;
   }
-  // The first time, the user's languages start with the one in use.
-  const current = listeningLanguage() ?? navigator.language;
-  if (myLanguages.length === 0 && current) {
-    myLanguages = [{ tag: current, on: true }];
+  // One that PR3 no longer offers leaves the user's languages. The first time, they start
+  // with the one in use.
+  const kept = myLanguages.filter(isUnderstood);
+  if (kept.length === 0) {
+    kept.push([listeningLanguage(), navigator.language].find((tag) => tag && isUnderstood(tag)) ?? "en-US");
+  }
+  if (kept.join() !== myLanguages.join()) {
+    myLanguages = kept;
     saveLanguages();
   }
   await refreshSpeechPack(problem);
-  renderLanguages();
-}
-
-function supportText(tag: string): string {
-  const { hears, speaks, pack } = supportOf(tag);
-  if (hears && speaks) return pack ? "Listen with speech pack · Speak" : "Listen & speak";
-  if (hears) return pack ? "Listen with speech pack only" : "Listen only";
-  const status = speaks ? "Speak only" : "Unavailable";
-  return packCanHear(tag) ? status + " · Install the speech pack to listen" : status;
+  const listening = listeningLanguage();
+  if (listening && !isUnderstood(listening)) await listenIn(hearingLanguages()[0] ?? kept[0]!);
+  else renderLanguages();
 }
 
 function renderLanguages(): void {
-  if (!speech.listen && !speech.speak) return;
+  if (!speech.listen && !speech.speak && !callStatus?.available) return;
   const listening = listeningLanguage();
-  const rows = myLanguages.map((language) => {
-    const name = languageName(language.tag);
-    const row = el("div", undefined, `item${language.tag === listening ? " active" : ""}`);
-    const toggle = el("label", undefined, "toggle");
-    const box = el("input");
-    box.type = "checkbox";
-    box.checked = language.on;
-    box.setAttribute("aria-label", `${name} on`);
-    box.addEventListener("change", () => {
-      language.on = box.checked;
-      saveLanguages();
-      void languagesChanged();
-    });
-    toggle.append(box, el("span", name, "name"));
-    const notes = [supportText(language.tag)];
-    if (language.tag === listening) notes.push("Selected");
-    const remove = makeButton("Remove", () => {
-      myLanguages = myLanguages.filter((l) => l !== language);
-      saveLanguages();
-      void languagesChanged();
-    }, "secondary small");
-    remove.setAttribute("aria-label", `Remove ${name}`);
-    row.append(toggle, el("p", notes.join(" · "), "meta"), remove);
-    return row;
-  });
-  languageList.replaceChildren(...rows);
-
-  // Languages to add: what this device hears or speaks, and what the speech pack hears.
-  const kept = new Set(myLanguages.map((l) => l.tag));
-  const device = [...(deviceLanguages?.installed ?? []), ...(deviceLanguages?.available ?? []), ...(deviceLanguages?.voices ?? [])];
-  const offered = [...new Set([...device, ...(packStatus?.languages ?? []).filter((tag) => !hasLanguage(device, tag))])]
-    .filter((tag) => !kept.has(tag))
-    .map((tag) => new Option(languageName(tag), tag))
-    .sort((a, b) => a.text.localeCompare(b.text));
-  languageAdd.replaceChildren(new Option("Choose a language…", ""), ...offered);
-  languageAdd.value = "";
+  renderLanguageChoices();
   languagesSection.hidden = false;
 
-  // The language PR3 listens in, among those on that it can hear.
-  const hearing = hearingLanguages();
-  const choices = listening && !hearing.includes(listening) ? [listening, ...hearing] : hearing;
+  const choices = listening && !myLanguages.includes(listening) ? [listening, ...myLanguages] : myLanguages;
   languageSelect.replaceChildren(...choices.map((tag) => new Option(languageName(tag), tag)));
   languageSelect.value = listening ?? "";
   languageField.hidden = choices.length === 0;
+  // What the default language lacks here.
+  const lacks: string[] = [];
+  if (listening && packCanHear(listening)) lacks.push(`Download the speech pack below so PR3 can hear ${languageName(listening)}.`);
+  if (listening && hasCallVoice() && !callLanguage(callTags(), listening)) {
+    lacks.push(`Calls do not speak ${languageName(listening)} yet, so they use ${callLanguageName(callChoice().language)}.`);
+  }
+  languageNote.textContent = lacks.join(" ");
+  languageNote.hidden = lacks.length === 0;
   renderLanguageSwitch();
+  // A language came or went, or its files did.
+  if (voiceCall) renderCallLanguage(voiceCall);
+}
+
+// The languages to add or remove, each with its own button: the user's, and of what this
+// device hears or speaks and what the speech pack hears, those the models understand; none
+// more while that is not known. The rows stay while they are of the same languages, so the focus and the place in the list
+// do too.
+function renderLanguageChoices(): void {
+  const mine = new Set(myLanguages);
+  const device = [...(deviceLanguages?.installed ?? []), ...(deviceLanguages?.available ?? []), ...(deviceLanguages?.voices ?? [])];
+  const known = [...myLanguages, ...device];
+  const others = deviceLanguages
+    ? [...device, ...(packStatus?.languages ?? []).filter((tag) => !hasLanguage(known, tag))].filter(isUnderstood)
+    : [];
+  const offered = [...new Set([...mine, ...others])]
+    .map((tag) => ({ tag, name: languageName(tag) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const rows = [...languageChoices.children] as HTMLElement[];
+  if (rows.length !== offered.length || rows.some((row, i) => row.dataset.tag !== offered[i]!.tag)) {
+    languageChoices.replaceChildren(...offered.map(({ tag, name }) => {
+      const row = el("div", undefined, "language-choice");
+      row.dataset.tag = tag;
+      row.append(el("span", name, "name"), makeButton("", () => changeLanguage(tag), "small"));
+      return row;
+    }));
+  }
+  offered.forEach(({ tag, name }, i) => {
+    const button = find("button", HTMLButtonElement, languageChoices.children[i] as HTMLElement);
+    const action = mine.has(tag) ? "Remove" : "Add";
+    button.textContent = action;
+    button.setAttribute("aria-label", `${action} ${name}`);
+    button.classList.toggle("secondary", mine.has(tag));
+    // One is always the default.
+    button.disabled = mine.has(tag) && mine.size === 1;
+  });
+}
+
+// Adds `tag` to the user's languages, or removes it when it is one of them.
+function changeLanguage(tag: string): void {
+  if (myLanguages.includes(tag)) {
+    myLanguages = myLanguages.filter((other) => other !== tag);
+    saveLanguages();
+    void languagesChanged();
+  } else {
+    myLanguages.push(tag);
+    saveLanguages();
+    void refreshSpeechPack().then(renderLanguages);
+  }
 }
 
 // The switch beside the microphone: shown with two or more languages to listen in.
@@ -1592,22 +1647,22 @@ function renderLanguageSwitch(): void {
   languageSwitch.textContent = listening ? base(listening).toUpperCase() : "";
   const next = nextLanguage(hearing, listening);
   languageSwitch.setAttribute("aria-label", `Listening in ${listening ? languageName(listening) : "the system language"}; switch to ${next ? languageName(next) : "another"}`);
-  languageSwitch.title = "Switch the language PR3 listens in";
+  languageSwitch.title = "Switch the default language";
 }
 
-// After a language is turned on or off, added or removed: when PR3 was listening in one
-// that is now off, it listens in the next one on.
+// After a language is removed: when it was the default, the next one takes its place.
 async function languagesChanged(): Promise<void> {
   await refreshSpeechPack();
   const listening = listeningLanguage();
-  const hearing = hearingLanguages();
-  if (listening && !hearing.includes(listening) && hearing.length > 0) {
-    await listenIn(hearing[0]!);
+  const next = hearingLanguages()[0] ?? myLanguages[0];
+  if (listening && !myLanguages.includes(listening) && next) {
+    await listenIn(next);
   } else {
     renderLanguages();
   }
 }
 
+// Makes `tag` the default language.
 async function listenIn(tag: string): Promise<void> {
   remember("pr3.voiceLanguage", tag);
   try {
@@ -1615,8 +1670,17 @@ async function listenIn(tag: string): Promise<void> {
   } catch (err) {
     show("error", String(err));
   }
+  // Calls in some languages hear with the speech pack.
+  await refreshSpeechPack();
   renderVoiceStatus();
   renderLanguages();
+}
+
+// The language picked in a call becomes the default: the user's own, such as ar-SA for
+// calls' ar.
+async function listenAsInCall(language: string): Promise<void> {
+  const mine = myLanguages.find((tag) => callLanguage(callTags(), tag) === language);
+  if (mine) await listenIn(mine);
 }
 
 languageSelect.addEventListener("change", () => {
@@ -1626,14 +1690,6 @@ languageSelect.addEventListener("change", () => {
 languageSwitch.addEventListener("click", () => {
   const next = nextLanguage(hearingLanguages(), listeningLanguage());
   if (next) void listenIn(next);
-});
-
-languageAdd.addEventListener("change", () => {
-  const tag = languageAdd.value;
-  if (!tag || myLanguages.some((l) => l.tag === tag)) return;
-  myLanguages.push({ tag, on: true });
-  saveLanguages();
-  void refreshSpeechPack().then(renderLanguages);
 });
 
 // Capture the initiating finger, including a release outside the button.
@@ -2429,7 +2485,7 @@ function modelItem(m: ModelView, forced: boolean): HTMLDivElement {
 }
 
 // A speech model downloaded only when the user asks (model_files.rs's FilesStatus):
-// PR3's speech pack and its call model, each shown in Settings under Voice.
+// PR3's speech pack and its call model, each shown in Settings under Language & Voice.
 interface FilesStatus {
   offered: boolean;
   // Those needed here are all here; their size, and that of every file here.
@@ -2475,7 +2531,6 @@ function renderFiles(view: FilesView, p: FilesStatus, problem?: string): void {
   view.bar.value = p.bytes;
   if (p.removing) view.state.textContent = "Finishing removal…";
   else if (p.installed || (p.size === 0 && p.stored > 0)) view.state.textContent = `On this device · ${amount(p.stored)}`;
-  else if (p.size === 0) view.state.textContent = "Not needed for your languages";
   else if (p.downloading && p.waiting) view.state.textContent = `Waiting for Wi-Fi · ${amount(p.bytes)} of ${amount(p.size)}. Enable mobile data in Models to resume.`;
   else if (p.downloading) view.state.textContent = `Downloading · ${progressText(p.bytes, p.size)}`;
   else if (view.missing && p.stored > 0) view.state.textContent = `On this device · ${amount(p.stored)}. ${amount(p.size - p.bytes)} more ${view.missing()}`;
@@ -2537,19 +2592,21 @@ function followFiles(event: string, status: () => FilesStatus | null, set: (p: F
   });
 }
 
-// PR3's speech pack (Settings, Voice; speech_pack.rs's PackStatus): downloaded only when
+// PR3's speech pack (Settings, Language & Voice; speech_pack.rs's PackStatus): downloaded only when
 // the user asks, and only what their languages need, it hears those the device does not.
 interface PackStatus extends FilesStatus {
   /** The languages it can hear, and those whose files are here. */
   languages: string[];
   hears: string[];
+  /** The languages calls hear with it. */
+  calls: string[];
 }
 
-// What the speech pack is for here: the languages that are on and the device does not
-// hear, and the language of calls, some of which hear with it.
-function packNeeds(): { languages: string[]; call: string | null } {
-  const languages = myLanguages.filter((l) => l.on && !supportOf(l.tag).device).map((l) => l.tag);
-  return { languages, call: callStatus?.installed ? callChoice().language : null };
+// What the speech pack is for here: the user's languages that the device does not
+// hear, and those a call can be in, some of which hear with it.
+function packNeeds(): { languages: string[]; calls: string[] } {
+  const languages = myLanguages.filter((tag) => !supportOf(tag).device);
+  return { languages, calls: callStatus?.installed ? [...new Set([...myLanguages, callChoice().language])] : [] };
 }
 
 let packStatus: PackStatus | null = null;
@@ -2562,9 +2619,13 @@ const packView: FilesView = {
   download: () => invoke("download_speech_pack", packNeeds()),
   cancel: () => invoke("cancel_speech_pack"),
   missing: () => {
-    const { languages, call } = packNeeds();
-    const wanted = languages.filter((tag) => packCanHear(tag));
-    return wanted.length || !call ? `for ${wanted.map(languageName).join(", ")}` : `for calls in ${languageName(call)}`;
+    const { languages, calls } = packNeeds();
+    const wanted = languages.filter(packCanHear);
+    const inCalls = calls.filter((tag) => callsLackPack(tag) && !hasLanguage(wanted, tag));
+    return [
+      ...(wanted.length ? [`for ${wanted.map(languageName).join(", ")}`] : []),
+      ...(inCalls.length ? [`for calls in ${inCalls.map(languageName).join(", ")}`] : []),
+    ].join(" and ");
   },
   remove: async () => {
     const partial = packStatus && packStatus.stored === 0 ? packStatus : null;
@@ -2599,7 +2660,8 @@ async function refreshSpeechPack(problem?: string): Promise<void> {
 
 function renderSpeechPack(problem?: string): void {
   const p = packStatus;
-  packSection.hidden = !p?.offered;
+  // It has no place while nothing here needs it.
+  packSection.hidden = !p?.offered || (p.size === 0 && p.stored === 0 && !p.removing && !p.remove_error && !problem);
   if (p?.offered) renderFiles(packView, p, problem);
 }
 
@@ -2616,7 +2678,7 @@ followFiles("speech-pack", () => packStatus, (p) => { packStatus = { ...packStat
 
 // Calls (voice_call.rs): voice to voice with LFM3-Omni, a speech model on the device.
 // The call button opens the call screen, where PR3 hears the user and answers in its
-// own voice; each exchange is written into the chat. Settings, under Voice, has the
+// own voice; each exchange is written into the chat. Settings, under Language & Voice, has the
 // model, the language calls speak and PR3's voice in them.
 interface CallStatus extends FilesStatus {
   /** Calls work on this device; otherwise `why_not` says why. */
@@ -2630,7 +2692,7 @@ type CallUpdate =
   | { type: "hang_up" }
   | { type: "chat"; event: TurnEvent }
   | { type: "chat_reply"; text: string }
-  | { type: "connected"; duplex: boolean }
+  | { type: "connected"; generation: number; duplex: boolean }
   | { type: "audio_route"; private_route: "bluetooth" | "headset" | "phone"; speaker: boolean }
   | { type: "listening" | "hearing" | "thinking" | "speaking" }
   | { type: "heard" | "text"; text: string }
@@ -2640,7 +2702,6 @@ type CallUpdate =
 let callStatus: CallStatus | null = null;
 const callsSection = find("#calls", HTMLElement);
 const callsUnavailable = find("#calls-unavailable", HTMLParagraphElement);
-const callLanguage = find("#call-language", HTMLSelectElement);
 const callVoice = find("#call-voice", HTMLSelectElement);
 const callButton = find("#call", HTMLButtonElement);
 const callsView: FilesView = {
@@ -2691,34 +2752,25 @@ function renderCalls(problem?: string): void {
   if (!c?.offered) return;
   callsUnavailable.hidden = c.available;
   callsUnavailable.textContent = c.why_not ?? "";
-  for (const part of [callsView.state, callsView.choices, callLanguage.parentElement!, callVoice.parentElement!]) part.hidden = !c.available;
+  for (const part of [callsView.state, callsView.choices, callVoice.parentElement!]) part.hidden = !c.available;
+  renderLanguages();
   if (!c.available) {
     callsView.bar.hidden = true;
     callsView.error.hidden = true;
     return;
   }
   renderFiles(callsView, c, problem);
-  if (callLanguage.options.length !== c.languages.length) {
-    callLanguage.replaceChildren(...c.languages.map((l) => new Option(l.name, l.tag)));
-  }
-  const chosen = callChoice();
-  callLanguage.value = chosen.language;
-  callVoice.value = chosen.voice;
+  callVoice.value = callChoice().voice;
 }
 
-// The language and voice of the next call: what the user picked, else the language
-// PR3 listens in or the system's, where calls speak it.
+// The language and voice of the next call: the default language, where calls speak it,
+// else the last one the user picked in a call or the system's.
 function callChoice(): { language: string; voice: "female" | "male" } {
   const tags = callStatus?.languages.map((l) => l.tag) ?? [];
-  const kept = recall("pr3.callLanguage");
-  const language = kept && tags.includes(kept) ? kept : callLanguageFor(tags, [speech.locale, speech.chosen, navigator.language]);
+  const language = callLanguageFor(tags, [listeningLanguage(), recall("pr3.callLanguage"), navigator.language]);
   return { language, voice: recall("pr3.callVoice") === "male" ? "male" : "female" };
 }
 
-callLanguage.addEventListener("change", () => {
-  remember("pr3.callLanguage", callLanguage.value);
-  void refreshSpeechPack();
-});
 callVoice.addEventListener("change", () => remember("pr3.callVoice", callVoice.value));
 followFiles("call-model", () => callStatus, (p) => { callStatus = { ...callStatus!, ...p }; }, () => renderCalls(), () => void refreshCalls().then(() => refreshSpeechPack()));
 
@@ -2731,10 +2783,13 @@ const callMute = find("#call-mute", HTMLButtonElement);
 const callMuteLabel = find("#call-mute-label", HTMLSpanElement);
 const callOutput = find("#call-output", HTMLSelectElement);
 const callOutputLabel = find("#call-output-label", HTMLSpanElement);
+const callSpeaks = find("#call-language", HTMLSelectElement);
+const callSpeaksLabel = find("#call-language-label", HTMLSpanElement);
 const callReturn = find("#call-return", HTMLButtonElement);
 const callReturnTime = find("#call-return-time", HTMLSpanElement);
 
 interface VoiceCall {
+  generation?: number;
   state: "" | "Listening" | "Hearing you" | "Thinking" | "Replying" | "Speaking";
   /** When the call connected; null while it connects. */
   since: number | null;
@@ -2742,6 +2797,8 @@ interface VoiceCall {
   duplex: boolean;
   muted: boolean;
   output: CallOutput;
+  /** One of the languages calls speak. */
+  language: string;
   privateRoute: "phone" | "bluetooth" | "headset";
   /** Chat events can arrive from the writer before the audio worker reports Heard. */
   heard: HTMLElement | null;
@@ -2800,6 +2857,26 @@ function renderCallOutput(current: VoiceCall): void {
   callOutput.parentElement!.dataset.output = current.output === "phone" ? current.privateRoute : current.output;
 }
 
+function callLanguageName(tag: string): string {
+  return callStatus?.languages.find((l) => l.tag === tag)?.name ?? languageName(tag);
+}
+
+// Of the user's languages, those that are ready here. One calls do not speak is named, so
+// it is no riddle why it cannot be picked.
+function renderCallLanguage(current: VoiceCall): void {
+  const { spoken, unspoken } = callLanguageChoices(callTags(), myLanguages, isReady, current.language);
+  callSpeaks.replaceChildren(
+    ...spoken.map((tag) => new Option(callLanguageName(tag), tag)),
+    ...unspoken.map((tag) => {
+      const off = new Option(`${languageName(tag)} (not in calls)`, tag);
+      off.disabled = true;
+      return off;
+    }),
+  );
+  callSpeaks.value = current.language;
+  callSpeaksLabel.textContent = callLanguageName(current.language);
+}
+
 function openCallSettings(): void {
   showSettings(true);
   openTab("voice");
@@ -2823,16 +2900,20 @@ async function startVoiceCall(): Promise<void> {
   if (phone && !callOutput.querySelector('option[value="phone"]')) {
     callOutput.add(new Option("In phone", "phone"), 0);
   }
+  const { language, voice } = callChoice();
   const current: VoiceCall = {
-    state: "", since: null, timer: 0, duplex: false, muted: false, output: phone ? "phone" : "speaker", privateRoute: "phone",
+    language, state: "", since: null, timer: 0, duplex: false, muted: false, output: phone ? "phone" : "speaker", privateRoute: "phone",
     heard: null, reply: null, replyText: "", question: "", canonical: false, pending: [],
     tools: turnTools(addToLog),
   };
   voiceCall = current;
-  callMute.disabled = callOutput.disabled = true;
+  callMute.disabled = callOutput.disabled = callSpeaks.disabled = true;
   renderCallMic(current);
   renderCallOutput(current);
-  callCaption.textContent = "";
+  renderCallLanguage(current);
+  const wanted = listeningLanguage();
+  showWords(callCaption, wanted && !callLanguage(callTags(), wanted)
+    ? `Calls don't speak ${languageName(wanted)} yet, so this one is in ${callLanguageName(language)}.` : "");
   renderCallTime(current);
   setCallState(current, "");
   minimizeVoiceCall(false);
@@ -2841,7 +2922,6 @@ async function startVoiceCall(): Promise<void> {
   onEvent.onmessage = (update) => {
     if (voiceCall === current) onCallUpdate(current, update);
   };
-  const { language, voice } = callChoice();
   try {
     // Loads the model; the first time, the system asks for the microphone.
     await invoke("start_voice_call", {
@@ -2888,9 +2968,10 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       current.canonical = true;
       bubble.classList.remove("pending");
       refreshKeptFindings();
-      callCaption.textContent = presentReply(bubble, current.question, update.text, current.tools.steps);
+      const spoken = presentReply(bubble, current.question, update.text, current.tools.steps);
+      showWords(callCaption, spoken);
       keptFindings(bubble, update.text, currentTask);
-      timed(bubble, Date.now(), undefined, callCaption.textContent);
+      timed(bubble, Date.now(), undefined, spoken);
       if (current.result) addReplyResult(bubble, current.result, current.question);
       follow();
       break;
@@ -2901,9 +2982,10 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       renderCallOutput(current);
       break;
     case "connected":
+      current.generation = update.generation;
       current.duplex = update.duplex;
       current.since = Date.now();
-      callMute.disabled = callOutput.disabled = false;
+      callMute.disabled = callOutput.disabled = callSpeaks.disabled = false;
       current.timer = setInterval(() => renderCallTime(current), 1000);
       renderCallTime(current);
       announce(current.duplex ? "Connected. Talk any time, even over PR3." : "Connected. PR3 listens again once it has answered.");
@@ -2925,7 +3007,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
       current.reply = null;
       current.replyText = "";
       current.question = update.text;
-      callCaption.textContent = update.text;
+      showWords(callCaption, update.text);
       for (const event of current.pending.splice(0)) onCallUpdate(current, event);
       break;
     case "text":
@@ -2936,7 +3018,7 @@ function onCallUpdate(current: VoiceCall, update: CallUpdate): void {
         current.reply ??= show("assistant", "");
         current.reply.replaceChildren(markdown(current.replyText));
       }
-      callCaption.textContent = current.replyText;
+      showWords(callCaption, current.replyText);
       if (current.output === "mute") setCallState(current, "Replying");
       follow();
       break;
@@ -3046,6 +3128,29 @@ callOutput.addEventListener("change", async () => {
     if (voiceCall === current) {
       renderCallOutput(current);
       callOutput.disabled = false;
+    }
+  }
+});
+
+// The call goes on in the language picked, which is the default from now on.
+callSpeaks.addEventListener("change", async () => {
+  const current = voiceCall;
+  if (current?.generation === undefined || callSpeaks.disabled) return;
+  const language = callSpeaks.value;
+  callSpeaks.disabled = true;
+  try {
+    await invoke("change_voice_call_language", { generation: current.generation, language });
+    if (voiceCall !== current) return;
+    current.language = language;
+    remember("pr3.callLanguage", language);
+    await listenAsInCall(language);
+    if (voiceCall === current) announce(`This call is now in ${callLanguageName(language)}, your default language.`);
+  } catch (err) {
+    if (voiceCall === current) showWords(callCaption, String(err));
+  } finally {
+    if (voiceCall === current) {
+      renderCallLanguage(current);
+      callSpeaks.disabled = false;
     }
   }
 });
@@ -3274,7 +3379,7 @@ function presentReply(into: HTMLElement, question: string, raw: string, steps: H
   const ids = researchCitationIds(raw);
   for (const paragraph of short.paragraphs) {
     const refs = paragraph.sources.map(source => `[${ids.indexOf(source) + 1}]`).join(" ");
-    const line = el("p", `${paragraph.text} ${refs}`);
+    const line = el("p", `${shownNumerals(paragraph.text)} ${refs}`);
     line.dir = "auto";
     into.append(line);
   }
@@ -4019,7 +4124,7 @@ function historyNodes(entries: Entry[], taskId: number | null = currentTask): HT
 function entryNode(entry: Entry, taskId: number | null, question: string, steps: HTMLElement[]): HTMLElement {
   switch (entry.type) {
     case "user":
-      return timed(el("div", entry.text, "msg user"), entry.at);
+      return timed(userWords(entry.text), entry.at);
     case "reply": {
       const reply = el("div", undefined, "msg assistant");
       const spoken = withoutResultLines(presentReply(reply, question, entry.text, steps));

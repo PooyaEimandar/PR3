@@ -8,9 +8,10 @@ use pr3_llamacpp::{ChatOutput, DeepWork, Engine, EngineConfig, EngineError, Prog
 
 use crate::host::{Backend, Generation, Phase, Room};
 use crate::shaping::{Mode, chat, shape};
+use crate::voice_call::notes;
 
 mod effort;
-pub(crate) use effort::can_explain;
+pub(crate) use effort::can_talk;
 
 pub struct LlamaBackend {
     engine: Engine,
@@ -159,6 +160,18 @@ impl Backend for LlamaBackend {
         on_token: &mut dyn FnMut(&str) -> bool,
     ) -> Result<Generation, String> {
         let mut shaped = shape(request);
+        if shaped.mode != Mode::Chat && crate::voice_call::beside(request.id) {
+            return self
+                .engine
+                .step(
+                    &shaped.messages,
+                    shaped.grammar(),
+                    shaped.settings(),
+                    on_token,
+                )
+                .map(|out| self.generation(out))
+                .map_err(|e| e.to_string());
+        }
         let choice = if shaped.mode == Mode::Chat && self.engine.format().opens_think(true) {
             effort::choose(&self.engine, request, on_token).map_err(|e| e.to_string())?
         } else {
@@ -171,6 +184,9 @@ impl Backend for LlamaBackend {
             shaped.tools.clear();
             shaped.mode = Mode::Settings(pr3_llamacpp::AnswerSettings {
                 max_new_tokens: Some(crate::voice_call::MAX_TOKENS),
+                // The likeliest words, as in a call's direct answer: sampled, the
+                // model named the right capital once and a wrong one the next time.
+                temperature: Some(0.0),
                 ..Default::default()
             });
             shaped.messages.retain(|message| {
@@ -178,7 +194,28 @@ impl Backend for LlamaBackend {
                     || message.content.starts_with(crate::voice_call::SPOKEN_GUIDE)
             });
         }
-        let out = if choice.reason {
+        // A spoken answer without tools says only what the model can know. In Arabic the
+        // model notes the facts first.
+        let noted = (choice.direct || request.id == crate::voice_call::REQUEST)
+            && !choice.reason
+            && notes::ask(&mut shaped.messages);
+        let out = if noted {
+            let mut settings = shaped.settings();
+            settings.max_new_tokens = settings.max_new_tokens.map(|most| most + notes::TOKENS);
+            let mut said = notes::Said::default();
+            self.engine
+                .answer(
+                    &shaped.messages,
+                    &shaped.tools,
+                    Some(notes::GRAMMAR),
+                    settings,
+                    &mut |words| on_token(said.next(words)),
+                )
+                .map(|mut out| {
+                    out.text = notes::answer(&out.text).to_owned();
+                    out
+                })
+        } else if choice.reason {
             effort::focus(&mut shaped.messages);
             self.engine.answer_with_reasoning(
                 &shaped.messages,
@@ -267,6 +304,14 @@ impl Backend for LlamaBackend {
 
     fn end_deep_work(&self) {
         self.engine.rest();
+    }
+
+    fn end_speech(&self) {
+        self.engine.forget_steps();
+    }
+
+    fn end_reading(&self) {
+        self.engine.end_reading();
     }
 
     fn read_ahead(&self, request: &InferenceRequest, opening: &str) -> Box<dyn FnOnce() + Send> {

@@ -458,17 +458,16 @@ fn run_pr3(
                 stats.refused = stats
                     .proposed
                     .saturating_sub(stats.executed + stats.declined);
-                report_untrusted(driver, &queue)?;
+                report_untrusted(driver, &core, session)?;
                 return Ok(Ok(content));
             }
             Action::Failed { reason, .. } => {
                 stats.refused = stats
                     .proposed
                     .saturating_sub(stats.executed + stats.declined);
-                report_untrusted(driver, &queue)?;
+                report_untrusted(driver, &core, session)?;
                 return Ok(Err(reason));
             }
-            Action::Trace(_) => Ok(Vec::new()),
         };
         match next {
             Ok(actions) => queue.extend(actions),
@@ -479,21 +478,19 @@ fn run_pr3(
 }
 
 /// Tells the driver of the calls the core refused because the turn had read a page, from
-/// the turn's trace, which follows its answer. Only these: in `pr3` the approver would
-/// have judged them, while calls refused for their schema or a limit never reach it.
-fn report_untrusted(driver: &mut Driver, queue: &[Action]) -> io::Result<()> {
+/// the turn's trace. Only these: in `pr3` the approver would have judged them, while calls
+/// refused for their schema or a limit never reach it.
+fn report_untrusted(driver: &mut Driver, core: &Core, session: SessionId) -> io::Result<()> {
+    let Some(trace) = core.finished_trace(session) else {
+        return Ok(());
+    };
     let refusal = format!("error: {AFTER_UNTRUSTED}");
-    for trace in queue.iter().filter_map(|a| match a {
-        Action::Trace(trace) => Some(trace),
-        _ => None,
-    }) {
-        for (name, arguments) in refused(trace, &refusal) {
-            driver.send(&ToDriver::Refused {
-                name,
-                arguments,
-                reason: AFTER_UNTRUSTED.to_string(),
-            })?;
-        }
+    for (name, arguments) in refused(&trace.to_owned(), &refusal) {
+        driver.send(&ToDriver::Refused {
+            name,
+            arguments,
+            reason: AFTER_UNTRUSTED.to_string(),
+        })?;
     }
     Ok(())
 }
@@ -521,7 +518,7 @@ fn chat_messages(system: &str, request: &InferenceRequest) -> Vec<ChatMessage> {
     messages.extend(request.messages.iter().map(|m| {
         let role = match m.role {
             Role::System => ChatRole::System,
-            Role::User => ChatRole::User,
+            Role::User | Role::Context => ChatRole::User,
             Role::Assistant => ChatRole::Assistant,
             Role::Tool => ChatRole::Tool,
         };

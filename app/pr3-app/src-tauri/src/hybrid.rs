@@ -328,6 +328,15 @@ impl Backend for Delegating {
         }
     }
 
+    /// Also with a computer linked: what this phone reads may be from before the link.
+    fn end_reading(&self) {
+        self.local.end_reading();
+    }
+
+    fn end_speech(&self) {
+        self.local.end_speech();
+    }
+
     fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.local.stop();

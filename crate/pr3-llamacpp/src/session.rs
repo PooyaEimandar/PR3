@@ -35,6 +35,8 @@ pub(crate) struct Request {
 /// Kept on the queued request, never on the model or its shared context.
 pub(crate) enum AnswerMode {
     Standard(crate::AnswerSettings),
+    /// A short step beside the conversation (see [`crate::Engine::step`]).
+    Step(crate::AnswerSettings),
     Reason(u32),
     /// One step of deep work, thinking first for at most [`DeepWork::max_thinking`].
     Deep(DeepWork),
@@ -49,6 +51,10 @@ pub(crate) enum Job {
     },
     /// Give back the memory of deep work's larger context.
     Rest,
+    /// Give back what the steps beside the conversation keep.
+    ForgetSteps,
+    /// Nothing: as any job that comes in, it ends a reading ahead.
+    EndReading,
     /// Only read the conversation, as the prompt of the next answer, whose question
     /// begins with `opening`, will show it.
     ReadAhead {
@@ -69,6 +75,14 @@ const PROMPT_BATCH: usize = 512;
 /// The same on a CPU, as on Android, which reads several times slower. Reading 931 tokens
 /// took about 2% longer this way (Qwen3.5-2B, six threads of a Mac).
 const CPU_PROMPT_BATCH: usize = 128;
+
+/// How much memory the instructions of steps beside the conversation may take together, in
+/// bytes; the latest are always kept. One takes about 52 MB with Qwen3.5-4B, nearly all of
+/// it the recurrent state, and a call uses up to four.
+const STEP_BYTES: usize = 256 * 1024 * 1024;
+/// The largest conversation set aside for a step, in bytes. A larger one, as deep work
+/// makes, would take longer to copy than its beginning takes to read again.
+const ASIDE_BYTES: usize = 512 * 1024 * 1024;
 
 /// Ends a step's thinking once its allowance is used up, so the step still ends in a
 /// decision. In the model's own voice, as Qwen's guide to thinking budgets suggests.
@@ -144,6 +158,8 @@ pub(crate) fn run(
                 }
                 let _ = events.send(Event::Done(result));
             }
+            Job::ForgetSteps => session.forget_steps(),
+            Job::EndReading => {}
             Job::Rest => {
                 session.thoughts.clear();
                 let n_ctx = session.config.n_ctx;
@@ -221,6 +237,11 @@ struct Session<'m> {
     /// whole, so a prompt that starts with it reads only what follows, even after a call
     /// that started otherwise, such as a task's summary, which offers none.
     prefix: Option<Prefix>,
+    /// The same for the steps beside the conversation, whose instructions come back with
+    /// other words after them; the latest last.
+    steps: Vec<Prefix>,
+    /// The conversation, while the context holds such a step.
+    aside: Option<Aside>,
     /// What the model thought before each step of deep work, until it ends.
     thoughts: Thoughts,
 }
@@ -230,6 +251,33 @@ struct Session<'m> {
 struct Prefix {
     tokens: Vec<LlamaToken>,
     state: SeqState,
+}
+
+/// The context's whole state and what it held, to go on from later.
+struct Aside {
+    cache: Cache<LlamaToken, SeqState>,
+    state: SeqState,
+}
+
+/// Which system turn to keep the context after, while a prompt is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Keep {
+    /// The conversation's, with its tools.
+    Conversation,
+    /// The instructions of a step beside it.
+    Step,
+    Nothing,
+}
+
+impl Keep {
+    /// A call without tools, such as a summary, leaves the conversation's alone.
+    fn offering(tools: &[ToolDef]) -> Self {
+        if tools.is_empty() {
+            Self::Nothing
+        } else {
+            Self::Conversation
+        }
+    }
 }
 
 /// A tokenized prompt and the positions to checkpoint at while processing it.
@@ -269,6 +317,8 @@ impl<'m> Session<'m> {
             cache: Cache::new(),
             needs_checkpoints: model.is_recurrent() || model.is_hybrid(),
             prefix: None,
+            steps: Vec::new(),
+            aside: None,
             thoughts: Thoughts::default(),
         })
     }
@@ -280,7 +330,87 @@ impl<'m> Session<'m> {
             context(self.model, &self.config, n_ctx).map_err(|_| EngineError::NoRoom { n_ctx })?;
         self.n_ctx = n_ctx;
         self.cache.clear();
+        self.aside = None;
         Ok(())
+    }
+
+    /// Makes room for a step beside the conversation, which is kept to go on from.
+    fn step_aside(&mut self) {
+        if self.aside.is_some() {
+            return;
+        }
+        let bytes = self
+            .ctx
+            .state_seq_get_size_ext(0, LlamaStateSeqFlags::empty());
+        if !self.cache.tokens.is_empty()
+            && bytes <= ASIDE_BYTES
+            && let Ok(state) = self.ctx.state_seq_get(0, LlamaStateSeqFlags::empty())
+        {
+            self.aside = Some(Aside {
+                cache: std::mem::replace(&mut self.cache, Cache::new()),
+                state,
+            });
+        }
+        self.reset();
+    }
+
+    /// Goes on with the conversation where a step left it, if there was one. Failing
+    /// only costs the time to read it again.
+    fn come_back(&mut self) {
+        let Some(Aside { cache, state }) = self.aside.take() else {
+            return;
+        };
+        self.reset();
+        if self.ctx.state_seq_set(&state, 0).is_ok() {
+            self.cache = cache;
+        } else {
+            self.reset();
+        }
+    }
+
+    fn forget_steps(&mut self) {
+        self.come_back();
+        self.steps.clear();
+    }
+
+    /// The context right after the instructions of the step `prompt`, if they are kept.
+    /// Returns how many tokens it then holds.
+    fn restore_step(&mut self, prompt: &[LlamaToken]) -> usize {
+        self.reset();
+        let Some(at) = self
+            .steps
+            .iter()
+            .position(|p| prompt.len() > p.tokens.len() && prompt.starts_with(&p.tokens))
+        else {
+            return 0;
+        };
+        let step = self.steps.remove(at);
+        let kept = if self.ctx.state_seq_set(&step.state, 0).is_ok() {
+            self.cache.tokens.clone_from(&step.tokens);
+            step.tokens.len()
+        } else {
+            self.reset();
+            0
+        };
+        if kept > 0 {
+            self.steps.push(step);
+        }
+        kept
+    }
+
+    /// Keeps the context as it is, right after a step's instructions `tokens`, and lets
+    /// the oldest others go when they take too much memory together.
+    fn keep_step(&mut self, tokens: &[LlamaToken]) {
+        if let Ok(state) = self.ctx.state_seq_get(0, LlamaStateSeqFlags::empty()) {
+            self.steps.push(Prefix {
+                tokens: tokens.to_vec(),
+                state,
+            });
+        }
+        let mut bytes: usize = self.steps.iter().map(|p| p.state.byte_len()).sum();
+        while bytes > STEP_BYTES && self.steps.len() > 1 {
+            bytes -= self.steps.remove(0).state.byte_len();
+        }
     }
 
     fn reset(&mut self) {
@@ -431,8 +561,9 @@ impl<'m> Session<'m> {
     ) -> Result<ChatOutput, EngineError> {
         let model = self.model;
         let vocab = model.vocab();
+        let step = matches!(mode, AnswerMode::Step(_));
         let (settings, limit, deep) = match mode {
-            AnswerMode::Standard(settings) => (settings, 0, None),
+            AnswerMode::Standard(settings) | AnswerMode::Step(settings) => (settings, 0, None),
             AnswerMode::Reason(limit) => (crate::AnswerSettings::default(), limit as usize, None),
             AnswerMode::Deep(deep) => (deep.settings(), deep.max_thinking as usize, Some(deep)),
         };
@@ -490,9 +621,17 @@ impl<'m> Session<'m> {
         let mut batch = LlamaBatch::new(n_ctx, 1);
 
         // Process only what the context has not seen.
-        let reused = self.reuse(&prompt.tokens);
+        let (reused, keep) = if step {
+            self.step_aside();
+            // Nothing goes on from a step.
+            prompt.checkpoints.clear();
+            (self.restore_step(&prompt.tokens), Keep::Step)
+        } else {
+            self.come_back();
+            (self.reuse(&prompt.tokens), Keep::offering(tools))
+        };
         let to = prompt.tokens.len();
-        let step = if self.config.gpu_layers == 0 {
+        let batch_size = if self.config.gpu_layers == 0 {
             CPU_PROMPT_BATCH
         } else {
             PROMPT_BATCH
@@ -503,12 +642,12 @@ impl<'m> Session<'m> {
             &mut batch,
             &prompt,
             reused..to,
-            !tools.is_empty(),
-            step,
+            keep,
+            batch_size,
             &mut || {
                 if deep.is_some() {
                     on_progress(Progress::Reading {
-                        tokens: count(total.min(batches * step)),
+                        tokens: count(total.min(batches * batch_size)),
                         of: count(total),
                     });
                     batches += 1;
@@ -696,13 +835,14 @@ impl<'m> Session<'m> {
             .count();
         // Against the whole prompt, so a context that already holds the conversation is
         // not cut back to read its last token again.
+        self.come_back();
         let reused = self.reuse(&prompt.tokens).min(ahead);
         let mut batch = LlamaBatch::new(READ_AHEAD_BATCH, 1);
         let read = self.fill(
             &mut batch,
             &prompt,
             reused..ahead,
-            !tools.is_empty(),
+            Keep::offering(tools),
             READ_AHEAD_BATCH,
             go_on,
         )?;
@@ -715,15 +855,14 @@ impl<'m> Session<'m> {
 
     /// Processes the prompt's tokens in `range`, at most `batch_size` at once,
     /// checkpointing on the way and keeping the context after a system turn it has not
-    /// kept yet, if `offers_tools`: a call without tools, such as a summary, leaves the
-    /// conversation's alone. Logits come only for the prompt's last token. Before each
+    /// kept yet, as `keep` says. Logits come only for the prompt's last token. Before each
     /// batch `go_on` may end it early; returns where it got to.
     fn fill(
         &mut self,
         batch: &mut LlamaBatch,
         prompt: &Prompt,
         range: std::ops::Range<usize>,
-        offers_tools: bool,
+        keep: Keep,
         batch_size: usize,
         go_on: &mut dyn FnMut() -> bool,
     ) -> Result<usize, EngineError> {
@@ -753,8 +892,13 @@ impl<'m> Session<'m> {
             if prompt.checkpoints.contains(&end) {
                 self.checkpoint()?;
             }
-            if prompt.system_end == Some(end) && offers_tools {
-                self.keep_prefix(prompt.tokens.get(..end).unwrap_or_default());
+            if prompt.system_end == Some(end) {
+                let system = prompt.tokens.get(..end).unwrap_or_default();
+                match keep {
+                    Keep::Conversation => self.keep_prefix(system),
+                    Keep::Step => self.keep_step(system),
+                    Keep::Nothing => {}
+                }
             }
         }
         Ok(start)

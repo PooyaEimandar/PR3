@@ -395,7 +395,17 @@ impl Backend for ScriptedModel {
                 result.content = "INVENTED: I sent your files!".into();
             }
         } else if asked == "What should I cook tonight?" {
-            result.content = "Try a quick vegetable pasta.".into();
+            // A call names the language it is in.
+            let arabic = request
+                .messages
+                .iter()
+                .any(|m| m.content.contains(" in Arabic "));
+            result.content = if arabic {
+                "جرّب معكرونة بالخضار."
+            } else {
+                "Try a quick vegetable pasta."
+            }
+            .into();
         } else if asked == "OK make something from particles" {
             // The phone model repeated this call even after receiving the scene.
             result.tool_calls.push(ProposedToolCall {
@@ -514,10 +524,7 @@ impl Backend for ScriptedModel {
                 "Tell me three things",
                 "Calls work both ways. You can talk while I answer. Say goodbye when you are done.",
             ),
-            (
-                "Say hello in Persian",
-                "Here it is in Persian. سلام دوست من.",
-            ),
+            ("Say hello in Urdu", "Here it is in Urdu. سلام میرے دوست."),
         ];
         let asked = request
             .messages
@@ -672,7 +679,10 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // synthetic provider keys can never reach the network in these workflows.
     app.manage(crate::web::open(Some(&dir), true).0);
     let heard = dir.join("pack-heard.txt");
+    // While this file is there, the device fails to say which languages it has.
+    let unlisted = dir.join("languages-fail");
     let built_in = crate::config::Config::built_in()?;
+    let understood = built_in.model.languages;
     let call_model = built_in.call.ok_or("no call model")?;
     app.manage(crate::speech_pack::SpeechPack::scripted(
         built_in.speech_pack.ok_or("no speech pack")?,
@@ -680,7 +690,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             microphone: Arc::new(PlayedMicrophone::default()),
             transcribe: Arc::new(move |_audio| {
                 Ok(std::fs::read_to_string(&heard)
-                    .unwrap_or_else(|_| "سلام، امروز هوا چطوره؟".to_string()))
+                    .unwrap_or_else(|_| "سلام، آج موسم کیسا ہے؟".to_string()))
             }),
         },
     ));
@@ -716,8 +726,17 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 })),
             }
         }),
-        hears: HEARS.map(str::to_owned).to_vec(),
-        voices: VOICES.map(str::to_owned).to_vec(),
+        languages: Box::new(move || {
+            if unlisted.exists() {
+                return Err("could not list the speech languages (error 5)".into());
+            }
+            Ok(crate::speech::DeviceLanguages {
+                installed: HEARS.map(str::to_owned).to_vec(),
+                available: Vec::new(),
+                voices: VOICES.map(str::to_owned).to_vec(),
+            })
+        }),
+        understood,
     }));
     crate::documents::folders::start(app.handle());
     Ok(())
@@ -729,6 +748,8 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 #[derive(Default)]
 struct PlayedMicrophone {
     fail_start: bool,
+    /// The tone plays again once a test writes this file.
+    again: PathBuf,
     playback: Mutex<Playback>,
 }
 
@@ -771,11 +792,12 @@ impl pr3_speech::Microphone for PlayedMicrophone {
 
     fn read(&self, timeout: Duration) -> Result<Vec<f32>, pr3_speech::SpeechError> {
         std::thread::sleep(Duration::from_millis(100).min(timeout));
-        let captured = self
-            .playback
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .capture(Instant::now())?;
+        let mut playback = self.playback.lock().unwrap_or_else(PoisonError::into_inner);
+        if std::fs::remove_file(&self.again).is_ok() {
+            playback.next_sample = 0;
+        }
+        let captured = playback.capture(Instant::now())?;
+        drop(playback);
         let rate = pr3_speech::SAMPLE_RATE;
         let tone = rate * 12 / 10;
         Ok(captured
@@ -834,20 +856,21 @@ fn manage_scripted_call(app: &tauri::App, call_dir: PathBuf, model: crate::confi
     app.manage(crate::voice_call::VoiceCall::scripted(
         model,
         Box::new(move |language, voice, writer| {
-            let _ = std::fs::write(
-                call_dir.join("call-voice.txt"),
-                format!("{language}, {}", voice.as_str()),
-            );
+            let talker = ScriptedTalker {
+                heard: call_dir.join("call-heard.txt"),
+                spoken: call_dir.join("call-voice.txt"),
+                voice,
+                writer,
+            };
+            talker.speaks(language);
             (
                 Arc::new(PlayedMicrophone {
                     fail_start: call_dir.join("call-mic-unavailable").exists(),
+                    again: call_dir.join("call-again"),
                     ..Default::default()
                 }),
                 Arc::new(ScriptedSpeaker::default()),
-                Arc::new(ScriptedTalker {
-                    heard: call_dir.join("call-heard.txt"),
-                    writer,
-                }),
+                Arc::new(talker),
             )
         }),
     ));
@@ -855,7 +878,28 @@ fn manage_scripted_call(app: &tauri::App, call_dir: PathBuf, model: crate::confi
 
 struct ScriptedTalker {
     heard: PathBuf,
+    /// Where the language and voice in use are noted.
+    spoken: PathBuf,
+    voice: pr3_llamacpp::voice::Gender,
     writer: Arc<dyn pr3_llamacpp::voice::Writer>,
+}
+
+impl ScriptedTalker {
+    fn speaks(&self, language: &str) {
+        let _ = std::fs::write(&self.spoken, format!("{language}, {}", self.voice.as_str()));
+    }
+}
+
+impl crate::voice_call::CallTalker for ScriptedTalker {
+    fn change_language(
+        &self,
+        language: &str,
+        _recognizer: Option<Arc<dyn pr3_llamacpp::voice::Recognizer>>,
+    ) -> Result<(), pr3_speech::SpeechError> {
+        self.speaks(language);
+        self.writer.change_language(language);
+        Ok(())
+    }
 }
 
 struct ScriptedReply(Mutex<(std::collections::VecDeque<pr3_speech::Said>, bool)>);
@@ -939,10 +983,10 @@ impl pr3_speech::Speaker for ScriptedSpeaker {
     }
 }
 
-/// The languages the scripted recognizer hears, and those it has voices for: Persian
-/// is spoken but not heard, as on a Mac.
+/// The languages the scripted recognizer hears, and those it has voices for: Urdu is
+/// spoken but not heard.
 const HEARS: [&str; 2] = ["de-DE", "en-US"];
-const VOICES: [&str; 3] = ["de-DE", "en-US", "fa-IR"];
+const VOICES: [&str; 3] = ["de-DE", "en-US", "ur-PK"];
 
 /// Speech for the call workflow, through files in the e2e folder: the recognizer hears
 /// the words a test writes to `heard.txt`, one every 40 ms, and the voice says what it
@@ -1066,7 +1110,7 @@ struct VoiceQueue {
 }
 
 /// The voice of one language. A line in another language is written to `spoken.txt`
-/// as "said in fa-IR: …", and fails like a device's where no voice speaks it.
+/// as "said in ur-PK: …", and fails like a device's where no voice speaks it.
 struct ScriptedVoice {
     queue: Arc<VoiceQueue>,
     locale: String,

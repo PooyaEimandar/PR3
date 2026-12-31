@@ -679,23 +679,27 @@ impl pr3_llamacpp::voice::Recognizer for ArabicEars {
     }
 }
 
-#[test]
-#[ignore = "needs the call model, the Arabic recognizer and macOS voices"]
-fn a_call_hears_with_the_recognizer_it_is_given() {
-    let dir = folder();
+fn arabic_ears() -> Arc<dyn pr3_llamacpp::voice::Recognizer> {
     let ears = std::env::var_os("PR3_ASR_DIR").map_or_else(
         || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../model/tinyasr"),
         PathBuf::from,
     );
-    let mut config = VoiceConfig::new("ar", Gender::Female);
-    config.recognizer = Some(Arc::new(ArabicEars(
+    Arc::new(ArabicEars(
         pr3_speech::Transcriber::open(
             &ears.join("ar.tzf.gz"),
             &ears.join("silero_vad.onnx.gz"),
             "ar",
         )
         .unwrap(),
-    )));
+    ))
+}
+
+#[test]
+#[ignore = "needs the call model, the Arabic recognizer and macOS voices"]
+fn a_call_hears_with_the_recognizer_it_is_given() {
+    let dir = folder();
+    let mut config = VoiceConfig::new("ar", Gender::Female);
+    config.recognizer = Some(arabic_ears());
     let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
     chat.mute_output(true);
     let asked = "أريد أن أحجز موعدا مع الطبيب يوم الثلاثاء.";
@@ -737,4 +741,38 @@ fn the_call_model_hears_what_the_recognizer_cannot() {
         let heard = heard_in(&chat, audio.clone());
         assert!(heard.contains(word), "{hears:?}: {heard}");
     }
+}
+
+#[test]
+#[ignore = "needs the call model, the Arabic recognizer and macOS voices"]
+fn a_call_goes_on_in_another_language() {
+    let dir = folder();
+    let chat = VoiceChat::open(
+        &dir.join(MODEL),
+        &dir.join(PROJECTOR),
+        VoiceConfig::new("en", Gender::Female),
+    )
+    .unwrap();
+    chat.mute_output(true);
+    let asked = "ما هي أفضل طريقة لتعلم السباحة؟";
+    let arabic = |text: &str| text.chars().any(|c| ('\u{600}'..='\u{6ff}').contains(&c));
+    let heard = heard_in(&chat, said("Majed", asked));
+    assert!(!arabic(&heard), "an English call wrote {heard}");
+    // Speech heard before the change does not run into the turn after it.
+    chat.hear(said("Samantha", "Forget this sentence."))
+        .unwrap();
+    for ears in [None, Some(arabic_ears())] {
+        chat.change_language("ar", ears).unwrap();
+        let heard = heard_in(&chat, said("Majed", asked));
+        eprintln!("{heard}");
+        assert!(heard.contains("طريقة"), "{heard}");
+    }
+    let answer = turn(&chat, &said("Majed", asked), None);
+    assert!(arabic(&answer.text), "{}", answer.text);
+    chat.change_language("en", None).unwrap();
+    let heard = heard_in(
+        &chat,
+        said("Samantha", "What is the best way to learn swimming?"),
+    );
+    assert!(heard.to_lowercase().contains("swimming"), "{heard}");
 }

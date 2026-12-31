@@ -10,7 +10,7 @@ export interface ToolSpec {
 interface Proposal { name: string; arguments: string }
 interface Call extends Proposal { id: string }
 interface Message {
-    role: "user" | "assistant" | "system" | "tool";
+    role: "user" | "assistant" | "system" | "tool" | "context";
     content: string;
     tool_calls?: Call[];
     tool_call_id?: string;

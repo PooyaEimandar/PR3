@@ -7,6 +7,7 @@ import { askPdf, preview, type Pdf } from "./pdf.ts";
 import { photoAdapter } from "./photo-adapter.ts";
 import { openSession, runTurn } from "./host.ts";
 import { markdown } from "./markdown.ts";
+import { showWords } from "./numerals.ts";
 import { localSpeech, messageActions } from "./message-actions.ts";
 import { closeHistory, updateModelNotice } from "./navigation.ts";
 import { modelLibrary, previousModel, rememberModel } from "./model-library.ts";
@@ -105,7 +106,7 @@ function entry(kind: string, label: string, content: string) {
         body.classList.add("body");
     }
     if (kind === "reply") body.append(markdown(content));
-    else body.textContent = content;
+    else showWords(body, content);
     block.append(body);
     if (kind === "user") block.tabIndex = -1;
     const time = document.createElement("time");
