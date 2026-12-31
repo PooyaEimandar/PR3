@@ -8,7 +8,7 @@ PR3 is an open-source personal AI runtime and app. Talk to it, ask about your fi
 
 ## Quick start
 
-1. Choose your [download](#downloads) and install PR3.
+1. Try [Latest stable PR3 on your browser](https://pooya.ai/PR3) or get the PR3 app from the website. You can try [the nightly version from here](https://pooya.ai/PR3/nightly).
 2. Open **Settings → Models** and download a model that fits your device. You can chat offline once it’s ready.
 3. Type a question, hold the mic and release to send, or select **Call**. The first call needs a separate [voice download](doc/development.md#calls).
 
