@@ -272,7 +272,8 @@ test("notices show apps, models and privacy in order above the composer and reme
 test("Downloads opens from the notice and Settings and follows each deployment", async t => {
     const page = await open(t);
     const repo = "https://github.com/PooyaEimandar/PR3";
-    const nightly = repo + "/actions/runs/42/artifacts/";
+    const runId = "12345678901";
+    const nightly = repo + "/actions/runs/" + runId + "/artifacts/";
     const version = "2026.01.01.00005";
     const release = repo + `/releases/download/v${version}/pr3-${version}-x86_64.exe`;
     const expires = new Date(Date.now() + 86400000).toISOString();
@@ -281,7 +282,7 @@ test("Downloads opens from the notice and Settings and follows each deployment",
     let updated = false;
     await page.route("**/embed/downloads.json", route => route.fulfill({ json: updated
         ? { channel: "release", version, packages: [{ platform: "windows", url: release, size: 30000000 }] }
-        : { channel: "nightly", version, packages: [...files,
+        : { channel: "nightly", version, run_id: runId, packages: [...files,
             { platform: "android", url: nightly + "7", size: 10000000, expires: "2000-01-01" },
             { platform: "windows", url: "https://example.org/test.exe", size: 10000000, expires },
             { platform: "windows", url: release, size: 10000000, expires }] } }));
@@ -293,6 +294,16 @@ test("Downloads opens from the notice and Settings and follows each deployment",
     await shortcut.click();
     await links.last().waitFor();
     assert.match(await page.locator("#downloads-status").innerText(), /Nightly .*GitHub sign-in required.*expire/s);
+    const run = page.locator(".nightly-run");
+    assert.ok((await run.innerText()).includes("Run " + runId));
+    await page.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", { value: {
+            writeText: async (text: string) => { document.body.dataset.copied = text; },
+        } });
+    });
+    await run.getByRole("button", { name: "Copy ID" }).click();
+    await run.getByRole("button", { name: "Copied" }).waitFor();
+    assert.equal(await page.locator("body").getAttribute("data-copied"), runId);
     assert.deepEqual(await links.evaluateAll(rows => rows.map(row => row.getAttribute("href"))), files.map(file => file.url));
     assert.match(await page.locator("#download-list").innerText(),
         /Android.*APK.*25 MB.*macOS.*DMG.*Windows.*EXE.*Linux.*AppImage.*Linux.*DEB.*iOS Simulator.*Apple silicon Mac/s);
@@ -312,6 +323,7 @@ test("Downloads opens from the notice and Settings and follows each deployment",
     await links.waitFor();
     assert.equal(await links.getAttribute("href"), release);
     assert.equal(await page.locator("#downloads-status").innerText(), "Release " + version);
+    assert.equal(await run.count(), 0);
     await page.locator("#settings-back").click();
     assert.ok(await page.locator("[data-tab=downloads]").evaluate(el => el === document.activeElement));
 });

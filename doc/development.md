@@ -140,7 +140,7 @@ In the browser, **Get the PR3 app** opens **Settings → Downloads**. Each Pages
 ### Promote a nightly
 
 1. Enable **Settings → Pages → Build and deployment → Source → GitHub Actions** once. Allow the `github-pages` environment to deploy from `main`.
-2. Copy the numeric run ID from a [successful CD push](https://github.com/PooyaEimandar/PR3/actions/workflows/cd.yml?query=branch%3Amain+event%3Apush) URL after `/runs/`. The current [nightly build information](https://pooyaeimandar.github.io/PR3/nightly/build.json) also lists it.
+2. In the [nightly app](https://pooyaeimandar.github.io/PR3/nightly/), open **Settings → Downloads → Copy ID**. For an older [successful CD push](https://github.com/PooyaEimandar/PR3/actions/workflows/cd.yml?query=branch%3Amain+event%3Apush), copy the number after `/runs/` in its URL.
 3. Within seven days, open **Actions → CD → Run workflow**, select `main` and paste the ID into `nightly_run_id`. CI must have passed on that commit.
 
 CD verifies the attested checksums, tags the selected commit and publishes those files to [GitHub Releases](https://github.com/PooyaEimandar/PR3/releases). [PR3 in the browser](https://pooyaeimandar.github.io/PR3/) serves the same WASM files you tried. The nightly stays on the newest available browser build. Before the first promotion the root links to the nightly. If only deployment fails, rerun the failed Pages job.

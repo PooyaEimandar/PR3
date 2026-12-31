@@ -22,6 +22,9 @@ body { height: 100dvh; }
 .notice button:hover { background: var(--hover); }
 #open-downloads { flex: 1; min-height: 44px; margin-left: -4px; text-align: left; white-space: normal; }
 #downloads-status { white-space: pre-line; }
+.nightly-run { display: inline-flex; align-items: center; gap: 4px; margin-inline-start: 10px; font-variant-numeric: tabular-nums; }
+.nightly-run button { padding: 8px; color: var(--accent); background: transparent; font-weight: 600; }
+.nightly-run button:hover { background: var(--hover); }
 #downloads a { color: var(--accent); font-size: 14px; font-weight: 600; }
 #download-list a {
   display: flex; align-items: center; gap: 10px; padding: 10px 8px;
