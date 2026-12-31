@@ -1,12 +1,14 @@
-//! The step interface, borrowed both ways. An [`Input`] borrows the host's buffers for
-//! one call; the [`Action`]s that come back borrow the core and stay valid until the next
-//! call that changes it. Nothing is copied to cross the boundary. The crate root has the
-//! owned forms, for hosts that queue, store or send them.
+//! The step interface: what the host tells the core and what the core asks of it. An
+//! [`Input`] borrows the host's buffers for one call, so a long answer or tool result is
+//! copied only into the history. An [`Action`] is the host's own: it is built whole when
+//! the core decides on it, so it can wait in a queue or cross an await, and none can go
+//! missing between the step and the host.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::owned;
-use crate::trace::TraceView;
+use serde::{Deserialize, Serialize};
+
 use crate::types::{
     GenerationInfo, Message, ProposedToolCall, RequestId, Role, SessionId, Timestamp, ToolCall,
     ToolSpec,
@@ -25,7 +27,9 @@ pub enum Input<'a> {
         notes: &'a [&'a str],
         at: Timestamp,
     },
-    /// The host gives up on the session's turn. The turn ends as a failure with `reason`.
+    /// The host gives up on the session's turn: it lost the model, a tool crashed, or
+    /// the app is shutting down. The turn ends as a failure with `reason`, so the
+    /// session can take the next message.
     Abort {
         session: SessionId,
         reason: &'a str,
@@ -57,133 +61,59 @@ pub enum Input<'a> {
     },
 }
 
-/// Everything the core asks the host to do, borrowed from the core.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Action<'c> {
+/// Everything the core asks the host to do.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Action {
     /// Run a model on this conversation and answer with `Input::ModelOutput`.
-    Infer(InferenceRequest<'c>),
+    Infer(InferenceRequest),
     /// Run a validated tool call and answer with `Input::ToolOutcome`.
-    CallTool(&'c ToolCall),
-    /// A validated call to a consequential tool (`requires_confirmation`), for the
-    /// trusted side (see [`crate::trusted`]); answered with `Input::ToolOutcome`.
-    Propose(&'c ToolCall),
-    /// Show or speak a reply.
-    Reply {
-        session: SessionId,
-        content: &'c str,
-    },
-    /// Tell the user a turn failed; nothing more was done on their behalf.
-    Failed { session: SessionId, reason: &'c str },
-    /// The finished turn's trace, for the host to store or export.
-    Trace(TraceView<'c>),
+    CallTool(ToolCall),
+    /// A validated call to a consequential tool (`requires_confirmation`). The host must
+    /// not run it directly: it goes through the trusted side — validation, policy, the
+    /// user's approval, a one-use capability and the audit log (docs Sec. 4.6, see
+    /// [`crate::trusted`]) — and the host answers with `Input::ToolOutcome`, which says
+    /// "declined" or "denied" as often as "done".
+    Propose(ToolCall),
+    /// Show or speak a reply. The turn has ended, and
+    /// [`finished_trace`](crate::Core::finished_trace) has its trace.
+    Reply { session: SessionId, content: String },
+    /// Tell the user a turn failed; nothing more was done on their behalf. The turn has
+    /// ended, as with [`Self::Reply`].
+    Failed { session: SessionId, reason: String },
 }
 
-impl Action<'_> {
-    pub fn to_owned(&self) -> owned::Action {
-        match *self {
-            Self::Infer(r) => owned::Action::Infer(r.to_owned()),
-            Self::CallTool(c) => owned::Action::CallTool(c.clone()),
-            Self::Propose(c) => owned::Action::Propose(c.clone()),
-            Self::Reply { session, content } => owned::Action::Reply {
-                session,
-                content: content.into(),
-            },
-            Self::Failed { session, reason } => owned::Action::Failed {
-                session,
-                reason: reason.into(),
-            },
-            Self::Trace(t) => owned::Action::Trace(t.to_owned()),
+impl Action {
+    /// The session whose turn this action ends, so that its
+    /// [`finished_trace`](crate::Core::finished_trace) is there.
+    pub fn ends_turn_of(&self) -> Option<SessionId> {
+        match self {
+            Self::Reply { session, .. } | Self::Failed { session, .. } => Some(*session),
+            Self::Infer(_) | Self::CallTool(_) | Self::Propose(_) => None,
         }
     }
 }
 
-/// One message of a request as the model sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MessageView<'c> {
-    pub role: Role,
-    pub content: &'c str,
-    pub at: Timestamp,
-    pub tool_calls: &'c [ToolCall],
-    pub tool_call_id: Option<&'c str>,
-}
-
-impl MessageView<'_> {
-    pub fn to_owned(&self) -> Message {
-        Message {
-            role: self.role,
-            content: self.content.into(),
-            at: self.at,
-            tool_calls: self.tool_calls.to_vec(),
-            tool_call_id: self.tool_call_id.map(Into::into),
-        }
-    }
-}
-
-/// The conversation the model reads, lent from the session: its history, the brief on
-/// the first user message, and the round budget as a last system message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InferenceRequest<'c> {
+/// The conversation the model reads, with retrieved context before the relevant
+/// user message, the brief at the start and the round budget as a last system message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceRequest {
     pub id: RequestId,
     pub session: SessionId,
-    /// The session's history ring, as its two slices.
-    pub(crate) history: (&'c [Message], &'c [Message]),
-    /// Which message carries the brief, and that message as the model sees it.
-    pub(crate) brief: Option<(usize, &'c str)>,
-    pub(crate) budget: Option<(&'c str, Timestamp)>,
+    pub messages: Vec<Message>,
     /// Tools the model may call this turn.
-    pub tools: &'c [ToolSpec],
+    pub tools: Vec<ToolSpec>,
 }
 
-impl<'c> InferenceRequest<'c> {
-    pub fn len(&self) -> usize {
-        self.history.0.len() + self.history.1.len() + usize::from(self.budget.is_some())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub fn message(&self, index: usize) -> Option<MessageView<'c>> {
-        let (first, second) = self.history;
-        let m = first
-            .get(index)
-            .or_else(|| second.get(index.checked_sub(first.len())?));
-        if let Some(m) = m {
-            let content = match self.brief {
-                Some((at, joined)) if at == index => joined,
-                _ => m.content.as_str(),
-            };
-            return Some(MessageView {
-                role: m.role,
-                content,
-                at: m.at,
-                tool_calls: &m.tool_calls,
-                tool_call_id: m.tool_call_id.as_deref(),
-            });
-        }
-        let (content, at) = self
-            .budget
-            .filter(|_| index == first.len() + second.len())?;
-        Some(MessageView {
-            role: Role::System,
-            content,
-            at,
-            tool_calls: &[],
-            tool_call_id: None,
-        })
-    }
-
-    pub fn messages(&self) -> impl Iterator<Item = MessageView<'c>> + use<'c> {
-        let request = *self;
-        (0..request.len()).filter_map(move |i| request.message(i))
-    }
-
-    pub fn to_owned(&self) -> owned::InferenceRequest {
-        owned::InferenceRequest {
-            id: self.id,
-            session: self.session,
-            messages: self.messages().map(|m| m.to_owned()).collect::<Vec<_>>(),
-            tools: self.tools.to_vec(),
-        }
+impl InferenceRequest {
+    /// Start of the latest user turn, including its retrieved context if present.
+    pub fn latest_turn_start(&self) -> Option<usize> {
+        let mut history = self.messages.iter();
+        history.rposition(|m| m.role == Role::User)?;
+        Some(
+            history
+                .rposition(|m| m.role != Role::Context)
+                .map_or(0, |i| i + 1),
+        )
     }
 }

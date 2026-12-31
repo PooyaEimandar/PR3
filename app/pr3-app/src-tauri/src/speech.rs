@@ -32,8 +32,8 @@ pub type OpenScripted = Box<dyn Fn(Option<&str>) -> Engines + Send + Sync>;
 #[cfg(feature = "e2e")]
 pub struct Scripted {
     pub open: OpenScripted,
-    pub hears: Vec<String>,
-    pub voices: Vec<String>,
+    pub languages: Box<dyn Fn() -> Result<DeviceLanguages, String> + Send + Sync>,
+    pub understood: Vec<String>,
 }
 
 /// The engines for one language.
@@ -109,50 +109,61 @@ impl Speech {
         status
     }
 
-    /// The languages heard here and the languages of the voices here.
-    fn languages(&self, app: &AppHandle) -> Result<SpeechLanguages, String> {
-        let chosen = self.current().chosen.clone();
-        let pack = app
-            .try_state::<SpeechPack>()
-            .map_or_else(Vec::new, |pack| pack.hears());
+    /// The languages heard here and the languages of the voices here. Always an answer:
+    /// what the models understand and what the pack hears do not hang on the device's.
+    fn languages(&self, app: &AppHandle) -> SpeechLanguages {
+        let pack = app.try_state::<SpeechPack>();
+        let understood = app
+            .try_state::<crate::models::Models>()
+            .map_or_else(Vec::new, |models| models.languages().to_vec());
+        #[cfg(feature = "e2e")]
+        let understood = self
+            .scripted
+            .as_ref()
+            .map_or(understood, |scripted| scripted.understood.clone());
+        #[cfg_attr(
+            not(target_os = "android"),
+            expect(unused_mut, reason = "only Android names them")
+        )]
+        let mut languages = SpeechLanguages::new(
+            self.current().chosen.clone(),
+            self.device_languages(app),
+            pack.as_ref().map_or_else(Vec::new, |pack| pack.hears()),
+            understood,
+        );
+        #[cfg(target_os = "android")]
+        if let Some(plugin) = app.try_state::<crate::android_speech::SpeechHandle>() {
+            let mut tags = pack.map_or_else(Vec::new, |pack| pack.known());
+            tags.extend_from_slice(&languages.installed);
+            tags.extend_from_slice(&languages.available);
+            tags.extend_from_slice(&languages.voices);
+            tags.extend(languages.chosen.clone());
+            languages.names = crate::android_speech::language_names(&plugin.0, &tags);
+        }
+        languages
+    }
+
+    /// What this device's own engines hear and say.
+    fn device_languages(&self, app: &AppHandle) -> Result<DeviceLanguages, String> {
         #[cfg(feature = "e2e")]
         if let Some(scripted) = &self.scripted {
-            return Ok(SpeechLanguages {
-                chosen,
-                installed: scripted.hears.clone(),
-                available: Vec::new(),
-                voices: scripted.voices.clone(),
-                pack,
-            });
+            return (scripted.languages)();
         }
         #[cfg(target_os = "android")]
         {
-            let Some(plugin) = app.try_state::<crate::android_speech::SpeechHandle>() else {
-                return Ok(SpeechLanguages {
-                    chosen,
-                    installed: Vec::new(),
-                    available: Vec::new(),
-                    voices: Vec::new(),
-                    pack,
-                });
-            };
-            let found = crate::android_speech::languages(&plugin.0).map_err(|e| e.to_string())?;
-            Ok(SpeechLanguages {
-                chosen,
-                installed: found.installed,
-                available: found.available,
-                voices: found.voices,
-                pack,
-            })
+            app.try_state::<crate::android_speech::SpeechHandle>()
+                .map_or_else(
+                    || Ok(DeviceLanguages::default()),
+                    |plugin| crate::android_speech::languages(&plugin.0).map_err(|e| e.to_string()),
+                )
         }
         #[cfg(not(target_os = "android"))]
         {
-            Ok(SpeechLanguages {
-                chosen,
+            let _ = app;
+            Ok(DeviceLanguages {
                 installed: pr3_speech::platform_languages(),
                 available: Vec::new(),
                 voices: pr3_speech::platform_voices(),
-                pack,
             })
         }
     }
@@ -316,6 +327,18 @@ pub struct SpeechStatus {
     pack: bool,
 }
 
+/// What a device's own engines hear and say, as BCP 47 tags.
+#[derive(Default)]
+#[cfg_attr(target_os = "android", derive(serde::Deserialize))]
+pub struct DeviceLanguages {
+    /// Recognized now.
+    pub installed: Vec<String>,
+    /// Recognized after a download on first use.
+    pub available: Vec<String>,
+    /// The languages of the voices.
+    pub voices: Vec<String>,
+}
+
 #[derive(Serialize)]
 pub struct SpeechLanguages {
     /// What the user picked; `None` follows the system.
@@ -328,6 +351,39 @@ pub struct SpeechLanguages {
     voices: Vec<String>,
     /// Heard by PR3's speech pack, which is here, where the device does not hear them.
     pack: Vec<String>,
+    /// Those the chat models understand ([`crate::config::ModelChoice::languages`]).
+    understood: Vec<String>,
+    /// What the device calls its languages and the pack's, for those the web view has no
+    /// name for: Android's knows only the common ones.
+    names: std::collections::BTreeMap<String, String>,
+}
+
+impl SpeechLanguages {
+    /// A device that could not list its languages counts as one that has none.
+    fn new(
+        chosen: Option<String>,
+        device: Result<DeviceLanguages, String>,
+        pack: Vec<String>,
+        understood: Vec<String>,
+    ) -> Self {
+        let DeviceLanguages {
+            installed,
+            available,
+            voices,
+        } = device.unwrap_or_else(|e| {
+            eprintln!("PR3: this device did not list its languages: {e}");
+            DeviceLanguages::default()
+        });
+        Self {
+            chosen,
+            installed,
+            available,
+            voices,
+            pack,
+            understood,
+            names: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 #[tauri::command]
@@ -339,7 +395,7 @@ pub fn speech_status(speech: tauri::State<'_, Speech>) -> SpeechStatus {
 #[tauri::command]
 pub async fn speech_languages(app: AppHandle) -> Result<SpeechLanguages, String> {
     let handle = app.clone();
-    blocking(app, move |speech| speech.languages(&handle)).await
+    blocking(app, move |speech| Ok(speech.languages(&handle))).await
 }
 
 /// Whether `tag` looks like a BCP 47 language tag, such as `fa-IR`.
@@ -480,4 +536,29 @@ async fn blocking<T: Send + 'static>(
     tauri::async_runtime::spawn_blocking(move || work(&app.state::<Speech>()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_models_understand_does_not_hang_on_the_device() {
+        let tags = |tags: &[&str]| tags.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let of = |device| SpeechLanguages::new(None, device, tags(&["ar"]), tags(&["ar", "en"]));
+        let listed = of(Ok(DeviceLanguages {
+            installed: tags(&["en-US"]),
+            available: tags(&["de-DE"]),
+            voices: tags(&["fr-FR"]),
+        }));
+        assert_eq!(listed.installed, ["en-US"]);
+        assert_eq!(listed.available, ["de-DE"]);
+        assert_eq!(listed.voices, ["fr-FR"]);
+        let failed = of(Err("error 5".into()));
+        assert!(failed.installed.is_empty() && failed.voices.is_empty());
+        for languages in [listed, failed] {
+            assert_eq!(languages.pack, ["ar"]);
+            assert_eq!(languages.understood, ["ar", "en"]);
+        }
+    }
 }

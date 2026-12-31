@@ -289,8 +289,10 @@ test('Settings keeps the theme choice and History reopens the live thread', { ti
   await browser().waitUntil(async () => browser().$('#theme-picker input[value=dark]').isSelected());
   assert.equal(await browser().$('html').getAttribute('data-palette'), 'dark');
   await click('#theme-picker input[value=system] + span');
-  const systemDark = await browser().execute(() => matchMedia('(prefers-color-scheme: dark)').matches);
-  assert.equal(await browser().$('html').getAttribute('data-palette'), systemDark ? 'dark' : 'white');
+  // The system reports its own appearance a moment after PR3 stops choosing one, and
+  // the page follows then. Both are read at once, or the change can fall in between.
+  await browser().waitUntil(() => browser().execute(() => document.documentElement.dataset.palette ===
+    (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'white')), { timeoutMsg: 'PR3 did not follow the system appearance' });
   await click('#settings-close');
   await send('First conversation'); const first = (await currentTask()).id;
   await click('#tasks-button'); await click('#new-thread');
@@ -1595,27 +1597,48 @@ async function choose(selector: string, value: string) {
     select.dispatchEvent(new Event('change'));
   }, selector, value);
 }
-// Turns one of the user's voice languages on or off by its name in Settings.
-async function turnLanguage(name: string, on: boolean) {
-  await browser().waitUntil(() => browser().execute((name, on) => {
-    const row = Array.from(document.querySelectorAll('#voice-language-list .item')).find(r => r.textContent?.includes(name));
-    const box = row?.querySelector<HTMLInputElement>('input[type=checkbox]');
-    if (!box) return false;
-    if (box.checked !== on) box.click();
-    return true;
-  }, name, on), { timeout: 10000, timeoutMsg: `Expected ${name} among the voice languages` });
+// Adds or removes a voice language in the list Settings opens for that. The row stays
+// where it is, with the focus, and offers the opposite.
+async function changeLanguage(action: 'Add' | 'Remove', tag: string) {
+  const list = await browser().$('#voice-language-edit');
+  if (await list.getAttribute('open') === null) await click('#voice-language-edit > summary');
+  const button = `#voice-language-choices [data-tag="${tag}"] button`;
+  await browser().waitUntil(async () => await browser().$(button).isExisting() && await browser().$(button).getText() === action,
+    { timeout: 10000, timeoutMsg: `Expected ${action} beside ${tag}` });
+  // WebDriver's scroll helper waits for animation frames. An occluded
+  // WKWebView can suspend those frames, stalling every language change.
+  await browser().execute(selector => {
+    document.querySelector(selector)?.scrollIntoView({ block: 'center', behavior: 'instant' });
+  }, button);
+  await click(button);
+  const opposite = action === 'Add' ? 'Remove' : 'Add';
+  await browser().waitUntil(() => browser().execute((selector, label) => {
+    const button = document.querySelector(selector);
+    return button?.textContent === label && document.activeElement === button;
+  }, button, opposite), { timeout: 10000, timeoutMsg: `Expected ${opposite} beside ${tag}` });
 }
 // Remove other voice languages and select English through Settings.
 async function onlyEnglish() {
   await browser().execute(() => {
-    for (const button of document.querySelectorAll<HTMLButtonElement>('#voice-language-list button')) {
-      if (!(button.getAttribute('aria-label') ?? '').includes('English')) button.click();
+    for (const button of document.querySelectorAll<HTMLButtonElement>('#voice-language-choices button')) {
+      const label = button.getAttribute('aria-label') ?? '';
+      if (label.startsWith('Remove') && !label.includes('English')) button.click();
     }
   });
-  await turnLanguage('English', true);
-  await browser().waitUntil(async () => (await browser().$$('#voice-language-list .item')).length === 1, { timeout: 10000, timeoutMsg: 'Expected English alone among the voice languages' });
+  await browser().waitUntil(() => browser().execute(() => {
+    const kept = Array.from(document.querySelectorAll('#voice-language-choices button')).filter(b => b.textContent === 'Remove');
+    return kept.length === 1 && kept[0]!.getAttribute('aria-label')!.includes('English');
+  }), { timeout: 10000, timeoutMsg: 'Expected English alone among the voice languages' });
   await choose('#voice-language select', 'en-US');
-  await textIncludes('#voice-language-list', 'Selected');
+  await defaultLanguage('en-US');
+}
+async function defaultLanguage(tag: string) {
+  await browser().waitUntil(async () => (await browser().$('#voice-language select').getValue()) === tag,
+    { timeout: 10000, timeoutMsg: 'The default language did not become ' + tag });
+}
+// The languages to choose the default from.
+async function defaultChoices(): Promise<string[]> {
+  return browser().execute(() => Array.from(document.querySelectorAll<HTMLOptionElement>('#voice-language select option')).map(o => o.value));
 }
 async function switchLabel(): Promise<{ hidden: boolean; text: string }> {
   return browser().execute(() => {
@@ -1624,27 +1647,19 @@ async function switchLabel(): Promise<{ hidden: boolean; text: string }> {
   });
 }
 
-// The text of the voice language row named `name`, in Settings.
-async function languageRow(name: string): Promise<string> {
-  return browser().execute((name) => {
-    const row = Array.from(document.querySelectorAll('#voice-language-list .item')).find(r => r.textContent?.includes(name));
-    return row?.textContent ?? '';
-  }, name);
-}
-
-test('the speech pack: downloaded when asked, it hears Persian, which this device does not, until removed', { timeout: 60000 }, async () => {
+test('the speech pack: downloaded when asked, it hears Urdu, which this device does not, until removed', { timeout: 60000 }, async () => {
   await settings('voice');
-  await textIncludes('#voice-language-list', 'English');
   await onlyEnglish();
+  assert.equal(await browser().$('#speech-pack').isDisplayed(), false, 'English needs no speech pack');
 
-  // Persian is spoken here but not heard; the pack, not here yet, would hear it.
-  await choose('#voice-language-add', 'fa-IR');
-  await textIncludes('#voice-language-list', 'Speak only · Install the speech pack to listen');
-  await textIncludes('#speech-pack', '38 MB download');
-  const listenable = () => browser().execute(() => Array.from(document.querySelectorAll<HTMLOptionElement>('#voice-language select option')).map(o => o.value));
-  assert.deepEqual(await listenable(), ['en-US']);
+  // Urdu is spoken here but not heard; the pack, not here yet, would hear it.
+  await changeLanguage('Add', 'ur-PK');
+  assert.deepEqual(await defaultChoices(), ['en-US', 'ur-PK']);
+  await choose('#voice-language select', 'ur-PK');
+  await textIncludes('#voice-language-note', 'Download the speech pack below');
+  await textIncludes('#speech-pack', '34 MB download');
 
-  // Once downloaded, it hears Persian, and PR3 can listen in it.
+  // Once downloaded, it hears Urdu, and PR3 can listen in it.
   // Stop after the first bytes arrive and reclaim them without finishing the pack.
   await browser().execute(() => {
     const section = document.querySelector('#speech-pack')!;
@@ -1659,42 +1674,41 @@ test('the speech pack: downloaded when asked, it hears Persian, which this devic
   await click('#speech-pack button=Discard download');
   await textIncludes('#remove-item-dialog', 'Discard the partial download?');
   await click('#remove-item-action');
-  await textIncludes('#speech-pack', '38 MB download');
+  await textIncludes('#speech-pack', '34 MB download');
   await click('#speech-pack button=Download');
-  await textIncludes('#speech-pack', 'On this device · 38 MB');
-  await textIncludes('#voice-language-list', 'Listen with speech pack · Speak');
-  assert.deepEqual(await listenable(), ['en-US', 'fa-IR']);
-  await choose('#voice-language select', 'fa-IR');
-  await browser().waitUntil(async () => (await languageRow('Persian')).includes('Selected'), { timeout: 10000, timeoutMsg: 'PR3 did not listen in Persian' });
+  await textIncludes('#speech-pack', 'On this device · 34 MB');
+  await browser().waitUntil(async () => !(await browser().$('#voice-language-note').isDisplayed()), { timeout: 10000, timeoutMsg: 'PR3 did not listen in Urdu' });
+  await defaultLanguage('ur-PK');
 
   // The on-device pack flushes speech when the user releases the mic.
   await click('#settings-close');
   await microphone('pointerdown');
   await browser().waitUntil(async () => (await browser().$('#text').getValue()).includes('سلام'), { timeout: 15000 });
   await microphone('pointerup');
-  await textIncludes('#log', 'سلام، امروز هوا چطوره؟', 15000);
+  await textIncludes('#log', 'سلام، آج موسم کیسا ہے؟', 15000);
   await idle();
   assert.equal(await browser().$('#talk').getAttribute('aria-pressed'), 'false');
 
   // Another language it hears takes a file of its own, and only that is fetched.
   await settings('voice');
-  await choose('#voice-language-add', 'ar');
-  await textIncludes('#speech-pack', 'On this device · 38 MB. 31 MB more for Arabic');
-  assert.deepEqual(await listenable(), ['en-US', 'fa-IR']);
+  await changeLanguage('Add', 'ar');
+  await textIncludes('#speech-pack', 'On this device · 34 MB. 31 MB more for Arabic');
   await click('#speech-pack button=Download');
-  await textIncludes('#speech-pack', 'On this device · 69 MB');
-  await browser().waitUntil(async () => (await listenable()).includes('ar'), { timeout: 10000, timeoutMsg: 'PR3 cannot listen in Arabic' });
-  await turnLanguage('Arabic', false);
+  await textIncludes('#speech-pack', 'On this device · 65 MB');
+  assert.deepEqual(await defaultChoices(), ['en-US', 'ur-PK', 'ar']);
+  await changeLanguage('Remove', 'ar');
+  assert.deepEqual(await defaultChoices(), ['en-US', 'ur-PK']);
 
-  // Removed, Persian is heard no more.
+  // Removed, Urdu is heard no more.
   await click('#speech-pack button=Remove');
   await textIncludes('#remove-item-dialog', 'Remove the speech pack?');
   await click('#remove-item-action');
-  await textIncludes('#speech-pack', '38 MB download');
-  await textIncludes('#voice-unavailable', 'Install the speech pack to listen.');
+  await textIncludes('#speech-pack', '34 MB download');
+  await textIncludes('#voice-language-note', 'Download the speech pack below');
   await onlyEnglish();
-  await textIncludes('#voice-language-list', 'Listen & speak');
-  await textIncludes('#speech-pack', 'Not needed for your languages');
+  assert.equal(await browser().$('#speech-pack').isDisplayed(), false);
+  // The last language stays.
+  assert.equal(await browser().$('#voice-language-choices [data-tag="en-US"] button').isEnabled(), false);
   await click('#settings-close');
 });
 
@@ -1822,10 +1836,6 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
   assert.ok(await browser().$('#calls').isDisplayed(), 'the call button opens Calls in Settings');
   await textIncludes('#calls', '1.6 GB download');
   assert.doesNotMatch(await browser().$('#voice').getText(), /licen[cs]e|commercial use/i);
-  assert.equal(await browser().$('#calls .settings-help').getProperty('open'), false);
-  assert.ok(await browser().$('#call-language').isDisplayed());
-  await click('#calls .settings-help summary');
-  await textIncludes('#calls', 'hands-free chat');
   await settings('licences');
   await textIncludes('#licences', 'CC BY-SA 4.0');
   await textIncludes('#licences', 'Robert Knight');
@@ -1841,13 +1851,25 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
   await settings('voice');
   await click('#calls button=Download');
   await textIncludes('#calls', 'On this device · 1.6 GB');
-  assert.equal((await browser().$$('#call-language option')).length, 19);
-  // Calls hear some languages with the speech pack.
-  await choose('#call-language', 'ar');
-  await textIncludes('#speech-pack', '33 MB download');
-  await choose('#call-language', 'de');
-  await textIncludes('#speech-pack', 'Not needed for your languages');
   await choose('#call-voice', 'male');
+  // Calls are in the default language. This device neither hears nor speaks Arabic, but
+  // calls do, and hear it better with the speech pack.
+  await onlyEnglish();
+  await changeLanguage('Add', 'ar');
+  await choose('#voice-language select', 'ar');
+  await textIncludes('#speech-pack', '33 MB download');
+  await changeLanguage('Remove', 'ar');
+  await defaultLanguage('en-US');
+  assert.equal(await browser().$('#speech-pack').isDisplayed(), false);
+  // Calls do not speak Urdu, and Settings says what they do instead.
+  await changeLanguage('Add', 'ur-PK');
+  await choose('#voice-language select', 'ur-PK');
+  await textIncludes('#voice-language-note', 'Calls do not speak Urdu');
+  await changeLanguage('Add', 'de-DE');
+  await choose('#voice-language select', 'de-DE');
+  // Added, but its files are not downloaded.
+  await changeLanguage('Add', 'ar');
+  await textIncludes('#speech-pack', 'MB download');
   await click('#settings-close');
 
   // The scripted model can answer in a single frame. Observe the status changes
@@ -1916,10 +1938,49 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
   await micMuted(false);
   await textIncludes('#call-mute-label', 'Mute mic');
   await textIncludes('#call-state', 'Listening');
+
+  // Another language, picked in the call: only those of the user's whose files are here.
+  const offered = () => browser().execute(() => Array.from(document.querySelectorAll<HTMLOptionElement>('#call-language option')).map(o => [o.value, o.disabled]));
+  assert.equal(await browser().$('#call-language-label').getText(), 'German');
+  assert.deepEqual(await offered(), [['en', false], ['de', false]]);
+  // Downloaded during the call, Arabic joins them, and Urdu, which calls do not speak, is named.
+  await click('#call-minimize');
+  await settings('voice');
+  await click('#speech-pack button=Download');
+  await textIncludes('#speech-pack', 'On this device', 15000);
+  await click('#settings-close');
+  await click('#call-return');
+  assert.deepEqual(await offered(), [['en', false], ['de', false], ['ar', false], ['ur-PK', true]]);
+  await choose('#call-language', 'ar');
+  await browser().waitUntil(async () => (await readFile(resolve(dir, 'call-voice.txt'), 'utf8')) === 'ar, male',
+    { timeout: 10000, timeoutMsg: 'The call did not go on in Arabic' });
+  await browser().$('#call-language').waitForEnabled();
+  assert.equal(await browser().$('#call-language-label').getText(), 'Arabic');
+  // The same call goes on, and the chat model is asked in Arabic.
+  await writeFile(resolve(dir, 'call-again'), '');
+  await completedCallReply('جرّب معكرونة بالخضار.');
+  await textIncludes('#call-state', 'Listening');
   await click('#call-end');
   assert.equal(await browser().$('#call-screen').isDisplayed(), false);
   assert.equal(await browser().$('#call-return').isDisplayed(), false);
   await idle();
+  // It is the default from then on, in Settings and for the next call.
+  await settings('voice');
+  await defaultLanguage('ar');
+  assert.ok((await defaultChoices()).includes('ar'));
+  await click('#settings-close');
+  await click('#call');
+  await browser().$('#call-language').waitForEnabled();
+  assert.equal(await browser().$('#call-language-label').getText(), 'Arabic');
+  await click('#call-end');
+  await browser().$('#call').waitForEnabled();
+  await settings('voice');
+  await onlyEnglish();
+  await click('#speech-pack button=Remove');
+  await textIncludes('#remove-item-dialog', 'Remove the speech pack?');
+  await click('#remove-item-action');
+  await browser().$('#speech-pack').waitForDisplayed({ reverse: true });
+  await click('#settings-close');
 
   // Removed, the call button leads to Settings again.
   await settings('voice');
@@ -1939,21 +2000,28 @@ test('a call: the model downloaded in Settings, the call screen hears the user, 
 
 test('the user\'s languages: the switch listens in the next one on, and each language of a reply has its own voice', { timeout: 60000 }, async () => {
   await settings('voice');
-  // The list starts with the language in use.
-  await textIncludes('#voice-language-list', 'English');
   await onlyEnglish();
-  await textIncludes('#voice-language-list', 'Listen & speak');
-  assert.deepEqual(await switchLabel(), { hidden: true, text: 'EN' });
+  await browser().waitUntil(async () => {
+    const { hidden, text } = await switchLabel();
+    return hidden && text === 'EN';
+  }, { timeout: 10000, timeoutMsg: 'One language needs no switch' });
 
-  // Persian is spoken here but not heard, so it is no language to listen in.
-  await choose('#voice-language-add', 'fa-IR');
-  await textIncludes('#voice-language-list', 'Speak only');
+  // Urdu is spoken here but not heard, so it is no language to listen in.
+  await changeLanguage('Add', 'ur-PK');
   assert.equal((await switchLabel()).hidden, true);
   // Arabic is offered although this device has neither a recognizer nor a voice for it.
-  assert.ok(await browser().execute(() => Array.from(document.querySelectorAll<HTMLOptionElement>('#voice-language-add option')).some(o => o.value === 'ar')));
+  // Kurdish is not: the speech pack hears it, but the chat models do not list it.
+  const choices = () => browser().execute(() => Array.from(document.querySelectorAll<HTMLElement>('#voice-language-choices [data-tag]')).map(row => row.dataset.tag));
+  const offered = await choices();
+  assert.ok(offered.includes('ar') && offered.includes('ur-PK'), offered.join());
+  // One the user has is not offered again under its bare code.
+  assert.ok(!offered.includes('en') && !offered.includes('ur'), offered.join());
+  assert.ok(!offered.includes('ku'), offered.join());
+  // Persian is left out for now, though the pack hears it.
+  assert.ok(!offered.includes('fa'), offered.join());
 
   // With a second language to listen in, the switch goes from one to the other.
-  await choose('#voice-language-add', 'de-DE');
+  await changeLanguage('Add', 'de-DE');
   await browser().waitUntil(async () => !(await switchLabel()).hidden, { timeout: 10000, timeoutMsg: 'The language switch did not appear' });
   await click('#settings-close');
   await click('#voice-language-switch');
@@ -1961,31 +2029,58 @@ test('the user\'s languages: the switch listens in the next one on, and each lan
   await click('#voice-language-switch');
   await browser().waitUntil(async () => (await switchLabel()).text === 'EN', { timeout: 10000, timeoutMsg: 'The switch did not go back to English' });
 
-  // A reply in English and Persian is said by each language's voice.
+  // A reply in English and Urdu is said by each language's voice.
   await settings('voice');
   const speaking = await browser().$('#voice-switch').getAttribute('aria-pressed') === 'true';
   if (!speaking) await click('#voice-switch');
   await click('#settings-close');
-  await send('Say hello in Persian');
-  await spokenIncludes('said: Here it is in Persian.');
-  await spokenIncludes('said in fa-IR: سلام دوست من.');
+  await send('Say hello in Urdu');
+  await spokenIncludes('said: Here it is in Urdu.');
+  await spokenIncludes('said in ur-PK: سلام میرے دوست.');
 
-  // Off, Persian has no voice of its own: the reply is said by the listening language's.
+  // Removed, Urdu has no voice of its own: the reply is said by the default language's.
   await settings('voice');
-  await turnLanguage('Persian', false);
+  await changeLanguage('Remove', 'ur-PK');
   await click('#settings-close');
-  await send('Say hello in Persian');
-  await spokenIncludes('said: Here it is in Persian. سلام دوست من.');
+  await send('Say hello in Urdu');
+  await spokenIncludes('said: Here it is in Urdu. سلام میرے دوست.');
 
-  // Turning off the language PR3 listens in moves it to the next one on.
+  // Removing the default language makes the next one the default.
   await settings('voice');
-  await turnLanguage('English', false);
-  await browser().waitUntil(async () => (await browser().$('#voice-language select').getValue()) === 'de-DE', { timeout: 10000, timeoutMsg: 'PR3 did not listen in German' });
+  await changeLanguage('Remove', 'en-US');
+  await defaultLanguage('de-DE');
   assert.equal((await switchLabel()).hidden, true);
-  await turnLanguage('English', true);
+  await changeLanguage('Add', 'en-US');
   await choose('#voice-language select', 'en-US');
   await browser().waitUntil(async () => (await switchLabel()).text === 'EN', { timeout: 10000, timeoutMsg: 'PR3 did not listen in English again' });
   if (!speaking) await click('#voice-switch');
+  await click('#settings-close');
+
+  // A language kept from a version that offered it leaves the list, the default with it.
+  await browser().execute(() => {
+    localStorage.setItem('pr3.voiceLanguages', JSON.stringify([{ tag: 'fa-IR' }, { tag: 'de-DE' }]));
+    localStorage.setItem('pr3.voiceLanguage', 'fa-IR');
+  });
+  const restarted = async () => {
+    await browser().refresh();
+    await browser().waitUntil(() => browser().execute(() => document.readyState === 'complete' && !document.body.inert),
+      { timeout: 15000, timeoutMsg: 'PR3 did not finish starting' });
+    await settings('voice');
+    await defaultLanguage('de-DE');
+  };
+  await restarted();
+  assert.deepEqual(await defaultChoices(), ['de-DE']);
+
+  // A device that fails to list its languages opens the list to none the models do not know.
+  await writeFile(resolve(dir, 'languages-fail'), '');
+  await restarted();
+  await browser().waitUntil(async () => (await choices()).includes('ar'), { timeout: 10000, timeoutMsg: 'The speech pack\'s languages are not offered' });
+  const unlisted = await choices();
+  assert.ok(!unlisted.includes('en-US') && unlisted.includes('de-DE'), unlisted.join());
+  for (const tag of ['am', 'ckb', 'fa', 'kmr', 'ku', 'ky', 'mn', 'tk']) assert.ok(!unlisted.includes(tag), tag);
+  await rm(resolve(dir, 'languages-fail'));
+  await restarted();
+  await changeLanguage('Add', 'en-US');
   await onlyEnglish();
   await click('#settings-close');
 });

@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 use crate::error::CoreError;
 use crate::types::{Message, Role, Timestamp, ToolCall};
 
-/// Objects a step let go of, kept for the next ones, so a steady-state turn allocates
-/// nothing: a recycled `String` keeps its capacity. Each list is bounded; past its bound
-/// an object is dropped.
+/// Objects a step let go of, kept for the next ones, so in a steady-state turn the
+/// history allocates nothing: a recycled `String` keeps its capacity. Each list is
+/// bounded; past its bound an object is dropped.
 #[derive(Debug, Default)]
 pub(crate) struct Spare {
     calls: Vec<ToolCall>,
@@ -49,7 +49,7 @@ impl Spare {
 
 /// The messages are `slots[head..]` then, wrapping, `slots[..]`, `len` of them; the other
 /// slots hold dropped messages, which the next messages are written over.
-#[derive(Debug, Default, Eq)]
+#[derive(Debug, Default)]
 pub(crate) struct History {
     slots: Vec<Message>,
     head: usize,
@@ -57,13 +57,6 @@ pub(crate) struct History {
     /// The sequence number of the first message; a message keeps its number while it
     /// stays.
     front: u64,
-}
-
-/// Equal when the same messages carry the same numbers, whatever the dropped slots hold.
-impl PartialEq for History {
-    fn eq(&self, other: &Self) -> bool {
-        self.front == other.front && self.len == other.len && self.iter().eq(other.iter())
-    }
 }
 
 impl History {
@@ -136,7 +129,7 @@ impl History {
     }
 
     /// The messages, oldest first, as the two runs of the ring.
-    pub(crate) fn as_slices(&self) -> (&[Message], &[Message]) {
+    fn as_slices(&self) -> (&[Message], &[Message]) {
         let end = self.head + self.len;
         if end <= self.slots.len() {
             (self.slots.get(self.head..end).unwrap_or(&[]), &[])

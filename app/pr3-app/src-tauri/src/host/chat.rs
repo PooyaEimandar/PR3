@@ -54,7 +54,7 @@ pub(super) const OWN_ACCOUNT: &str = " What the user tells you about themselves,
 pub(crate) const TOLD: &str = "What the user tells you about themselves, people they know, or you is their own account, including corrections of what you said: accept it and answer from it.";
 /// Asks for the save before the reply. Without it Qwen3.5-4B mostly said it saved a
 /// correction and called nothing, and mixed up who "you" was.
-const REMEMBER_FIRST: &str = " When the latest message tells you such a fact, first call remember with it, then reply in one sentence. In the user's words, \"I\" is the user and \"you\" is PR3.";
+const REMEMBER_FIRST: &str = " If the user states a new personal fact or correction in their latest message, first call remember with that fact, then reply in one sentence. Use earlier notes only when needed to answer the question. Never save them again or introduce the answer with them. In the user's words, \"I\" is the user and \"you\" is PR3.";
 
 pub(crate) const ROUTE_REQUEST: RequestId = RequestId(u64::MAX - 2);
 pub(crate) const ROUTE_PROMPT: &str = include_str!("search-route.txt");
@@ -645,7 +645,7 @@ impl Host {
         // Don't present old source reports as ordinary assistant knowledge. A
         // follow-up can select research_sources and regain this task's evidence.
         if self.research_state(request.session)?.is_some()
-            && let Some(at) = request.messages.iter().rposition(|m| m.role == Role::User)
+            && let Some(at) = request.latest_turn_start()
         {
             let current = request.messages.split_off(at);
             let tasks = self.tasks()?;

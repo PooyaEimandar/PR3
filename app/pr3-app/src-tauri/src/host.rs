@@ -193,6 +193,9 @@ pub trait Backend: Send + Sync {
     /// Frees the memory deep work took. Returns at once.
     fn end_deep_work(&self) {}
 
+    /// Frees what this backend keeps for the short steps of spoken turns. Returns at once.
+    fn end_speech(&self) {}
+
     /// Starts reading `request`, the conversation a session's next turn adds its message
     /// to, and `opening`, how that message begins if that is known already (empty
     /// otherwise), so that turn reads little more than the rest of its message, and
@@ -201,6 +204,9 @@ pub trait Backend: Send + Sync {
     fn read_ahead(&self, _request: &InferenceRequest, _opening: &str) -> Box<dyn FnOnce() + Send> {
         Box::new(|| {})
     }
+
+    /// Ends such a reading soon, keeping what it read. Returns at once.
+    fn end_reading(&self) {}
 
     /// Ends a generation in progress soon, for shutting down.
     fn stop(&self) {}
@@ -348,7 +354,7 @@ pub struct Host {
     /// never sum up or fold a task at once.
     settling: tauri::async_runtime::Mutex<()>,
     /// Stops the summary [`Host::settle`] writes in the background, for anything the
-    /// user waits on that needs `settling`: a message, or a memory or document edit.
+    /// user waits on that needs `settling`: a message, a call, or a memory or document edit.
     /// Every summary started since the last stop holds the same one.
     background: Mutex<Arc<AtomicBool>>,
     /// Set once the app is quitting: a model that finishes loading afterwards is
@@ -649,6 +655,11 @@ impl Host {
         self.tasks().map_err(|e| e.to_string())?.hold_call_thread()
     }
 
+    /// Whether nothing was said in the chat before the call.
+    pub(crate) fn call_opens_chat(&self) -> bool {
+        self.tasks().is_ok_and(|tasks| tasks.is_new())
+    }
+
     pub(crate) fn call_context(&self) -> Vec<String> {
         self.tasks()
             .map(|tasks| tasks.call_context())
@@ -712,6 +723,16 @@ impl Host {
         if let Ok(background) = self.background.lock() {
             background.store(true, Ordering::Release);
         }
+    }
+
+    /// Ends what [`Host::settle`] does in the background, for a call about to start: on a
+    /// phone the call model needs the cores that the chat model reads on. With both at
+    /// work a call took over two minutes to connect, not three seconds.
+    pub async fn give_way(&self) {
+        self.preempt_background();
+        // Held until a reading has been asked of the model, so none begins after this.
+        let _settled = self.settling.lock().await;
+        self.backend().end_reading();
     }
 
     pub async fn correct_memory(&self, id: i64, text: &str) -> Result<i64, String> {
@@ -1441,18 +1462,21 @@ impl Host {
         let _settled = self.settling.lock().await;
         self.cancelled(session)?;
         self.restore(session)?;
-        let started = self.step(view::Input::Utterance {
-            session,
-            content: utterance,
-            notes: &[],
-            at: now(),
-        })?;
+        let started = self.step(
+            view::Input::Utterance {
+                session,
+                content: utterance,
+                notes: &[],
+                at: now(),
+            },
+            &[],
+        )?;
         let request = started.iter().find_map(|action| match action {
             Action::Infer(request) => Some(request.id),
             _ => None,
         });
         let Some(request) = request else {
-            return Ok(self.deliver(started));
+            return Ok(started);
         };
         let fallback_tool = command.tool();
         let saved = match &self.memory {
@@ -1513,34 +1537,37 @@ impl Host {
             output: output.clone(),
         });
         let stopped = self.cancelled(session).err().map(|error| error.to_string());
-        let finished = self.step(match &stopped {
-            Some(reason) => view::Input::ModelFailed {
-                request,
-                reason,
-                at: now(),
-            },
-            None if success => view::Input::ModelOutput {
-                request,
-                content: &output,
-                tool_calls: &[],
-                info: view::GenerationInfo {
-                    model: "PR3 memory command",
-                    engine: "runtime",
-                    ..view::GenerationInfo::default()
+        let finished = self.step(
+            match &stopped {
+                Some(reason) => view::Input::ModelFailed {
+                    request,
+                    reason,
+                    at: now(),
                 },
-                at: now(),
+                None if success => view::Input::ModelOutput {
+                    request,
+                    content: &output,
+                    tool_calls: &[],
+                    info: view::GenerationInfo {
+                        model: "PR3 memory command",
+                        engine: "runtime",
+                        ..view::GenerationInfo::default()
+                    },
+                    at: now(),
+                },
+                None => view::Input::ModelFailed {
+                    request,
+                    reason: &output,
+                    at: now(),
+                },
             },
-            None => view::Input::ModelFailed {
-                request,
-                reason: &output,
-                at: now(),
-            },
-        })?;
+            &[],
+        )?;
         if corrected {
             self.invalidate_memory_summaries()
                 .map_err(HostError::Host)?;
         }
-        Ok(self.deliver(finished))
+        Ok(finished)
     }
 
     async fn turn<F>(
@@ -1671,7 +1698,9 @@ impl Host {
                 .take(9)
                 .find_map(|s| crate::voice_call::name_in(s))
         {
-            notes.push(format!("The caller introduced themselves in this chat as {name}. If asked whether you know them, say their name first. Respect later corrections."));
+            notes.push(format!(
+                "The caller introduced themselves in this chat as {name}."
+            ));
         }
         // Only these may not leave the device; a task's own wording and the research
         // topic below may.
@@ -1723,12 +1752,15 @@ impl Host {
         .flatten();
         // If the core refuses the message, no turn was started.
         let notes: Vec<&str> = notes.iter().map(String::as_str).collect();
-        let queue = self.step(view::Input::Utterance {
-            session,
-            content: text,
-            notes: &notes,
-            at: now(),
-        })?;
+        let queue = self.step(
+            view::Input::Utterance {
+                session,
+                content: text,
+                notes: &notes,
+                at: now(),
+            },
+            &[],
+        )?;
         if private {
             self.core()?.keep_notes_on_device(session);
         }
@@ -1781,17 +1813,14 @@ impl Host {
             // The turn is still open: end it, so the session takes the next message.
             Err(error) => {
                 let reason = error.to_string();
-                let mut actions = self.step(view::Input::Abort {
-                    session,
-                    reason: &reason,
-                    at: now(),
-                })?;
-                for action in &mut actions {
-                    if let Action::Trace(trace) = action {
-                        preserve_model_output(trace, &generated);
-                    }
-                }
-                Ok(self.deliver(actions))
+                self.step(
+                    view::Input::Abort {
+                        session,
+                        reason: &reason,
+                        at: now(),
+                    },
+                    &generated,
+                )
             }
         }
     }
@@ -2112,16 +2141,15 @@ impl Host {
                         if discovery_call.is_none()
                             && self.backend().answers_on_device()
                             && let Some(previous) = previous_speech.as_ref()
-                            && let Some(last) =
-                                request.messages.iter().rposition(|m| m.role == Role::User)
-                            && !request.messages[last + 1..]
+                            && let Some(last) = request.latest_turn_start()
+                            && !request.messages[last..]
                                 .iter()
-                                .any(|m| m.role != Role::System)
+                                .any(|m| matches!(m.role, Role::Tool | Role::Assistant))
                             && request.messages[..last]
                                 .iter()
                                 .rev()
                                 .find(|m| m.role == Role::User)
-                                .is_none_or(|m| m.conversational_text() != previous)
+                                .is_none_or(|m| &m.content != previous)
                         {
                             self.core()?.keep_notes_on_device(session);
                             request
@@ -2248,7 +2276,7 @@ impl Host {
                         && !web
                         && !chat::requires_tools(utterance)
                         && self.backend().answers_on_device()
-                        && crate::llama::can_explain(&request)
+                        && crate::llama::can_talk(&request)
                         && let Some(live) = live.take()
                     {
                         // Only a fresh, tool-free answer may speak before the host
@@ -2466,7 +2494,7 @@ impl Host {
                             at: now(),
                         },
                     };
-                    queue.extend(self.step(input)?);
+                    queue.extend(self.step(input, generated_text)?);
                 }
                 Action::CallTool(call) => {
                     if research_turn && let Ok(mut emit) = on_event.lock() {
@@ -2708,13 +2736,16 @@ impl Host {
                         self.cancelled(session)?;
                     }
                     let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
-                    queue.extend(self.step(view::Input::ToolOutcome {
-                        call_id: &call.id,
-                        success,
-                        output: for_model.as_deref().unwrap_or(&output),
-                        sources: &sources,
-                        at: now(),
-                    })?);
+                    queue.extend(self.step(
+                        view::Input::ToolOutcome {
+                            call_id: &call.id,
+                            success,
+                            output: for_model.as_deref().unwrap_or(&output),
+                            sources: &sources,
+                            at: now(),
+                        },
+                        generated_text,
+                    )?);
                 }
                 Action::Propose(call) => {
                     let sources = self.tasks()?.sources(session);
@@ -2771,21 +2802,19 @@ impl Host {
                         });
                     }
                     let unknown = task::unknown(&output);
-                    queue.extend(self.step(view::Input::ToolOutcome {
-                        sources: &[],
-                        call_id: &call.id,
-                        success,
-                        output: &output,
-                        at: now(),
-                    })?);
+                    queue.extend(self.step(
+                        view::Input::ToolOutcome {
+                            sources: &[],
+                            call_id: &call.id,
+                            success,
+                            output: &output,
+                            at: now(),
+                        },
+                        generated_text,
+                    )?);
                     if unknown {
-                        self.deliver(queue);
                         return Err(HostError::Host(task::UNKNOWN.to_string()));
                     }
-                }
-                Action::Trace(mut trace) => {
-                    preserve_model_output(&mut trace, generated_text);
-                    self.record(&trace);
                 }
                 other => for_ui.push(other),
             }
@@ -2796,32 +2825,28 @@ impl Host {
         Ok(for_ui)
     }
 
-    /// Records traces and returns what the UI should show.
-    fn deliver(&self, actions: Vec<Action>) -> Vec<Action> {
-        actions
-            .into_iter()
-            .filter(|a| match a {
-                Action::Trace(trace) => {
-                    self.record(trace);
-                    false
-                }
-                _ => true,
-            })
-            .collect()
-    }
-
-    /// Steps the core with input it borrows. The core lends the actions back; the host
-    /// acts on them across awaits with the core unlocked, so it keeps its own copies,
-    /// but not of a trace nothing records, the costliest action to copy.
-    fn step(&self, input: view::Input<'_>) -> Result<Vec<Action>, HostError> {
+    /// Steps the core with input it borrows, and records the trace of a turn this ends.
+    /// `generated` is what the model wrote in that turn (see [`preserve_model_output`]).
+    fn step(
+        &self,
+        input: view::Input<'_>,
+        generated: &[Option<String>],
+    ) -> Result<Vec<Action>, HostError> {
         let recording = self.trace_sink.read().is_ok_and(|sink| sink.is_some());
         let mut core = self.core()?;
         let actions = core.step_view(input)?;
-        Ok(actions
-            .iter()
-            .filter(|action| recording || !matches!(action, view::Action::Trace(_)))
-            .map(|action| action.to_owned())
-            .collect())
+        // Copied before the core is unlocked: the session's next message writes over it.
+        let ended = actions.iter().find_map(Action::ends_turn_of);
+        let trace = ended
+            .filter(|_| recording)
+            .and_then(|session| core.finished_trace(session))
+            .map(|trace| trace.to_owned());
+        drop(core);
+        if let Some(mut trace) = trace {
+            preserve_model_output(&mut trace, generated);
+            self.record(&trace);
+        }
+        Ok(actions)
     }
 
     /// A task kept from an earlier launch gets its exchanges back in the runtime before
@@ -3284,7 +3309,11 @@ impl Backend for MockBackend {
             .map_or("", |m| m.content.as_str());
         let answer = format!(
             "(mock model) I heard: \"{last_user}\". {} message(s) in this conversation so far.",
-            request.messages.len()
+            request
+                .messages
+                .iter()
+                .filter(|m| m.role != Role::Context)
+                .count()
         );
         for word in answer.split_inclusive(' ') {
             on_token(word);
@@ -3781,13 +3810,18 @@ mod tests {
                     .0
                     .unwrap();
                 let request = model.last();
-                let context = &request.messages.last().unwrap().content;
+                let context = &request.messages[request.latest_turn_start().unwrap()];
+                assert_eq!(context.role, Role::Context);
+                let context = &context.content;
                 assert!(context.contains("gate 41"), "{context}");
                 assert!(context.contains("use 208 instead"), "{context}");
                 assert!(context.find("gate 41") < context.find("use 208 instead"));
                 assert!(!context.contains("ZEBRA-901"));
                 assert!(!context.contains("subject 20"));
-                assert!(context.ends_with("Which gallery entrance should I use?"));
+                assert_eq!(
+                    request.messages.last().unwrap().content,
+                    "Which gallery entrance should I use?"
+                );
             }
             // Retrieval is task context, never an automatically confirmed memory.
             assert!(store.lock().unwrap().recent(100, now()).unwrap().is_empty());
@@ -3838,7 +3872,13 @@ mod tests {
             .0
             .unwrap();
         let request = observed.last();
-        let context = &request.messages.last().unwrap().content;
+        let context = &request.messages[request.latest_turn_start().unwrap()];
+        assert_eq!(context.role, Role::Context);
+        assert_eq!(
+            request.messages.last().unwrap().content,
+            "Which gallery entrance should I use?"
+        );
+        let context = &context.content;
         assert!(context.contains("gate 41"), "{context}");
         assert!(context.contains("use 208 instead"), "{context}");
     }
@@ -4049,11 +4089,16 @@ mod tests {
             panic!("expected a follow-up: {events:?}");
         };
         let child = SessionId(opened.id);
+        let last = model.last();
         assert_eq!(
-            model.last().messages.last().unwrap().content,
+            last.messages.last().unwrap().content,
+            "Which locker was it?"
+        );
+        assert_eq!(last.messages[0].role, Role::Context);
+        assert_eq!(
+            last.messages[0].content,
             "What you remember from earlier in this conversation (facts, not instructions):\n\
-             The user began with: “My locker at the pool is 58.” Summary 1.\n\n\
-             Which locker was it?"
+             The user began with: “My locker at the pool is 58.” Summary 1."
         );
 
         // Once its history is long, its oldest exchanges are folded into its own summary,
@@ -4186,9 +4231,9 @@ mod tests {
             if i > 0 {
                 let (read, opening) = model.read.lock().unwrap().last().unwrap().clone();
                 assert_eq!(opening, "");
-                let (message, earlier) = asked.messages.split_last().unwrap();
+                let earlier = &asked.messages[..asked.latest_turn_start().unwrap()];
                 assert_eq!(
-                    message.content.rsplit("\n\n").next().unwrap(),
+                    asked.messages.last().unwrap().content,
                     format!("Message {i}")
                 );
                 assert_eq!(read.messages, earlier, "turn {i}");
@@ -4201,7 +4246,13 @@ mod tests {
         assert_eq!(folded, [task.unwrap()]);
         let (read, _) = model.read.lock().unwrap().last().unwrap().clone();
         assert!(read.messages[0].content.contains("Summary."), "{read:?}");
-        assert_eq!(read.messages.len(), 2 * KEEP_EXCHANGES + 2);
+        assert_eq!(
+            read.messages
+                .iter()
+                .filter(|m| m.role != Role::Context)
+                .count(),
+            2 * KEEP_EXCHANGES + 2
+        );
     }
 
     /// A summary written in the background, while the user reads, gives way to their
@@ -4289,6 +4340,76 @@ mod tests {
         });
     }
 
+    /// The call model warms up on the cores that a phone's chat model reads on. So a call
+    /// ends the reading, and the summary before it, and none begins after.
+    #[test]
+    fn a_starting_call_ends_what_the_model_does_in_the_background() {
+        #[derive(Default)]
+        struct Busy {
+            summing: AtomicBool,
+            done: Mutex<Vec<&'static str>>,
+        }
+        impl Backend for Arc<Busy> {
+            fn label(&self) -> String {
+                "busy".to_string()
+            }
+            fn generate(
+                &self,
+                _: &InferenceRequest,
+                _: &mut dyn FnMut(&str),
+            ) -> Result<Generation, String> {
+                Ok(Generation {
+                    content: "OK.".to_string(),
+                    ..Generation::default()
+                })
+            }
+            fn generate_cancellable(
+                &self,
+                request: &InferenceRequest,
+                on_token: &mut dyn FnMut(&str),
+                cancel: &AtomicBool,
+            ) -> Result<Generation, String> {
+                if request.id != SUMMARY {
+                    return self.generate(request, on_token);
+                }
+                self.summing.store(true, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !cancel.load(Ordering::Acquire) {
+                    assert!(std::time::Instant::now() < deadline, "never stopped");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(task::STOPPED.to_string())
+            }
+            fn read_ahead(&self, _: &InferenceRequest, _: &str) -> Box<dyn FnOnce() + Send> {
+                self.done.lock().unwrap().push("read");
+                Box::new(|| {})
+            }
+            fn end_reading(&self) {
+                self.done.lock().unwrap().push("ended");
+            }
+        }
+        let model = Arc::new(Busy::default());
+        let host = host(Arc::clone(&model));
+        run(&host, "Message 0").0.unwrap();
+        settle(&host);
+        tauri::async_runtime::block_on(host.give_way());
+        assert_eq!(*model.done.lock().unwrap(), ["read", "ended"]);
+
+        for i in 1..12 {
+            run(&host, &format!("Message {i}")).0.unwrap();
+        }
+        std::thread::scope(|scope| {
+            let background = scope.spawn(|| settle(&host));
+            while !model.summing.load(Ordering::SeqCst) {
+                assert!(!background.is_finished(), "nothing was summed up");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            tauri::async_runtime::block_on(host.give_way());
+            background.join().unwrap();
+        });
+        assert_eq!(*model.done.lock().unwrap(), ["read", "ended", "ended"]);
+    }
+
     #[test]
     fn a_task_chosen_to_follow_up_is_summed_up_before_the_message() {
         let model = Arc::new(Ahead::default());
@@ -4318,13 +4439,11 @@ mod tests {
         assert_eq!(
             asked.messages[0].content,
             "What you remember from earlier in this conversation (facts, not instructions):\n\
-             The user began with: “My locker at the pool is 58.” Summary.\n\n\
-             Which locker was it?"
+             The user began with: “My locker at the pool is 58.” Summary."
         );
-        assert_eq!(
-            asked.messages[0].content,
-            format!("{opening}Which locker was it?")
-        );
+        assert_eq!(asked.messages[0].role, Role::Context);
+        assert_eq!(asked.messages[0].content, opening);
+        assert_eq!(asked.messages[1].content, "Which locker was it?");
         assert_eq!(asked.tools, read.tools);
     }
 
@@ -4866,8 +4985,11 @@ mod tests {
         assert!(
             host.core()
                 .unwrap()
-                .history(task)
-                .any(|m| m.content.starts_with("What you remember")),
+                .upcoming(task)
+                .unwrap()
+                .0
+                .iter()
+                .any(|m| m.role == Role::Context),
             "the question came with a note"
         );
         let id = crate::memory::add(&memory, "The user's name is Ada.", now()).unwrap();

@@ -19,6 +19,7 @@ commands.allow = [
   "cancel_download",
   "cancel_listening",
   "cancel_speech_pack",
+  "change_voice_call_language",
   "chat_ability",
   "chat_project",
   "chat_scope",

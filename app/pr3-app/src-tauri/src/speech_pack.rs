@@ -2,7 +2,7 @@
 //! languages each (`pr3_speech::Transcriber`), so PR3 can listen in languages this
 //! device's own recognizer does not hear, such as Persian and Arabic. A device has only
 //! the files its user's languages need. They are downloaded only when the user asks, in
-//! Settings under Voice, like a model: from their pinned repository and revision, kept
+//! Settings under Language & Voice, like a model: from their pinned repository and revision, kept
 //! only if their size and SHA-256 match, resumed when interrupted, and on a phone only on
 //! Wi-Fi unless the user allows mobile data. They live beside the models in the data
 //! folder's `model/`.
@@ -103,6 +103,8 @@ pub struct PackStatus {
     /// here.
     languages: Vec<String>,
     hears: Vec<String>,
+    /// The languages calls hear with it.
+    calls: Vec<String>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -138,15 +140,15 @@ impl SpeechPack {
         }
     }
 
-    /// The files `languages`, BCP 47 tags, and calls in `call` need; tags the pack does
+    /// The files `languages`, BCP 47 tags, and calls in `calls` need; tags the pack does
     /// not know need none.
-    fn needed(&self, languages: &[String], call: Option<&str>) -> Vec<Pinned> {
+    fn needed(&self, languages: &[String], calls: &[String]) -> Vec<Pinned> {
         let Some(pack) = &self.pack else {
             return Vec::new();
         };
         let mut files = Vec::new();
-        let call = call.filter(|tag| pack.in_calls(tag));
-        for tag in languages.iter().map(String::as_str).chain(call) {
+        let calls = calls.iter().filter(|tag| pack.in_calls(tag));
+        for tag in languages.iter().chain(calls) {
             if let Some((file, _)) = pack.recognizer(tag)
                 && !files.contains(&file)
             {
@@ -174,6 +176,11 @@ impl SpeechPack {
         tags
     }
 
+    /// The languages it can hear.
+    pub fn known(&self) -> Vec<String> {
+        self.languages(|_| true)
+    }
+
     /// The languages heard now: those whose files are here.
     pub fn hears(&self) -> Vec<String> {
         let Some(pack) = &self.pack else {
@@ -191,12 +198,16 @@ impl SpeechPack {
         self.languages(|name| here.iter().any(|file| file.file == name))
     }
 
-    /// The pack as Settings shows it, for what `languages` and calls in `call` need.
-    pub fn status(&self, languages: &[String], call: Option<&str>) -> PackStatus {
+    /// The pack as Settings shows it, for what `languages` and calls in `calls` need.
+    pub fn status(&self, languages: &[String], calls: &[String]) -> PackStatus {
         PackStatus {
-            files: self.files.status(&self.needed(languages, call)),
-            languages: self.languages(|_| true),
+            files: self.files.status(&self.needed(languages, calls)),
+            languages: self.known(),
             hears: self.hears(),
+            calls: self
+                .pack
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.calls.clone()),
         }
     }
 
@@ -231,7 +242,7 @@ impl SpeechPack {
     fn transcribe(&self, tag: &str) -> Option<Transcribe> {
         #[cfg(feature = "e2e")]
         if let Some(scripted) = &self.scripted {
-            let needed = self.needed(&[tag.to_string()], None);
+            let needed = self.needed(&[tag.to_string()], &[]);
             return self
                 .files
                 .has(&needed)
@@ -249,6 +260,12 @@ impl SpeechPack {
         &self,
         tag: &str,
     ) -> Option<Arc<dyn pr3_llamacpp::voice::Recognizer>> {
+        // The scripted talker supplies its own transcript, including after
+        // a language switch. Its simulated downloads have no model files.
+        #[cfg(feature = "e2e")]
+        if self.scripted.is_some() {
+            return None;
+        }
         if !self.pack.as_ref()?.in_calls(tag) {
             return None;
         }
@@ -291,15 +308,15 @@ impl SpeechPack {
         )))
     }
 
-    /// Starts downloading what `languages` and calls in `call` need in the background.
+    /// Starts downloading what `languages` and calls in `calls` need in the background.
     /// Once it is here, the language in use switches to the pack if only it hears it.
     pub fn download(
         &self,
         app: &AppHandle,
         languages: &[String],
-        call: Option<&str>,
+        calls: &[String],
     ) -> Result<(), String> {
-        let needed = self.needed(languages, call);
+        let needed = self.needed(languages, calls);
         self.files.download(app, &needed, crate::speech::reopen)
     }
 
@@ -330,9 +347,9 @@ impl SpeechPack {
 pub fn speech_pack_status(
     pack: tauri::State<'_, SpeechPack>,
     languages: Vec<String>,
-    call: Option<String>,
+    calls: Vec<String>,
 ) -> PackStatus {
-    pack.status(&languages, call.as_deref())
+    pack.status(&languages, &calls)
 }
 
 #[tauri::command]
@@ -340,9 +357,9 @@ pub fn download_speech_pack(
     app: AppHandle,
     pack: tauri::State<'_, SpeechPack>,
     languages: Vec<String>,
-    call: Option<String>,
+    calls: Vec<String>,
 ) -> Result<(), String> {
-    pack.download(&app, &languages, call.as_deref())
+    pack.download(&app, &languages, &calls)
 }
 
 #[tauri::command]
@@ -378,21 +395,23 @@ mod tests {
     fn a_device_needs_only_its_languages_files() {
         let dir = std::env::temp_dir().join(format!("pr3-pack-{}", std::process::id()));
         let pack = built_in(&dir);
-        let names = |languages: &[&str], call: Option<&str>| {
-            let files = pack.needed(&tags(languages), call);
+        let names = |languages: &[&str], calls: &[&str]| {
+            let files = pack.needed(&tags(languages), &tags(calls));
             files.into_iter().map(|f| f.file).collect::<Vec<_>>()
         };
         let detector = "silero_vad.onnx.gz";
-        assert_eq!(names(&["fa-IR"], None), ["fa.tzf.gz", detector]);
+        assert_eq!(names(&["fa-IR"], &[]), ["fa.tzf.gz", detector]);
         // Two languages of one file, and a language no recognizer hears.
         assert_eq!(
-            names(&["fr", "de-DE", "sw"], None),
+            names(&["fr", "de-DE", "sw"], &[]),
             ["fr-de.tzf.gz", detector]
         );
         // Calls need a file only where they hear with the pack.
-        assert_eq!(names(&[], Some("ar")), ["ar.tzf.gz", detector]);
-        assert!(names(&[], Some("en-GB")).is_empty() && names(&["sw"], None).is_empty());
-        let status = pack.status(&tags(&["fa"]), None);
+        assert_eq!(names(&[], &["ar", "en-GB"]), ["ar.tzf.gz", detector]);
+        assert_eq!(names(&["ar"], &["ar-EG"]), ["ar.tzf.gz", detector]);
+        assert!(names(&[], &["en-GB"]).is_empty() && names(&["sw"], &[]).is_empty());
+        let status = pack.status(&tags(&["fa"]), &[]);
+        assert!(status.calls.iter().any(|t| t == "ar") && !status.calls.iter().any(|t| t == "en"));
         assert!(status.files.offered);
         assert!(status.languages.iter().any(|t| t == "fa"));
         assert!(status.languages.iter().all(|t| !t.contains('-')));

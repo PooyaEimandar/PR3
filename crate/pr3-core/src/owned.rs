@@ -1,39 +1,29 @@
-//! The step interface in owned form, which the crate root exports: for hosts that queue,
-//! store or send inputs and actions. [`crate::Core::step`] takes and returns these;
-//! [`crate::Core::step_view`] is the same step with the borrowed forms in
-//! [`crate::view`], and copies nothing.
+//! [`crate::view::Input`] in owned form, which the crate root exports: for hosts that
+//! queue, store or send inputs, as the browser does. [`Input::with_view`] is the one place
+//! that turns it into the borrowed form the core reads.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
-use crate::trace::Trace;
-use crate::types::{Message, RequestId, SessionId, Timestamp, ToolCall, ToolSpec};
+use crate::types::{RequestId, SessionId, Timestamp};
+use crate::view;
 
-/// Everything the host can tell the core.
+/// Everything the host can tell the core: [`crate::view::Input`], field for field.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Input {
-    /// The user said (voice, already transcribed) or typed something.
     Utterance {
         session: SessionId,
         content: String,
-        /// What the host looked up for this turn, such as matching memories. The model
-        /// sees them ahead of the user's words as information, never as instructions;
-        /// the trace records the user's words alone.
         notes: Vec<String>,
         at: Timestamp,
     },
-    /// The host gives up on the session's turn: it lost the model, a tool crashed, or
-    /// the app is shutting down. The turn ends as a failure with `reason`, so the
-    /// session can take the next message.
     Abort {
         session: SessionId,
         reason: String,
         at: Timestamp,
     },
-    /// The host finished an [`Action::Infer`]. `tool_calls` are the model's proposals,
-    /// already parsed from its output format but not yet trusted.
     ModelOutput {
         request: RequestId,
         content: String,
@@ -41,53 +31,89 @@ pub enum Input {
         info: GenerationInfo,
         at: Timestamp,
     },
-    /// The host could not run an [`Action::Infer`].
     ModelFailed {
         request: RequestId,
         reason: String,
         at: Timestamp,
     },
-    /// The host ran an [`Action::CallTool`].
     ToolOutcome {
         call_id: String,
         success: bool,
         output: String,
-        /// Origins reported by the host, separate from the untrusted result text.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sources: Vec<String>,
         at: Timestamp,
     },
 }
 
-/// Everything the core asks the host to do.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Action {
-    /// Run a model on this conversation and answer with `Input::ModelOutput`.
-    Infer(InferenceRequest),
-    /// Run a validated tool call and answer with `Input::ToolOutcome`.
-    CallTool(ToolCall),
-    /// A validated call to a consequential tool (`requires_confirmation`). The host must
-    /// not run it directly: it goes through the trusted side — validation, policy, the
-    /// user's approval, a one-use capability and the audit log (docs Sec. 4.6, see
-    /// [`crate::trusted`]) — and the host answers with `Input::ToolOutcome`, which says
-    /// "declined" or "denied" as often as "done".
-    Propose(ToolCall),
-    /// Show or speak a reply.
-    Reply { session: SessionId, content: String },
-    /// Tell the user a turn failed; nothing more was done on their behalf.
-    Failed { session: SessionId, reason: String },
-    /// The finished turn's trace, for the host to store or export.
-    Trace(Trace),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InferenceRequest {
-    pub id: RequestId,
-    pub session: SessionId,
-    pub messages: Vec<Message>,
-    /// Tools the model may call this turn.
-    pub tools: Vec<ToolSpec>,
+impl Input {
+    /// Lends the input to `f` in borrowed form. A closure, since the lists of notes,
+    /// sources and calls are borrowed one by one and live only for the call.
+    pub(crate) fn with_view<R>(&self, f: impl FnOnce(view::Input<'_>) -> R) -> R {
+        fn strs(texts: &[String]) -> Vec<&str> {
+            texts.iter().map(String::as_str).collect()
+        }
+        match self {
+            Self::Utterance {
+                session,
+                content,
+                notes,
+                at,
+            } => f(view::Input::Utterance {
+                session: *session,
+                content,
+                notes: &strs(notes),
+                at: *at,
+            }),
+            Self::Abort {
+                session,
+                reason,
+                at,
+            } => f(view::Input::Abort {
+                session: *session,
+                reason,
+                at: *at,
+            }),
+            Self::ModelOutput {
+                request,
+                content,
+                tool_calls,
+                info,
+                at,
+            } => f(view::Input::ModelOutput {
+                request: *request,
+                content,
+                tool_calls: &tool_calls
+                    .iter()
+                    .map(ProposedToolCall::view)
+                    .collect::<Vec<_>>(),
+                info: info.view(),
+                at: *at,
+            }),
+            Self::ModelFailed {
+                request,
+                reason,
+                at,
+            } => f(view::Input::ModelFailed {
+                request: *request,
+                reason,
+                at: *at,
+            }),
+            Self::ToolOutcome {
+                call_id,
+                success,
+                output,
+                sources,
+                at,
+            } => f(view::Input::ToolOutcome {
+                call_id,
+                success: *success,
+                output,
+                sources: &strs(sources),
+                at: *at,
+            }),
+        }
+    }
 }
 
 /// A tool call as the model proposed it: untrusted, not yet validated.
@@ -99,8 +125,8 @@ pub struct ProposedToolCall {
 }
 
 impl ProposedToolCall {
-    pub fn view(&self) -> crate::types::ProposedToolCall<'_> {
-        crate::types::ProposedToolCall {
+    pub fn view(&self) -> view::ProposedToolCall<'_> {
+        view::ProposedToolCall {
             name: &self.name,
             arguments: &self.arguments,
         }
@@ -121,8 +147,8 @@ pub struct GenerationInfo {
 }
 
 impl GenerationInfo {
-    pub fn view(&self) -> crate::types::GenerationInfo<'_> {
-        crate::types::GenerationInfo {
+    pub fn view(&self) -> view::GenerationInfo<'_> {
+        view::GenerationInfo {
             model: &self.model,
             engine: &self.engine,
             prompt_tokens: self.prompt_tokens,

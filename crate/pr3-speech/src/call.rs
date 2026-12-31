@@ -127,6 +127,8 @@ const PIECES_A_PASS: usize = 64;
 
 struct Control {
     ended: AtomicBool,
+    /// Whether the turn or answer under way is to be dropped.
+    interrupted: AtomicBool,
     muted: AtomicBool,
     output_muted: AtomicBool,
 }
@@ -181,6 +183,7 @@ impl Call {
             .inspect_err(|_| microphone.end_call())?;
         let control = Arc::new(Control {
             ended: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             output_muted: AtomicBool::new(false),
         });
@@ -230,6 +233,11 @@ impl Call {
     /// Silence PR3 without muting the microphone or cancelling the answer.
     pub fn mute_output(&self, muted: bool) {
         self.control.output_muted.store(muted, Ordering::SeqCst);
+    }
+
+    /// Drops the answer or the user's turn under way, and listens again.
+    pub fn interrupt(&self) {
+        self.control.interrupted.store(true, Ordering::SeqCst);
     }
 
     /// See [`Speaker::loudspeaker`].
@@ -356,9 +364,40 @@ impl<'a> Turns<'a> {
             let whole = frames.len() * FRAME;
             pending.drain(..whole);
             self.send_audio()?;
+            if self.control.interrupted.swap(false, Ordering::SeqCst) {
+                self.interrupt();
+            }
             self.follow_answer()?;
         }
         Ok(())
+    }
+
+    /// The turn or answer under way is dropped, and the user is listened to afresh.
+    fn interrupt(&mut self) {
+        match &mut self.phase {
+            Phase::Listening => return,
+            Phase::Turn { .. } => {}
+            Phase::Answering {
+                reply,
+                speaking,
+                done,
+            } => {
+                self.speaker.stop();
+                if done.is_none() {
+                    reply.stop();
+                }
+                if *speaking && !self.duplex {
+                    self.deaf_until = Instant::now() + SETTLE;
+                }
+                (self.on_event)(CallEvent::Answered { stopped: true });
+            }
+        }
+        self.window.clear();
+        self.lead.clear();
+        self.heard.clear();
+        self.trailing.clear();
+        self.phase = Phase::Listening;
+        (self.on_event)(CallEvent::Listening);
     }
 
     fn listen(&mut self, frame: &[f32], voiced: bool) -> Result<(), SpeechError> {
@@ -832,6 +871,7 @@ mod tests {
             muted: AtomicBool::new(false),
             output_muted: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
         };
         let mic = Played::new(vec![], true);
         let speaker = Heard::default();
@@ -1011,6 +1051,43 @@ mod tests {
     }
 
     #[test]
+    fn interrupting_drops_the_answer_and_listens_again() {
+        let mic = Played::new(vec![speech(800), quiet(900)], true);
+        let speaker = Arc::new(Heard::default());
+        let model = Model::new(true);
+        let (seen, on_event) = events();
+        let call = Call::start(mic.clone(), speaker.clone(), model.clone(), on_event).unwrap();
+        wait_for(&seen, |e| e.contains(&CallEvent::Speaking));
+        call.interrupt();
+        wait_for(&seen, |e| {
+            e.ends_with(&[CallEvent::Answered { stopped: true }, CallEvent::Listening])
+        });
+        assert!(*speaker.stops.lock().unwrap() > 0);
+        // While PR3 only listens there is nothing to drop, and the call goes on.
+        let before = seen.lock().unwrap().len();
+        call.interrupt();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(seen.lock().unwrap().len(), before);
+        mic.script
+            .lock()
+            .unwrap()
+            .extend([speech(800), quiet(1100)]);
+        wait_for(&seen, |_| *model.answers.lock().unwrap() == 2);
+    }
+
+    #[test]
+    fn interrupting_drops_the_users_turn_unanswered() {
+        let mic = Played::new(vec![speech(1500)], true);
+        let model = Model::new(false);
+        let (seen, on_event) = events();
+        let call = Call::start(mic, Arc::new(Heard::default()), model.clone(), on_event).unwrap();
+        wait_for(&seen, |e| e.contains(&CallEvent::Hearing));
+        call.interrupt();
+        wait_for(&seen, |e| e.last() == Some(&CallEvent::Listening));
+        assert_eq!(*model.answers.lock().unwrap(), 0);
+    }
+
+    #[test]
     fn muting_mid_reply_drops_queued_and_incoming_audio_without_cancelling() {
         let mic = Played::new(vec![speech(800), quiet(900)], true);
         let speaker = Arc::new(Heard::default());
@@ -1051,6 +1128,7 @@ mod tests {
             muted: AtomicBool::new(true),
             output_muted: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
         };
         let mic = Unmute(&control);
         let speaker = Heard::default();

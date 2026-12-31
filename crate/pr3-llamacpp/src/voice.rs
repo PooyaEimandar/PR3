@@ -166,6 +166,9 @@ pub trait Writer: Send + Sync {
         false
     }
 
+    /// The call goes on in `language`: the next answer is said in it.
+    fn change_language(&self, _language: &str) {}
+
     fn write(
         &self,
         before: &[(String, String)],
@@ -659,6 +662,7 @@ enum Job {
         spoken: mpsc::Sender<Result<Spoken, EngineError>>,
         stop: Arc<AtomicBool>,
     },
+    Language(String, Option<Arc<dyn Recognizer>>),
     StartOver,
 }
 
@@ -765,6 +769,18 @@ impl VoiceChat {
             spoken: receiver,
             stop,
         })
+    }
+
+    /// Goes on in `language`, a tag from [`LANGUAGES`], hearing the user with
+    /// `recognizer` where there is one. It takes effect after any answer under way;
+    /// a turn the user is still taking is dropped. A [`Writer`] that owns the
+    /// conversation keeps what was said, and otherwise it starts over.
+    pub fn change_language(
+        &self,
+        language: &str,
+        recognizer: Option<Arc<dyn Recognizer>>,
+    ) -> Result<(), EngineError> {
+        self.send(Job::Language(language.to_owned(), recognizer))
     }
 
     /// Forgets the conversation; the next turn starts a new one.
@@ -1081,6 +1097,7 @@ fn serve(talk: &mut Conversation, inbox: &mpsc::Receiver<Job>) {
                     let _ = spoken.send(Err(e));
                 }
             }
+            Job::Language(language, recognizer) => talk.change_language(language, recognizer),
             Job::StartOver => talk.start_over(),
         }
     }
@@ -1124,18 +1141,41 @@ impl Conversation {
         if took > 0.0 { made / took } else { 0.0 }
     }
 
+    fn change_language(&mut self, language: String, recognizer: Option<Arc<dyn Recognizer>>) {
+        self.instructions = instructions(&language);
+        self.language = language;
+        self.recognizer = recognizer;
+        // A voice in another language takes another time for a character.
+        self.spoken_per_char = None;
+        if let Some(writer) = &self.writer {
+            writer.change_language(&self.language);
+        }
+        if self.hosted {
+            self.drop_turn();
+        } else {
+            // The instructions the conversation opened with name the old language.
+            self.start_over();
+        }
+    }
+
+    /// Forgets the turn being heard.
+    fn drop_turn(&mut self) {
+        self.llama.clear(ffi::HEARING);
+        self.turn = None;
+        self.recording.clear();
+        self.voiced = 0;
+        self.failed = None;
+    }
+
     fn start_over(&mut self) {
-        for seq in [ffi::TALK, ffi::SPEECH, ffi::HEARING, ffi::DRAFT] {
+        for seq in [ffi::TALK, ffi::SPEECH, ffi::DRAFT] {
             self.llama.clear(seq);
         }
+        self.drop_turn();
         self.exchanges.clear();
         self.facts_last = false;
         self.n_past = 0;
-        self.turn = None;
-        self.recording.clear();
         self.closing = "";
-        self.failed = None;
-        self.voiced = 0;
     }
 
     fn context_full(&self, more: i32) -> EngineError {
@@ -1359,7 +1399,9 @@ impl Conversation {
         // Hosted calls never fill a dialogue KV cache, so bound their short
         // recognition context independently of the host's persisted history.
         if self.hosted && self.exchanges.len() >= 32 {
-            self.exchanges.remove(0);
+            // Half at once: a writer reads its conversation again whenever its start
+            // changes.
+            self.exchanges.drain(..16);
         }
         self.exchanges.push((heard, said));
     }

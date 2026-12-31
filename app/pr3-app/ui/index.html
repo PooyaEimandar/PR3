@@ -39,7 +39,7 @@
         <button type="button" data-tab="models" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4" rx=".5"/><path d="M10 3v3m4-3v3m-4 12v3m4-3v3M3 10h3m-3 4h3m12-4h3m-3 4h3"/></svg>Models <span aria-hidden="true">›</span></button>
         <!-- Shown once PR3 offers an ability (docs RFC-004). -->
         <button type="button" data-tab="abilities" class="settings-row" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 8h4.2a2.3 2.3 0 1 1 4.6 0H18v4.2a2.3 2.3 0 1 1 0 4.6V21H5z"/></svg>Abilities <span aria-hidden="true">›</span></button>
-        <button type="button" data-tab="voice" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v3m-3 0h6"/></svg>Voice <span aria-hidden="true">›</span></button>
+        <button type="button" data-tab="voice" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v3m-3 0h6"/></svg>Language &amp; Voice <span aria-hidden="true">›</span></button>
         <button type="button" data-tab="memory" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4z"/></svg>Memory <span aria-hidden="true">›</span></button>
         <button type="button" data-tab="devices" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8V5H3v12h9m-3 0v3m-3 0h6"/><rect x="15" y="10" width="6" height="11" rx="1.5"/></svg>Devices <span aria-hidden="true">›</span></button>
         <button type="button" data-tab="web" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>Web <span aria-hidden="true">›</span></button>
@@ -60,7 +60,26 @@
       <div id="models" class="pane" hidden></div>
       <div id="abilities" class="pane" hidden></div>
       <div id="voice" class="pane" hidden>
-        <h2>Voice</h2>
+        <h2>Language &amp; Voice</h2>
+        <section id="voice-languages" aria-label="Language and voice" hidden>
+          <label id="voice-language" class="field" hidden>
+            <span class="meta">Default language</span>
+            <select aria-label="Default language"></select>
+          </label>
+          <p id="voice-language-note" class="meta" hidden></p>
+          <label id="voice-choice" class="field" hidden>
+            <span class="meta">Voice</span>
+            <select id="call-voice" aria-label="PR3's voice in calls">
+              <option value="female">Female</option>
+              <option value="male">Male</option>
+            </select>
+          </label>
+          <details id="voice-language-edit" class="settings-help">
+            <summary>Add or remove language</summary>
+            <div id="voice-language-choices"></div>
+          </details>
+        </section>
+        <p id="voice-unavailable" class="meta" hidden></p>
         <button type="button" id="voice-switch" aria-label="Spoken replies" aria-pressed="false" title="Voice unavailable" disabled>
           <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
             <path d="M3 9h4l5-4v14l-5-4H3z"/>
@@ -68,50 +87,18 @@
             <path class="sound-off" d="m16 9 5 6m0-6-5 6"/>
           </svg> Spoken replies
         </button>
-        <p id="voice-unavailable" class="meta" hidden></p>
       <section id="calls" aria-labelledby="calls-title" hidden>
         <h3 id="calls-title">Calls</h3>
         <p id="calls-unavailable" class="meta" hidden></p>
-        <p class="meta">Audio stays on this device. Transcripts appear in chat.</p>
-        <div class="call-preferences">
-          <label class="field">
-            <span class="meta">Call language</span>
-            <select id="call-language" aria-label="The language of calls"></select>
-          </label>
-          <label class="field">
-            <span class="meta">Voice</span>
-            <select id="call-voice" aria-label="PR3's voice in calls">
-              <option value="female">Female</option>
-              <option value="male">Male</option>
-            </select>
-          </label>
-        </div>
         <div class="pack-controls">
           <p id="calls-state" class="meta"></p>
           <div id="calls-choices" class="choices"></div>
         </div>
         <progress id="calls-progress" hidden></progress>
         <p id="calls-error" class="error-text" hidden></p>
-        <details class="settings-help">
-          <summary>How voice works</summary>
-          <p>Hold the mic and release to send. Use Call for hands-free chat. Both share your model, memory, tools and Web setting.</p>
-        </details>
       </section>
-        <label id="voice-language" class="field" hidden>
-          <span class="meta">PR3 listens in</span>
-          <select aria-label="Listening language"></select>
-        </label>
-        <section id="voice-languages" aria-labelledby="voice-languages-title" hidden>
-        <h3 id="voice-languages-title">Languages</h3>
-          <div id="voice-language-list"></div>
-          <label class="field">
-            <span class="meta">Add a language</span>
-            <select id="voice-language-add" aria-label="Add a language"></select>
-          </label>
-        </section>
         <section id="speech-pack" aria-labelledby="speech-pack-title" hidden>
           <h3 id="speech-pack-title">Speech pack</h3>
-        <p class="meta">Hears your languages that this device can’t, such as Persian and Arabic, and some call languages better. Works offline. Audio isn’t saved.</p>
         <div class="pack-controls">
           <p id="speech-pack-state" class="meta"></p>
           <div id="speech-pack-choices" class="choices"></div>
@@ -213,6 +200,11 @@
         <h2 id="call-name">PR3</h2>
         <p id="call-time">Connecting…</p>
         <p id="call-state" role="status"></p>
+        <div class="call-language">
+          <select id="call-language" aria-label="Language of this call" disabled></select>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+          <span id="call-language-label" aria-hidden="true"></span>
+        </div>
       </div>
       <p id="call-caption" dir="auto"></p>
       <div class="call-buttons">
@@ -286,7 +278,7 @@
           <span id="project-name"></span>
         </button>
         <textarea id="text" rows="1" placeholder="Ask PR3…" aria-label="Message"></textarea>
-        <button id="voice-language-switch" type="button" aria-label="Switch the language PR3 listens in" hidden></button>
+        <button id="voice-language-switch" type="button" aria-label="Switch the default language" hidden></button>
         <button id="talk" type="button" aria-label="Hold to talk, release to send" aria-pressed="false" title="Hold to talk, release to send" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11z"/></svg>
         </button>

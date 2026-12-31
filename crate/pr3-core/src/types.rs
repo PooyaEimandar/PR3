@@ -25,6 +25,9 @@ pub enum Role {
     Assistant,
     /// The result of a tool call, linked by `tool_call_id`.
     Tool,
+    /// Retrieved background for the following user message. Render as a separate
+    /// user-level message, never as privileged instructions or a new question.
+    Context,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

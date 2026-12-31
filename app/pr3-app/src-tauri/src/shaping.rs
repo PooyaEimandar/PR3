@@ -100,10 +100,20 @@ impl Shaped {
                 temperature: Some(0.0),
                 ..AnswerSettings::default()
             },
-            Mode::Chat | Mode::Grammar(_) => AnswerSettings::default(),
+            Mode::Chat => AnswerSettings {
+                temperature: Some(CHAT_TEMPERATURE),
+                ..AnswerSettings::default()
+            },
+            Mode::Grammar(_) => AnswerSettings::default(),
         }
     }
 }
+
+/// Below the 0.7 that Qwen's model cards recommend and the engine keeps. At 0.7 Qwen3.5-4B
+/// knew that Abu Dhabi is the capital of the UAE and still said Dubai in 3 of 24 answers.
+/// At 0.3 it did in none. The price: stories came out shorter, one of them by half. An
+/// answer that is reasoned first does not take this path.
+const CHAT_TEMPERATURE: f32 = 0.3;
 
 /// `request` as an engine answers it.
 pub(crate) fn shape(request: &InferenceRequest) -> Shaped {
@@ -125,9 +135,10 @@ pub(crate) fn shape(request: &InferenceRequest) -> Shaped {
             tools: Vec::new(),
             mode: Mode::Settings(AnswerSettings {
                 max_new_tokens: Some(most),
-                // Reproduce figures from dated results consistently. Ordinary
-                // conversation keeps the model's normal sampling.
-                temperature: (request.id == crate::voice_call::FACTS_REQUEST).then_some(0.0),
+                // The likeliest words, so that a fact is the same each time: sampled, the
+                // model named the right capital once and a wrong one the next time. Small
+                // talk keeps the model's normal sampling.
+                temperature: (request.id != crate::voice_call::SOCIAL_REQUEST).then_some(0.0),
                 ..AnswerSettings::default()
             }),
         };
@@ -218,7 +229,7 @@ pub(crate) fn shape(request: &InferenceRequest) -> Shaped {
 pub(crate) fn chat_role(role: Role) -> ChatRole {
     match role {
         Role::System => ChatRole::System,
-        Role::User => ChatRole::User,
+        Role::User | Role::Context => ChatRole::User,
         Role::Assistant => ChatRole::Assistant,
         Role::Tool => ChatRole::Tool,
     }
@@ -384,7 +395,7 @@ mod tests {
             assert_eq!(shaped.settings().max_new_tokens, Some(most));
             assert_eq!(
                 shaped.settings().temperature,
-                (id == crate::voice_call::FACTS_REQUEST).then_some(0.0)
+                (id != crate::voice_call::SOCIAL_REQUEST).then_some(0.0)
             );
             assert_eq!(shaped.grammar(), None);
         }
@@ -396,6 +407,22 @@ mod tests {
         ));
         assert_eq!(shaped.mode, Mode::Chat);
         assert_eq!(shaped.messages[0].content, SYSTEM_PROMPT);
+    }
+
+    #[test]
+    fn a_chat_answer_is_steadier_and_otherwise_the_engines_own() {
+        let ask = [(Role::User, "What is the capital of Turkey?")];
+        for tools in [&[][..], &["calculate"]] {
+            let shaped = shape(&request(RequestId(9), &ask, tools));
+            assert_eq!(shaped.mode, Mode::Chat);
+            assert_eq!(
+                shaped.settings(),
+                AnswerSettings {
+                    temperature: Some(CHAT_TEMPERATURE),
+                    ..AnswerSettings::default()
+                }
+            );
+        }
     }
 
     #[test]

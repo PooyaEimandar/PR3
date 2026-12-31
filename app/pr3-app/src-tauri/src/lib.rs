@@ -699,6 +699,7 @@ pub fn run() {
             voice_call::stop_reading,
             voice_call::start_voice_call,
             voice_call::end_voice_call,
+            voice_call::change_voice_call_language,
             voice_call::mute_voice_call,
             voice_call::mute_voice_output,
             voice_call::voice_call_loudspeaker,

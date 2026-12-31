@@ -1370,6 +1370,12 @@ impl Tasks {
 
     /// Snapshot only the caller's own words in the conversation reserved by
     /// this call. No tool results, assistant guesses, summaries or other tasks.
+    /// Whether the chat the next message goes to is still empty.
+    pub(crate) fn is_new(&self) -> bool {
+        self.current
+            .is_none_or(|id| self.chat_entries(id).is_empty())
+    }
+
     pub(crate) fn call_context(&self) -> Vec<String> {
         let Some(id) = self
             .current

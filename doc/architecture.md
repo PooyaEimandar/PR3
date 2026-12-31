@@ -121,6 +121,7 @@ extern crate alloc;
 - `std` may add `impl From<std::io::Error>`, `Display` helpers and `Arc` conveniences. Everything load-bearing is written against `core` and `alloc`; `core::error::Error` is stable, so error impls do not need `std`.
 - **No `RandomState`.** It needs `std` and hides a dependency on OS entropy. Use `BTreeMap` for small maps (also HashDoS-immune, relevant for untrusted JSON keys) or hashbrown with a hasher keyed from host-supplied entropy. hashbrown is pulled in without its `default-hasher` feature, so `HashMap::new()` does not compile and every map must be built with the host-keyed hasher.
 - **No time, randomness, I/O or threads.** Host supplies `Clock` and entropy traits. Core needs no async at all; `Future`/`Stream` wrappers live in adapters.
+- **Actions are owned, inputs can be borrowed.** A step builds every `Action` whole when it decides on it, so a host can queue it or hold it across an await, and none can go missing between the step and the host. `view::Input` borrows the host's buffers for one call, so a long answer or tool result is copied once, into the history; the owned `Input` is the same thing for hosts that send JSON. A finished turn's trace is lent (`Core::finished_trace`) until the session's next message, so a host that records none copies none.
 - **Panic-free in practice.** On a `panic = "abort"` staticlib a panic takes the host down. Beyond the lints above, CI lists the call sites that reach `core::panicking` in the `no_std` core artifact (e.g., with `cargo-call-stack` on `thumbv7em-none-eabihf`) and checks them against a checked-in allowlist. Zero panic symbols is not achievable: any code that grows a `Vec` or uses `serde_json` links `alloc`'s capacity-overflow and allocation-failure paths. Those library sites are on the allowlist; a new panic site in PR3 code fails the job.
 - **Fallible allocation at untrusted boundaries.** Default `alloc` aborts on OOM, and consoles/embedded run out. Use `try_reserve` wherever input size comes from outside: tool results, protocol frames, token buffers.
 - **No float math in core**, or pull `libm`. Deterministic numeric engines (amounts, limits, scoring) live in their own `std` crates.
@@ -197,6 +198,8 @@ Both speech inputs use `Host::send_spoken` and the same chat pipeline as typed m
 The bundled backend pins `llama-cpp-2` behind PR3’s Rust API. [ADR-003](adr/003-llamacpp-binding.md) records the build costs, platform constraints and conditions for revisiting the binding.
 
 ### 4.4 Memory and knowledge architecture
+
+The core sends recalled facts and conversation summaries in a separate `Context` message before the user's words. Model adapters give that message user-level permissions. Routing reads the actual question, and forgetting a memory removes its notes from earlier turns and future prompts.
 
 Use **SQLite** as the first persistent engine, with FTS5 for lexical retrieval. Add small local embedding models (candidate: Qwen3-Embedding 0.6B) and vector search only after demonstrating gains on held-out tasks. Avoid heavyweight standalone vector DBs in the default distribution.
 

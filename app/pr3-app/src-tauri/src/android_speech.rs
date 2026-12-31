@@ -4,6 +4,7 @@
 //! the microphone raw for PR3's own speech pack ([`AndroidMicrophone`]) and plays the
 //! call model's voice ([`AndroidSpeaker`]).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ use tauri::plugin::mobile::PluginInvokeError;
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{Manager, Wry};
 
+use crate::speech::DeviceLanguages;
 use crate::voice_call::{CallUpdate, PlaybackClock};
 
 /// The Kotlin plugin, registered at startup.
@@ -39,21 +41,20 @@ struct Status {
     locale: String,
 }
 
-/// The languages this phone recognizes on the device: `installed` now, `available`
-/// after a download on first use, both empty before Android 13, which cannot tell; and
-/// the languages of its on-device `voices`.
-#[derive(Deserialize)]
-pub struct Languages {
-    pub installed: Vec<String>,
-    pub available: Vec<String>,
-    #[serde(default)]
-    pub voices: Vec<String>,
-}
-
-pub fn languages(handle: &PluginHandle<Wry>) -> Result<Languages, SpeechError> {
+/// The languages this phone recognizes on the device, none before Android 13, which cannot
+/// tell, and the languages of its on-device voices.
+pub fn languages(handle: &PluginHandle<Wry>) -> Result<DeviceLanguages, SpeechError> {
     handle
         .run_mobile_plugin("languages", ())
         .map_err(|e| speech_error(&e))
+}
+
+/// What the phone calls the languages `tags`, in its own language; empty when it does not
+/// say.
+pub fn language_names(handle: &PluginHandle<Wry>, tags: &[String]) -> BTreeMap<String, String> {
+    handle
+        .run_mobile_plugin("languageNames", json!({ "tags": tags }))
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize)]

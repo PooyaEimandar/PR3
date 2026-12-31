@@ -1,4 +1,5 @@
-//! Writing text into buffers the core keeps, so steady-state turns allocate nothing.
+//! Writing text into buffers the core keeps, so a steady-state turn allocates little more
+//! than the actions it hands to the host.
 
 use alloc::string::String;
 

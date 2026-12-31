@@ -43,6 +43,12 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 @InvokeArg
+class LanguageNamesArgs {
+  /** BCP 47 tags. */
+  lateinit var tags: Array<String>
+}
+
+@InvokeArg
 class StartArgs {
   /** Receives {"partial": text} while the user speaks, or {"error": why, "code": …}. */
   lateinit var onEvent: Channel
@@ -148,6 +154,16 @@ class SpeechPlugin(private val activity: Activity) : Plugin(activity) {
         }
       }
     }
+  }
+
+  /** What the phone calls each language, in its own: the web view names only the common ones. */
+  @Command
+  fun languageNames(invoke: Invoke) {
+    val names = JSObject()
+    for (tag in invoke.parseArgs(LanguageNamesArgs::class.java).tags) {
+      names.put(tag, Locale.forLanguageTag(tag).displayName)
+    }
+    invoke.resolve(names)
   }
 
   /** The languages of the voices that run on the phone, none that needs the network. */

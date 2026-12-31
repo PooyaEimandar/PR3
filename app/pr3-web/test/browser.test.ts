@@ -548,26 +548,29 @@ test("only enabled, locally routed public questions send the current text to sea
         queries.push(request.postDataJSON());
         await route.fulfill({ json: { results: [hit] } });
     });
-    async function turn(text: string, publicQuestion: boolean) {
-        return page.evaluate(async ({ text, publicQuestion }) => {
+    async function turn(text: string, publicQuestion: boolean, truncated = false) {
+        return page.evaluate(async ({ text, publicQuestion, truncated }) => {
             const { openSession, runTurn } = await import("./host.js");
             const { searchForTurn } = await import("./search.js");
             const info = { model: "test", engine: "test", prompt_tokens: 1, completion_tokens: 1 };
             const model = {
-                routeSearch: async () => ({ search: publicQuestion, info: { ...info } }),
-                infer: async () => ({ content: "Done.", tool_calls: [], info: { ...info } }),
+                routeSearch: async () => ({ search: publicQuestion, info: { ...info, truncated } }),
+                infer: async () => ({ content: publicQuestion && !truncated ? "Done. [1]" : "Done.", tool_calls: [], info: { ...info } }),
             };
             const actions: View[] = [];
             const core = await openSession();
             try { await runTurn(core, text, model, new AbortController().signal, a => actions.push(a), searchForTurn(text)); }
             finally { core.free(); }
             return actions;
-        }, { text, publicQuestion });
+        }, { text, publicQuestion, truncated });
     }
     await turn("Is the harbor open?", true);
     assert.equal(queries.length, 0);
     await enableWeb(page);
     await turn("Edit this private note", false);
+    const incomplete = await turn("Check my notes", true, true);
+    assert.ok(incomplete.some(a => a.type === "reply" && a.content === "Done."));
+    assert.ok(!incomplete.some(a => a.type === "searching"));
     assert.equal(queries.length, 0);
     const asked = "When does the first ferry depart?";
     const actions = await turn(asked, true);
@@ -601,6 +604,39 @@ test("only enabled, locally routed public questions send the current text to sea
     await page.reload();
     await page.locator("#message-sources > summary").click();
     assert.equal(await page.getByRole("switch").isChecked(), false);
+});
+
+test("browser research validates references against this turn before keeping an answer", async t => {
+    const page = await open(t);
+    const results = await page.evaluate(async () => {
+        const { openSession, runTurn } = await import("./host.js");
+        const info = { model: "test", engine: "test", prompt_tokens: 1, completion_tokens: 1 };
+        const hits = ["The ferry leaves at noon.", "The return leaves at five."].map((excerpt, i) =>
+            ({ excerpt, url: "https://example.org/" + i, title: "Ferries" }));
+        const core = await openSession();
+        const outcomes = [];
+        try {
+            for (const content of ["At noon [1].", "Both times [1, 2].", hits[1]!.excerpt,
+                "At noon [99].", "At noon [0].", "Both [1, 3].", "At noon [1] [3].",
+                "At noon [1](https://other.example/)", "No supporting passage.", "no", "At noon [1] [99"]) {
+                const actions: View[] = [];
+                const model = {
+                    routeSearch: async () => ({ search: true, info }),
+                    infer: async () => ({ content, tool_calls: [], info: { ...info } }),
+                };
+                await runTurn(core, "When is the ferry?", model, new AbortController().signal,
+                    a => actions.push(a), async () => hits);
+                outcomes.push({
+                    reply: actions.find(a => a.type === "reply")?.content,
+                    failed: actions.some(a => a.type === "failed" && a.reason.includes("citations")),
+                });
+            }
+        } finally { core.free(); }
+        return outcomes;
+    });
+    assert.deepEqual(results.slice(0, 3).map(r => r.reply),
+        ["At noon [1].", "Both times [1, 2].", "The return leaves at five. [2]"]);
+    assert.ok(results.slice(3).every(r => !r.reply && r.failed));
 });
 
 for (const kind of ["prose", "timetable"]) {

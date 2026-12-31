@@ -15,6 +15,23 @@ mobile = "qwen3.5-4b"
 # Phones with less memory than this run `mobile_small` instead of `mobile`.
 mobile_small = "qwen3.5-2b"
 mobile_min_memory_gb = 7
+# The languages Settings offers: those the models understand, by the table Qwen published
+# for Qwen3 (119 languages and dialects, https://qwenlm.github.io/blog/qwen3/). Qwen3.5
+# and later say 201 without naming them. The first subtag of a BCP 47 tag decides; cmn,
+# iw, nn, no and tl are other codes devices use for a language of the table. Without this
+# list Settings offers every language this device or the speech pack knows.
+# Persian (fa, prs) is in the table and left out for now: calls have no voice for it yet.
+languages = [
+  "af", "ar", "as", "ast", "awa", "az", "ba", "ban", "be", "bg", "bho", "bjn", "bn", "bs",
+  "ca", "ceb", "cmn", "cs", "cy", "da", "de", "el", "en", "es", "et", "eu", "fi",
+  "fil", "fo", "fr", "fur", "ga", "gl", "gu", "he", "hi", "hne", "hr", "ht", "hu", "hy",
+  "id", "ilo", "is", "it", "iw", "ja", "jv", "ka", "kea", "kk", "km", "kn", "ko", "lb",
+  "li", "lij", "lmo", "lo", "lt", "lv", "mag", "mai", "mk", "ml", "mr", "ms", "mt", "my",
+  "nb", "ne", "nl", "nn", "no", "oc", "or", "pa", "pag", "pap", "pl", "pt", "ro",
+  "ru", "sc", "scn", "sd", "si", "sk", "sl", "sq", "sr", "su", "sv", "sw", "szl", "ta",
+  "te", "tg", "th", "tl", "tpi", "tr", "tt", "uk", "ur", "uz", "vec", "vi", "war", "yi",
+  "yue", "zh",
+]
 
 # OpenJarvis-format traces of every turn, for benchmarks and analysis. Off by default:
 # they hold whole conversations in plain text, and forgetting a memory does not remove
@@ -51,7 +68,8 @@ listen = "127.0.0.1:7313"
 # PR3's speech pack (docs Sec. 4.3): tinyasr's recognizers (Apache-2.0), which hear on the
 # device what its own recognizer does not, such as Persian and Arabic on most phones and
 # Macs. PR3 downloads only the files for the user's languages, about 35 MB each, and only
-# when the user asks in Settings, under Voice. All are pinned like the models below.
+# when the user asks in Settings, under Language & Voice. All are pinned like the models
+# below.
 [speech_pack]
 repo = "TelegramMessenger/TinyASR"
 revision = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239"
@@ -329,7 +347,7 @@ size = 37248428
 
 # PR3's call model (docs Sec. 4.3): LFM3-Omni-2B (LFM Open License v1.0), which hears and
 # speaks itself, for voice-to-voice calls in 19 languages. Two files, 1.61 GB together,
-# downloaded only when the user asks in Settings, under Voice. Free to use, but not for
+# downloaded only when the user asks in Settings, under Language & Voice. Free to use, but not for
 # commercial use by a company with US$10 million or more in yearly revenue.
 [call.model]
 repo = "LiquidAI/LFM3-Omni-2B-GGUF"

@@ -332,27 +332,33 @@ The test exercises the full review path at seeds 1, 2 and 7 and verifies that re
 
 The message field expands as you type or paste, up to six lines or about a third of the visible height. Longer drafts scroll inside the field. On a phone, Return adds a line and the arrow sends. On a computer, Enter sends and Shift+Enter adds a line. Ctrl+Enter or Command+Enter also sends.
 
-Hold the microphone beside Send, speak and release to send one message. You can pause without sending. The same control works with Space or Enter when focused. Escape, losing focus or a cancelled touch discards the recording. A two-minute limit protects against a missed release. A draft you typed stays in place. Use **Settings → Voice → Spoken replies** to hear replies to single messages.
+Hold the microphone beside Send, speak and release to send one message. You can pause without sending. The same control works with Space or Enter when focused. Escape, losing focus or a cancelled touch discards the recording. A two-minute limit protects against a missed release. A draft you typed stays in place. Use **Settings → Language & Voice → Spoken replies** to hear replies to single messages.
 
-Choose **Call** for hands-free conversation. Both controls use the same chat host, model, memory, tools and search permissions. Select the listening language before recording. Recognition and playback run on the device. The first use may prompt for microphone and speech recognition access. Approvals require an on-screen decision.
+Choose **Call** for hands-free conversation. Both controls use the same chat host, model, memory, tools and search permissions. Select the language before recording. Recognition and playback run on the device. The first use may prompt for microphone and speech recognition access. Approvals require an on-screen decision.
 
 <details>
 <summary>Language support and platform requirements</summary>
 
-Settings, **Voice**, keeps your languages. The list starts with the one in use; **Add a language** offers those this device hears or speaks (on Android 13 and later also those it downloads on first use), and those the speech pack hears. Each can be turned on or off, or removed, and each says what this device does in it. PR3 listens in one language at a time: pick it in **PR3 listens in**, or with the button beside the microphone, which shows the language's code once two that this device hears are on. A reply is spoken by a voice for the language it is written in, among those on; a reply in two languages is spoken a run of sentences at a time, and Persian and Arabic are told apart by letters only one of them writes. Turning off the language PR3 listens in moves it to the next one on. The choices are remembered.
+**Settings → Language & Voice** has three choices:
+
+- **Default language:** PR3 listens in it and holds calls in it. The button beside the microphone switches to the next of your languages this device hears, and the language button in a call changes the default too.
+- **Voice:** female or male, for calls.
+- **Add or remove language:** what the default language is chosen from. The list has what this device hears or speaks (on Android 13 and later also what it downloads on first use) and what the speech pack hears, as far as the chat models understand it. That holds even when a device fails to list its own languages. `languages` under `[model]` in [pr3.toml](../config/pr3.toml) names those, after the table Qwen published for Qwen3. Persian is left out for now, because calls have no voice for it; adding `fa` to that list brings it back.
+
+When something is missing for the default language, a line below it says what. A reply is spoken by a voice for the language it is written in, among yours; a reply in two languages is spoken a run of sentences at a time. When you remove the default language, the next one takes its place. The choices are remembered, except for a language PR3 no longer offers.
 
 - **macOS and iOS:** the Speech framework's on-device recognition. If your language has none, turn on Dictation for it (System Settings, Keyboard on a Mac); its on-device model comes with it. Better voices download in the Spoken Content settings. `src-tauri/Info.plist` gives `cargo tauri dev` the usage strings macOS asks for.
 - **Android 12 and later:** the on-device recognizer. On first use Android may offer to download the language's speech model (about 60 MB). In the emulator, turn on **Virtual microphone uses host audio input** in the extended controls.
-- **Persian and Arabic:** on 4 December 2026 a Mac (macOS 27.2) had an Arabic voice (Maged) but no on-device Arabic recognizer, and neither for Persian; the Android emulator (API 36, Google's speech services) had neither for either. PR3's speech pack hears both ([below](#speech-pack)); the device's voices still speak the replies, so in a language with no voice here PR3 hears you and shows its answers.
+- **Arabic:** on 4 December 2026 a Mac (macOS 27.2) had an Arabic voice (Maged) but no on-device Arabic recognizer; the Android emulator (API 36, Google's speech services) had neither. PR3's speech pack hears it ([below](#speech-pack)); the device's voices still speak the replies, so in a language with no voice here PR3 hears you and shows its answers.
 - **Simulator and emulator:** both hear through the Mac's microphone, so Simulator and the emulator need microphone access on the Mac (System Settings, Privacy & Security, Microphone). Without it the emulator records silence and the simulator's audio stalls until iOS ends the app. From the command line, start the emulator with `-allow-host-audio`. Some simulator runtimes ship a damaged on-device speech model ("Failed to initialize recognizer"); test transcription on a Mac or a phone instead.
 
 </details>
 
 ## Speech pack
 
-For a language your device can't hear, turn it on under **Settings → Voice → Languages** and download the **Speech pack** below. It fetches only what your languages need: one file of 30 to 40 MB for a language or a group of related ones, and 2 MB that all of them share. Turn on another language later and the card shows what is missing. Downloads on phones wait for Wi-Fi unless you enable **Download over mobile data** under **Models**.
+For a language your device can't hear, add it in **Settings → Language & Voice** and download the **Speech pack** below. The card is there only while one of your languages needs it, for the microphone or for calls. It fetches only what your languages need: one file of 30 to 40 MB for a language or a group of related ones, and 2 MB that all of them share. Add another language later and the card shows what is missing. Downloads on phones wait for Wi-Fi unless you enable **Download over mobile data** under **Models**.
 
-The pack hears 77 languages, Persian and Arabic among them. Pick one under **PR3 listens in**. Calls in nine languages hear better with it (see [Calls](#calls)). Removing the pack deletes every language of it and leaves only the device’s own recognition languages.
+The pack hears 77 languages, Arabic among them. PR3 offers 69 of them. The chat models do not list Amharic, three Kurdish codes, Kyrgyz, Mongolian and Turkmen, and Persian waits for a voice in calls. Calls in nine languages hear better with it (see [Calls](#calls)). Removing the pack deletes every language of it and leaves only the device’s own recognition languages.
 
 An earlier version used another model, one file set of 0.70 GB for 30 languages. PR3 deletes it at the next start, and the card offers the new pack. Filipino is the one language the new pack does not have.
 
@@ -364,15 +370,15 @@ The recognizers are [tinyasr](https://github.com/dkaraush/tinyasr)'s (Apache-2.0
 It listens to the raw microphone at 16 kHz (`AVAudioEngine` on Apple devices, `AudioRecord` on Android), cuts what it hears at each pause of 0.7 seconds, or at the next quiet moment after 20 seconds, and transcribes each stretch; while you speak it shows what it has about once a second of speech. Only the microphone is asked for, not speech recognition. The model loads the first time PR3 listens in a language that needs it, in about 0.2 seconds, and runs on up to four threads of the CPU. It takes about 120 MB of memory.
 
 - **For development:** `script/fetch-model.sh speech fa ar` puts the files these languages need in the repository's `model/tinyasr/`, where debug builds find them, verified against the config's SHA-256.
-- **Tests:** `cargo test -p pr3-speech --release --test pack -- --ignored --nocapture` runs the English and Arabic models on sentences said by a Mac's voices, on a long recording, and on silence and noise; `cargo test -p pr3-app --release speech_pack -- --ignored --nocapture` runs it behind the recognizer, on two Arabic sentences with a pause between them. `PR3_ASR_DIR` names another folder with the files. The speech pack workflow in `test/workflow.test.ts` downloads a scripted pack for Persian, listens in it through the real recognizer with a scripted microphone and model, adds Arabic, and removes both; write the text it should hear to `pack-heard.txt` in the e2e folder.
+- **Tests:** `cargo test -p pr3-speech --release --test pack -- --ignored --nocapture` runs the English and Arabic models on sentences said by a Mac's voices, on a long recording, and on silence and noise; `cargo test -p pr3-app --release speech_pack -- --ignored --nocapture` runs it behind the recognizer, on two Arabic sentences with a pause between them. `PR3_ASR_DIR` names another folder with the files. The speech pack workflow in `test/workflow.test.ts` downloads a scripted pack for Urdu, listens in it through the real recognizer with a scripted microphone and model, adds Arabic, and removes both; write the text it should hear to `pack-heard.txt` in the e2e folder.
 
 </details>
 
 ## Calls
 
-1. Open **Settings → Voice → Calls** or select **Call** beside the microphone.
+1. Open **Settings → Language & Voice → Calls** or select **Call** beside the microphone.
 2. Download LFM3-Omni-2B and its audio projector (1.61 GB, LFM Open License v1.0). See the [pinned files](../config/pr3.toml) under `[call.model]` and `[call.projector]`.
-3. Choose a voice and one of 19 call languages. Persian is available for dictation only. The app saves these choices locally.
+3. Choose a voice. A call is in your default language where it is one of the 19 that calls speak. Urdu, for example, is not: a call then uses the last language you picked in a call, or the system's, and says so.
 4. Start a call. Speak when the screen shows **Listening**. Captions and the timer stay on screen. The green light moves during playback unless reduced motion is enabled.
 
 | Control | What happens |
@@ -380,6 +386,7 @@ It listens to the raw microphone at 16 kHz (`AVAudioEngine` on Apple devices, `A
 | **Mute mic** | PR3 stops hearing you. You can still hear replies. |
 | **Mute** in the audio picker | Playback stops and captions continue. Selecting an audible output resumes speech at the next phrase. |
 | **In phone** or **Speaker** | Switch outputs. Android 12 and later may show **Bluetooth** or **Headset** in place of **In phone**. A Mac offers **Speaker** and **Mute**. |
+| The language button | The call goes on in the language you pick, and it becomes your default language. What PR3 was saying stops; the conversation is kept. It offers the languages you added in Settings once their download is here, and marks those calls do not speak. |
 | Minimize | Keep talking in the background of the chat. Return using the bar below the header. |
 | **End** | Tap to hang up or say “Please end this call.” You can continue typing in the same thread. |
 
@@ -398,7 +405,13 @@ When LFM3-Omni hears and a second whole word was nearly as likely as the one it 
 
 **Response time.** Calls and push-to-talk use the selected chat model. A greeting can use a short generation with an optional confirmed name. Acknowledgments keep chat context. The model can select extra reasoning for complex questions as described under [Models](#models).
 
-For simple advice with Web off, an on-device call can begin speaking the first phrase during generation. This answer uses the latest request and up to two recent caller turns from the same call, including an interrupted question. It leaves out older transcripts, assistant guesses and saved notes. Memory requests, research, files and tool results follow the regular chat path. Chat timing excludes playback.
+With Web off, an on-device call answers most talk directly and begins speaking the first phrase during generation. That holds for advice and explanations, and for a follow-up or a correction when the question before it took no tool, document or memory. The model gets this call's exchanges, up to 4 KB, and nothing from the chat before the call; a reply that the caller then corrected is left out. Told to act, to look something up or to use what it remembers, PR3 takes the regular chat path with its tools. Chat timing excludes playback.
+
+Before each answer the model takes one or two short steps with instructions of their own: whether to hang up, and what kind of request it heard. The engine keeps where those instructions end and sets the conversation aside meanwhile, so a step reads only the new words, and the answer goes on where the last one ended (`Engine::step` in `crate/pr3-llamacpp`). With Qwen3.5-4B each kept state takes about 52 MB, up to 256 MB together, freed when the call ends. The first answer would still wait for these instructions to be read once, so PR3 reads them right after its greeting, while the caller speaks.
+
+In a direct answer PR3 answers what is common knowledge. Asked for a phone number, an address, a price, a deadline, opening hours, an error code, or something about you that you have not told it, it says that it does not know it and stops there. A name you ask it for is a suggestion. Direct answers take the likeliest words (temperature 0), so that a fact does not change from one time to the next. A question of fact often takes the regular chat path instead, and always with Web on: of 178 such questions with Web off, the phone's model sent 49 to a direct answer. On that path an answer without tools takes the likeliest words too, and follows the same rule about what it may state; before, it made up a phone number and a deadline.
+
+In Arabic a spoken answer without tools begins with **notes**: the model first writes the facts of the answer in English, in square brackets, which a grammar forces into English letters, and then answers in Arabic. The notes reach neither the voice, the chat nor the next request (`voice_call/notes.rs`). Qwen3.5-4B knows more in English: of 132 easy Arabic questions, replayed once through the call's own routing on a Mac, 22 were wrong before and 6 with the notes and the likeliest words. After a half-heard first turn, all ten ways to ask for the capital of the UAE got Abu Dhabi; with the likeliest words alone five said Dubai. Other languages have no notes: French went from 1 wrong answer to 5, Hindi was answered in English, and the rest gained nothing or one answer. What the model has wrong in English too stays wrong. `phone_model_answers_common_knowledge_and_invents_nothing_about_the_caller` checks this with the phone's model.
 
 **Call timing.** For a spoken answer, the native diagnostic line `PR3 call ms` contains three durations. Recognition starts at the end of the turn detector's silence window and ends with the transcript. Answer time includes routing, tools, model reasoning and generation up to the first speakable text. Speech queue time runs from that text to the first audio submitted to the output device. Hardware and Bluetooth playback delays are outside this measurement. Greetings and turns that end before any audio is queued produce no timing sample. The diagnostic contains no transcript or audio.
 
@@ -427,6 +440,8 @@ For simple advice with Web off, an on-device call can begin speaking the first p
 
 <details>
 <summary>Greeting, playback and platform differences</summary>
+
+**Start.** After an answer the chat model reads the conversation ahead of your next message, and may sum it up first. On a phone it does so on six cores, and the call model warms up on six of the same eight. With both at work, the call model took 89 and 129 seconds to get ready right after a typed answer on a Galaxy S25 Ultra, not 3. So a starting call first ends that work (`Host::give_way`); what was read is kept. Three calls started that way since had it ready in 3.9, 4.7 and 7.2 seconds, on a warm phone that had slowed its processor.
 
 **Greeting.** PR3 rotates three openings in each call language and includes the first name from confirmed user memory when available. The greeting starts the voice conversation and stays out of the saved transcript. A separate, silent synthesis during warm-up measures speech speed.
 
@@ -506,7 +521,7 @@ Reattaching the same PDF can reuse the last completed scan. The browser keeps it
 
 Open [the local workspace](http://127.0.0.1:8080/). In **Settings → Models**, select a model, choose **Download**, then **Use**. Qwen3 0.6B is the smallest download at 639 MB. PR3 fetches the same revision-pinned GGUF files used by desktop and Android, verifies the catalog SHA-256, and saves them in the browser's private storage for this site. Interrupted downloads can resume. The selected download reloads automatically on your next visit. To remove it, choose **Unload model**, then **Delete**. **Choose GGUF file** opens a model you already have. The single-threaded Wasm engine needs room for the weights and working memory. The catalog picker omits files of 4 GiB or larger, and available device memory can limit smaller models too. [Shared model catalog](../config/pr3.toml).
 
-Chat runs on-device. To enable search, enter a Tavily API key in **Settings → Web**, open the globe beside the composer, and switch on **Web**. As on Android, the local model decides whether a message asks for public information. When it does, the browser sends the current message to Tavily. To limit a search, open **Sources** in the globe menu and enter up to four domains. Their subdomains are included. The restriction can be narrowed within this chat and resets when you clear it. PR3 shows the source links and passages and gives the passages to the local model for its answer. Chat history and tool traces stay in the tab. Clearing the chat turns Web off. Reloading also clears the API key.
+Chat runs on-device. To enable search, enter a Tavily API key in **Settings → Web**, open the globe beside the composer, and switch on **Web**. As on Android, the local model decides whether a message asks for public information. Only a completed public search decision or an explicit online research command can send the current message to Tavily. To limit a search, open **Sources** in the globe menu and enter up to four domains. Their subdomains are included. The restriction can be narrowed within this chat and resets when you clear it. PR3 shows the source links and passages, then checks the answer’s citation numbers against those passages. Check the quoted text for factual support. Chat history and tool traces stay in the tab. Clearing the chat turns Web off. Reloading also clears the API key.
 
 Use the paperclip to [read a scanned PDF](#local-documents). You can type an arithmetic expression directly into chat, even before a model is loaded. Expand **Turn trace** beneath an answer to inspect the core's actions and token count.
 

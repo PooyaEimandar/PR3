@@ -336,12 +336,15 @@ impl Host {
         }
         let notes: Vec<&str> = context.iter().map(String::as_str).collect();
         // If the core refuses the message, no turn was started.
-        let queue = self.step(view::Input::Utterance {
-            session,
-            content: text,
-            notes: &notes,
-            at: now(),
-        })?;
+        let queue = self.step(
+            view::Input::Utterance {
+                session,
+                content: text,
+                notes: &notes,
+                at: now(),
+            },
+            &[],
+        )?;
         drop(settled);
         routing.ability = Some(ability);
         self.finish_turn(session, queue, utc_offset_minutes, routing, on_event)
@@ -417,7 +420,7 @@ impl Host {
                             at: now(),
                         },
                     };
-                    queue.extend(self.step(input)?);
+                    queue.extend(self.step(input, generated_text)?);
                 }
                 Action::CallTool(call) => {
                     let earlier = self.tasks()?.said(session);
@@ -468,27 +471,29 @@ impl Host {
                         });
                     }
                     let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
-                    queue.extend(self.step(view::Input::ToolOutcome {
-                        call_id: &call.id,
-                        success,
-                        output: &output,
-                        sources: &sources,
-                        at: now(),
-                    })?);
+                    queue.extend(self.step(
+                        view::Input::ToolOutcome {
+                            call_id: &call.id,
+                            success,
+                            output: &output,
+                            sources: &sources,
+                            at: now(),
+                        },
+                        generated_text,
+                    )?);
                 }
                 // An ability's manifest cannot ask for a tool that needs a confirmation of
                 // each call; a base tool that does is refused here.
-                Action::Propose(call) => queue.extend(self.step(view::Input::ToolOutcome {
-                    call_id: &call.id,
-                    success: false,
-                    output: "An ability cannot take this action.",
-                    sources: &[],
-                    at: now(),
-                })?),
-                Action::Trace(mut trace) => {
-                    preserve_model_output(&mut trace, generated_text);
-                    self.record(&trace);
-                }
+                Action::Propose(call) => queue.extend(self.step(
+                    view::Input::ToolOutcome {
+                        call_id: &call.id,
+                        success: false,
+                        output: "An ability cannot take this action.",
+                        sources: &[],
+                        at: now(),
+                    },
+                    generated_text,
+                )?),
                 other => for_ui.push(other),
             }
         }

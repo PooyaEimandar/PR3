@@ -1,7 +1,10 @@
-//! The browser supplies I/O and drives the same owned step interface as native hosts.
+//! The browser supplies I/O and drives the same step interface as native hosts, as JSON.
 #![forbid(unsafe_code)]
 
-use pr3_core::{Config, Core, Input, SessionId, Timestamp, ToolSpec, view::ProposedToolCall};
+use pr3_core::{
+    Action, Config, Core, Input, SessionId, Timestamp, ToolSpec, view::ProposedToolCall,
+};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 
@@ -220,7 +223,7 @@ impl BrowserCore {
     pub fn step(&mut self, input: &str) -> Result<String, String> {
         let event: Input = serde_json::from_str(input).map_err(|e| e.to_string())?;
         let actions = self.0.step(event).map_err(|e| e.to_string())?;
-        serde_json::to_string(&actions).map_err(|e| e.to_string())
+        self.json(&actions)
     }
 
     /// The browser's single conversation uses session 1. Arithmetic takes the
@@ -235,6 +238,61 @@ impl BrowserCore {
             .0
             .start_tool_turn(SessionId(1), expression, call, Timestamp(at))
             .map_err(|e| e.to_string())?;
-        serde_json::to_string(&actions.to_vec()).map_err(|e| e.to_string())
+        self.json(&actions)
+    }
+}
+
+impl BrowserCore {
+    /// The actions as JSON. The page also shows how a turn went, so one that ends a turn
+    /// is followed by the turn's trace, as an item of type `trace`.
+    fn json(&self, actions: &[Action]) -> Result<String, String> {
+        let mut items = Vec::with_capacity(actions.len() + 1);
+        for action in actions {
+            items.push(serde_json::to_value(action).map_err(|e| e.to_string())?);
+            let ended = action.ends_turn_of();
+            if let Some(trace) = ended.and_then(|session| self.0.finished_trace(session)) {
+                let mut trace = serde_json::to_value(trace).map_err(|e| e.to_string())?;
+                if let Value::Object(fields) = &mut trace {
+                    fields.insert("type".into(), "trace".into());
+                }
+                items.push(trace);
+            }
+        }
+        Ok(Value::Array(items).to_string())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::disallowed_macros)]
+mod tests {
+    use super::*;
+
+    /// What the page reads (`web/contracts.ts`): the reply, then the turn's trace.
+    #[test]
+    fn a_reply_is_followed_by_the_trace_of_its_turn() {
+        let mut core = BrowserCore::new("[]").unwrap();
+        let step = |core: &mut BrowserCore, input: Value| -> Value {
+            serde_json::from_str(&core.step(&input.to_string()).unwrap()).unwrap()
+        };
+        let asked = step(
+            &mut core,
+            serde_json::json!({"type": "utterance", "session": 1, "content": "hello", "notes": [], "at": 1}),
+        );
+        assert_eq!(asked.as_array().unwrap().len(), 1);
+        assert_eq!(asked[0]["type"], "infer");
+        let info = serde_json::json!({"model": "m", "engine": "e", "prompt_tokens": 3, "completion_tokens": 4});
+        let ended = step(
+            &mut core,
+            serde_json::json!({"type": "model_output", "request": asked[0]["id"], "content": "hi",
+                "tool_calls": [], "info": info, "at": 2}),
+        );
+        assert_eq!(ended.as_array().unwrap().len(), 2);
+        assert_eq!(
+            ended[0],
+            serde_json::json!({"type": "reply", "session": 1, "content": "hi"})
+        );
+        assert_eq!(ended[1]["type"], "trace");
+        assert_eq!(ended[1]["total_tokens"], 7);
+        assert_eq!(ended[1]["steps"].as_array().unwrap().len(), 2);
     }
 }

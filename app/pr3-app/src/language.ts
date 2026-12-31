@@ -1,12 +1,6 @@
-// The user's voice languages (Settings, Voice): which are on, which one PR3 listens in,
+// The user's languages (Settings, Language & Voice): which there are, which one is the default,
 // and which voice says each sentence of a reply. Kept apart from the page so it is
 // tested on its own (test/language.test.ts).
-
-/** One of the user's languages: a BCP 47 tag, and whether it is on. */
-export interface VoiceLanguage {
-  tag: string;
-  on: boolean;
-}
 
 /** What this device does in a language. */
 export interface Support {
@@ -14,8 +8,9 @@ export interface Support {
   speaks: boolean;
 }
 
-/** The languages the user keeps, from what was saved; anything malformed is dropped. */
-export function parseLanguages(saved: string | null): VoiceLanguage[] {
+/** The languages the user keeps, as BCP 47 tags, from what was saved; anything malformed
+ * is dropped, and so is one turned off, as PR3 once allowed. */
+export function parseLanguages(saved: string | null): string[] {
   try {
     const list: unknown = JSON.parse(saved ?? "[]");
     if (!Array.isArray(list)) return [];
@@ -23,9 +18,9 @@ export function parseLanguages(saved: string | null): VoiceLanguage[] {
     return list.flatMap((item: unknown) => {
       if (typeof item !== "object" || item === null) return [];
       const { tag, on } = item as { tag?: unknown; on?: unknown };
-      if (typeof tag !== "string" || !/^[A-Za-z0-9-]{1,35}$/.test(tag) || seen.has(tag)) return [];
+      if (typeof tag !== "string" || !/^[A-Za-z0-9-]{1,35}$/.test(tag) || on === false || seen.has(tag)) return [];
       seen.add(tag);
-      return [{ tag, on: on !== false }];
+      return [tag];
     });
   } catch {
     return [];
@@ -35,6 +30,13 @@ export function parseLanguages(saved: string | null): VoiceLanguage[] {
 /** `en-US` → `en`. */
 export function base(tag: string): string {
   return tag.split(/[-_]/)[0]!.toLowerCase();
+}
+
+/** The name of the language `tag`: `known`'s, as the page's Intl gives it, unless that
+ * only repeats the code; then `device`'s. Android's web view knows the common ones alone. */
+export function nameOf(tag: string, known: (tag: string) => string | undefined, device: Readonly<Record<string, string>>): string {
+  const name = known(base(tag));
+  return (name && name !== base(tag) ? known(tag) : device[tag]) || tag;
 }
 
 /** Whether `tag` is in `device`, a device's list: the same tag, or the same language
@@ -83,10 +85,12 @@ export function scriptOf(text: string): string | null {
   return best;
 }
 
-/** The script a language is written in, such as `Arab` for `fa-IR`. */
+/** The script a language is written in, such as `Arab` for `fa-IR`. Some systems give
+ * Urdu `Aran`, the Arabic script in another style, with the same letters. */
 export function scriptOfLanguage(tag: string): string | null {
   try {
-    return new Intl.Locale(tag).maximize().script ?? null;
+    const script = new Intl.Locale(tag).maximize().script ?? null;
+    return script === "Aran" ? "Arab" : script;
   } catch {
     return null;
   }
@@ -142,15 +146,36 @@ export function byLanguage(
   return runs;
 }
 
-/** The language a call speaks unless the user picks one: the first of `wanted` that
- * calls speak (`tags`, voice.rs's LANGUAGES), in another region too, though British
- * English stays British; English otherwise. */
+/** The language of a call for `tag`, of those calls speak (`tags`, voice.rs's
+ * LANGUAGES): the same one, in another region too, though British English stays
+ * British. Null when calls do not speak it. */
+export function callLanguage(tags: readonly string[], tag: string): string | null {
+  const exact = tags.find((t) => t.toLowerCase() === tag.replace("_", "-").toLowerCase());
+  return exact ?? (tags.includes(base(tag)) ? base(tag) : null);
+}
+
+/** The language a call starts in: the first of `wanted` that calls speak, English
+ * otherwise. */
 export function callLanguageFor(tags: readonly string[], wanted: readonly (string | null | undefined)[]): string {
   for (const tag of wanted) {
-    if (!tag) continue;
-    const exact = tags.find((t) => t.toLowerCase() === tag.replace("_", "-").toLowerCase());
-    if (exact) return exact;
-    if (tags.includes(base(tag))) return base(tag);
+    const spoken = tag && callLanguage(tags, tag);
+    if (spoken) return spoken;
   }
   return "en";
+}
+
+/** What the language button of a call in `current` offers, in the user's order: of their
+ * languages (`mine`) those that are `ready`, all that Settings downloads for them being
+ * here. `spoken` are those calls speak (`tags`), as calls name them, and always `current`;
+ * `unspoken` the others. */
+export function callLanguageChoices(
+  tags: readonly string[], mine: readonly string[], ready: (tag: string) => boolean, current: string,
+): { spoken: string[]; unspoken: string[] } {
+  const inCalls = (tag: string) => callLanguage(tags, tag);
+  const offered = mine.filter((tag) => ready(tag) || inCalls(tag) === current);
+  const spoken = new Set(offered.flatMap((tag) => inCalls(tag) ?? []));
+  return {
+    spoken: spoken.has(current) ? [...spoken] : [current, ...spoken],
+    unspoken: offered.filter((tag) => inCalls(tag) === null),
+  };
 }

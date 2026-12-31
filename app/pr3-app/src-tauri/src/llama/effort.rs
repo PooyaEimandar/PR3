@@ -12,8 +12,8 @@ const GRAMMAR: &str = "root ::= \"simple\" | \"complex\"\n";
 /// Speech competes with generation for the phone CPU. Leave room for
 /// reasoning but return to the caller sooner on a complex turn.
 pub(super) const SPOKEN_THINKING: u32 = 64;
-const SPOKEN_PROMPT: &str = "Classify the latest request. What is the caller asking for? \
-    action: personal information, identity, memory, saving preferences, drawing or running something, clock, arithmetic, files, live information, news or internet search. \
+const SPOKEN_PROMPT: &str = "Classify the caller's latest message, including statements without a question. \
+    action: sharing, correcting or asking about personal facts, relationships, identity, memory or preferences, drawing or running something, clock, arithmetic, files, live information, news or internet search. \
     complex: an action requiring multi-step reasoning. \
     advice: asking for an explanation, general knowledge, a programming recommendation or how to do something themselves. \
     revision: a follow-up adding a requirement or changing the proposed solution to the previous question. A project constraint is a revision even when phrased as a preference. Explicit requests to remember are actions. \
@@ -29,20 +29,32 @@ pub(super) fn spoken(request: &InferenceRequest) -> bool {
 }
 
 pub(crate) fn can_explain(request: &InferenceRequest) -> bool {
+    plain(request, &request.messages)
+}
+
+/// The same for an answer that is given the call's exchanges in place of the chat's
+/// messages: a tool that ran for an earlier question does not matter then.
+pub(crate) fn can_talk(request: &InferenceRequest) -> bool {
+    let latest = request.messages.iter().rposition(|m| m.role == Role::User);
+    plain(request, &request.messages[latest.unwrap_or(0)..])
+}
+
+fn plain(request: &InferenceRequest, seen: &[pr3_core::Message]) -> bool {
     spoken(request)
+        && seen
+            .iter()
+            .all(|m| m.role != Role::Tool && m.tool_calls.is_empty())
         && request
             .messages
             .iter()
             .rev()
             .find(|m| m.role == Role::User)
-            .is_some_and(|m| !crate::host::chat::requires_tools(m.conversational_text()))
+            .is_some_and(|m| !crate::host::chat::requires_tools(&m.content))
         && request.messages.iter().all(|m| {
-            m.role != Role::Tool
-                && m.tool_calls.is_empty()
-                && (m.role != Role::System
-                    || m.content.starts_with(crate::voice_call::SPOKEN_GUIDE)
-                    || m.content.starts_with(crate::host::chat::TOLD)
-                    || m.content.starts_with(crate::host::chat::OFFLINE_DISCOVERY))
+            m.role != Role::System
+                || m.content.starts_with(crate::voice_call::SPOKEN_GUIDE)
+                || m.content.starts_with(crate::host::chat::TOLD)
+                || m.content.starts_with(crate::host::chat::OFFLINE_DISCOVERY)
         })
         && !request.tools.iter().any(|t| {
             matches!(
@@ -91,7 +103,7 @@ fn assessment(request: &InferenceRequest) -> Option<[ChatMessage; 2]> {
     let latest = turns.next()?;
     if latest.role != Role::User
         || !latest.tool_calls.is_empty()
-        || latest.conversational_text().trim().is_empty()
+        || latest.content.trim().is_empty()
     {
         return None;
     }
@@ -106,10 +118,10 @@ fn assessment(request: &InferenceRequest) -> Option<[ChatMessage; 2]> {
             } else {
                 "assistant"
             };
-            (role, excerpt(m.conversational_text(), 192))
+            (role, excerpt(&m.content, 192))
         })
         .collect();
-    let latest = excerpt(latest.conversational_text(), 1024);
+    let latest = excerpt(&latest.content, 1024);
     let input = if context.is_empty() {
         latest
     } else {
@@ -278,6 +290,32 @@ mod tests {
             }
         }
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn recalled_text_is_neither_a_new_request_nor_a_routing_hint() {
+        let mut req = request("Name three primary colours.");
+        req.messages.insert(
+            0,
+            Message::new(
+                Role::Context,
+                "The user's name is Ada.".into(),
+                Timestamp(0),
+            ),
+        );
+        let classified = assessment(&req).unwrap();
+        assert_eq!(classified[1].content, req.messages[1].content);
+        let shaped = crate::shaping::shape(&req);
+        assert_eq!(shaped.messages[1].role, ChatRole::User);
+        assert_eq!(shaped.messages[1].content, req.messages[0].content);
+        assert_eq!(shaped.messages[2].role, ChatRole::User);
+        assert_eq!(shaped.messages[2].content, req.messages[1].content);
+        // Quoting the same label in an actual question cannot hide the quote.
+        req.messages[1].content = format!("{}\n\nWho wrote that?", req.messages[0].content);
+        assert_eq!(
+            assessment(&req).unwrap()[1].content,
+            req.messages[1].content
+        );
     }
 
     #[test]
