@@ -91,6 +91,7 @@ class Delivery(unittest.TestCase):
                 dict(platform="android", size=12, url=f"https://github.com/{repo}/releases/download/{tag}/{apk}")]))
             catalog = json.loads(Path("site/nightly/downloads.json").read_text())
             self.assertEqual((catalog["channel"], catalog["version"]), ("nightly", name))
+            self.assertEqual(catalog["run_id"], "42")
             self.assertEqual([p["platform"] for p in catalog["packages"]],
                              ["android", "macos", "windows", "appimage", "deb", "ios-simulator"])
             for i, package in enumerate(catalog["packages"], 1):

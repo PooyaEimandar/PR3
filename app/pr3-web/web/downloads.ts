@@ -1,4 +1,5 @@
 import { byId } from "./elements.ts";
+import { copyText } from "./message-actions.ts";
 
 const platforms = new Map<string, [string, string]>([
     ["android", ["Android", "APK · ARM64"]],
@@ -12,6 +13,7 @@ const platforms = new Map<string, [string, string]>([
 interface Manifest {
     channel: "nightly" | "release";
     version: string;
+    run_id?: string;
     packages: {
         platform: string;
         size: number;
@@ -28,6 +30,28 @@ function packageLink(url: string, nightly: boolean) {
 }
 
 let request: AbortController | undefined;
+
+function nightlyRun(id: string) {
+    const run = document.createElement("span");
+    run.className = "nightly-run";
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "Copy ID";
+    copy.title = "Copy nightly run ID";
+    let timer: number | undefined;
+    copy.addEventListener("click", async () => {
+        window.clearTimeout(timer);
+        try {
+            await copyText(id);
+            copy.textContent = "Copied";
+        } catch {
+            copy.textContent = "Copy failed";
+        }
+        timer = window.setTimeout(() => { copy.textContent = "Copy ID"; }, 2500);
+    });
+    run.append("Run " + id, copy);
+    return run;
+}
 
 // Read only the current site's catalog. GitHub is contacted when a link is followed.
 export async function showDownloads() {
@@ -65,12 +89,19 @@ export async function showDownloads() {
             link.querySelector(".download-size")!.textContent = Math.round(file.size / 1_000_000) + " MB";
             list.append(link);
         }
+        status.replaceChildren();
+        if (nightly) {
+            status.append(`Nightly ${manifest.version}`);
+            const id = manifest.run_id;
+            if (typeof id === "string" && /^[1-9]\d*$/.test(id)) status.append(nightlyRun(id));
+            status.append("\n");
+        }
         if (!list.childElementCount) {
-            status.textContent = "No downloads are available for this build.";
+            status.append("No downloads are available for this build.");
             fallback.hidden = false;
         } else if (nightly) {
             const date = new Date(expiry).toLocaleDateString(undefined, { month: "short", day: "numeric" });
-            status.textContent = `Nightly ${manifest.version}\nGitHub sign-in required · Links expire ${date}`;
+            status.append(`GitHub sign-in required · Links expire ${date}`);
         } else {
             status.textContent = `Release ${manifest.version}`;
         }

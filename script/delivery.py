@@ -167,6 +167,8 @@ def downloads(destination, name, files, run_id=None):
             url = f"{repo}/releases/download/v{name}/{filename}"
             packages.append(dict(platform=platform, url=url, size=file["size"]))
     manifest = dict(channel="nightly" if run_id else "release", version=name, packages=packages)
+    if run_id:
+        manifest["run_id"] = str(run_id)
     (destination / "downloads.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 

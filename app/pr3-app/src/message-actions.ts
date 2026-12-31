@@ -16,7 +16,7 @@ function icon(button: HTMLButtonElement, label: string, path: string): void {
   button.replaceChildren(svg);
 }
 
-async function copyText(text: string): Promise<void> {
+export async function copyText(text: string): Promise<void> {
   if (navigator.clipboard?.writeText) {
     try { await navigator.clipboard.writeText(text); return; }
     catch { /* Some embedded webviews only support a user-initiated selection copy. */ }
