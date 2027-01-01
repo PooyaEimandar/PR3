@@ -40,6 +40,14 @@ pub trait Generator: Send + Sync {
     /// The model's name, shown on the phone.
     fn model(&self) -> String;
 
+    fn embeddings(&self) -> bool {
+        false
+    }
+
+    fn embed(&self, _input: pr3_protocol::EmbeddingInput) -> Option<Vec<i16>> {
+        None
+    }
+
     /// Answers `request`; `on_token` gets visible text as it is written and returns
     /// `false` to stop early (the phone cancelled or went away).
     fn generate(
@@ -224,24 +232,38 @@ impl Node {
         std::thread::Builder::new()
             .name("pr3-node".to_string())
             .spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else { continue };
-                    let taken = node.connections.fetch_add(1, Ordering::SeqCst);
-                    let slot = Slot(Arc::clone(&node));
-                    if taken >= MAX_CONNECTIONS {
-                        continue;
-                    }
-                    // A thread that cannot start drops its closure, and the slot with it.
-                    let _ = std::thread::Builder::new()
-                        .name("pr3-node-connection".to_string())
-                        .spawn(move || {
-                            if let Err(e) = slot.0.handle(&stream) {
-                                eprintln!("PR3 node: connection ended: {e}");
-                            }
-                        });
+                for stream in listener.incoming().flatten() {
+                    node.accept(stream);
                 }
             })?;
         Ok(bound)
+    }
+
+    /// Dispatch an accepted blocking stream. Fixed and changing LAN listeners share
+    /// the same connection limit, pairing code and authenticated sessions.
+    pub fn accept(self: &Arc<Self>, stream: TcpStream) {
+        let taken = self.connections.fetch_add(1, Ordering::SeqCst);
+        let slot = Slot(Arc::clone(self));
+        if taken >= MAX_CONNECTIONS {
+            return;
+        }
+        // A thread that cannot start drops its closure, and the slot with it.
+        let _ = std::thread::Builder::new()
+            .name("pr3-node-connection".to_string())
+            .spawn(move || {
+                if let Err(e) = slot.0.handle(&stream) {
+                    eprintln!("PR3 node: connection ended: {e}");
+                }
+            });
+    }
+
+    /// Whether a phone can still use the current one-time code.
+    pub fn pairing_active(&self) -> bool {
+        self.pairing.lock().is_ok_and(|pairing| {
+            pairing
+                .as_ref()
+                .is_some_and(|(_, until)| Instant::now() < *until)
+        })
     }
 
     /// A fresh six-digit code, valid for one pairing attempt within two minutes. Any
@@ -373,6 +395,7 @@ impl Node {
                     node: self.name.clone(),
                     model: self.generator.model(),
                     continuity: Some(continuity),
+                    embeddings: !model_server && self.generator.embeddings(),
                     shaped: self.generator.shaped(),
                     keepalive: true,
                     engine: self.generator.engine(),
@@ -386,6 +409,29 @@ impl Node {
         let (id, work) = match channel.recv::<ToNode>() {
             Ok(ToNode::Generate { id, request }) => (id, Work::Generate(request)),
             Ok(ToNode::Complete { id, chat }) => (id, Work::Complete(chat)),
+            Ok(ToNode::Embed { input }) => {
+                if model_server
+                    || !known(&phone_key)
+                    || !self.generator.embeddings()
+                    || !input.valid()
+                {
+                    return Err(HybridError::Refused("Folder embeddings unavailable".into()));
+                }
+                let result = self.generator.embed(input);
+                if !known(&phone_key) {
+                    return Err(HybridError::Refused("Device revoked".into()));
+                }
+                stream.set_write_timeout(Some(self.idle))?;
+                channel.send(&match result {
+                    Some(vector) if vector.len() == 2048 => FromNode::Embedded { vector },
+                    _ => FromNode::Failed {
+                        id: 0,
+                        reason: "Embedding unavailable".into(),
+                    },
+                })?;
+                channel.close();
+                return Ok(());
+            }
             Ok(ToNode::Continuity { request }) => {
                 // Hold the peer lock through apply, so revocation cannot race a write,
                 // but not through sending the reply: a phone may take the idle time to

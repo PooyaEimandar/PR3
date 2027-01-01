@@ -128,6 +128,8 @@ pub struct Step {
     pub response_ms: Option<u64>,
     #[serde(flatten)]
     pub entry: Entry,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub model_required: bool,
     /// The runtime's result for this exchange, reconstructed from tool records.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
@@ -919,6 +921,7 @@ impl Tasks {
                         at: at.0,
                         response_ms: response_ms(&task.chat[..=i]),
                         entry: entry.clone(),
+                        model_required: matches!(entry, Entry::Failed { reason } if reason == crate::host::MODEL_REQUIRED),
                         result: matches!(entry, Entry::Reply { .. } | Entry::Failed { .. })
                             .then(|| results.line())
                             .filter(|s| !s.is_empty()),
@@ -2033,7 +2036,7 @@ pub async fn retry_task(
     on_event: Channel<TurnEvent>,
     app: tauri::AppHandle,
     host: tauri::State<'_, Host>,
-) -> Result<Vec<pr3_core::Action>, String> {
+) -> Result<Vec<crate::ChatAction>, String> {
     #[cfg(target_os = "android")]
     let _answer = crate::android_answer::begin(&app).await;
     let result = host
@@ -2048,7 +2051,7 @@ pub async fn retry_task(
         .await
         .map_err(|e| e.to_string());
     crate::settle_later(app);
-    result
+    result.map(crate::chat_actions)
 }
 
 /// The task it follows is summed up in the background while the user writes.

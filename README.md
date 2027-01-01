@@ -8,7 +8,7 @@ PR3 is an open-source personal AI runtime and app. Talk to it, ask about your fi
 
 ## Quick start
 
-1. Choose your [download](#downloads) and install PR3.
+1. Try [Latest stable PR3 on your browser](https://pooya.ai/PR3) or get the PR3 app from the website. You can try [the nightly version from here](https://pooya.ai/PR3/nightly).
 2. Open **Settings → Models** and download a model that fits your device. You can chat offline once it’s ready.
 3. Type a question, hold the mic and release to send, or select **Call**. The first call needs a separate [voice download](doc/development.md#calls).
 
@@ -23,6 +23,7 @@ Web search starts off. To look up current information, [configure a provider](do
 | [Personal memory](doc/development.md#memory) | Review, confirm, correct or forget a detail. |
 | [Task history](doc/development.md#tasks) | Reopen a thread and resume interrupted work. |
 | [Document search](doc/development.md#local-documents) | Search PDFs, Word documents and text files. Offline OCR reads scanned pages. |
+| [Folder search](doc/development.md#local-documents) | Search one folder in chat. Add optional [offline Qwen search](doc/development.md#optional-desktop-folder-search) for text, photos, screenshots and video frames on desktop or a paired phone. |
 | [Photos to Excel](doc/photos-to-excel.md) | Attach photos and ask for Excel or type `/excel`. Review the numbers before exporting. |
 | [Excel review](doc/excel-analysis.md) | Compare sheets, check proposed fixes and save a revised copy. |
 | [Web research](doc/development.md#research) | Limit a search to selected sites and inspect the sources. |

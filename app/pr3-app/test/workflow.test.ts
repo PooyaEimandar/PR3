@@ -187,6 +187,14 @@ async function settings(tab: string) {
   await click(`[data-tab="${tab}"]`);
 }
 
+async function savedFiles() {
+  if (await browser().$('#settings').isDisplayed()) await click('#settings-close');
+  if (!(await browser().$('#tasks').isDisplayed())) await click('#tasks-button');
+  if (!(await browser().$('#saved-files').isDisplayed())) await click('#task-detail [aria-label="Back"]');
+  if (!(await browser().$('#documents').isDisplayed())) await click('#saved-files > summary');
+  await browser().$('#documents input[type=file]').waitForDisplayed();
+}
+
 async function sources() {
   if (!(await browser().$('#research-online').isDisplayed())) await click('#message-sources > summary');
 }
@@ -283,7 +291,7 @@ test('Settings keeps the theme choice and History reopens the live thread', { ti
   }
   // Simulate losing the webview cache on process termination.
   await browser().execute(() => localStorage.removeItem('pr3.theme'));
-  await settings('documents');
+  await savedFiles();
   await textIncludes('#documents h2', 'Files');
   await stop(); await launch(); await settings('theme');
   await browser().waitUntil(async () => browser().$('#theme-picker input[value=dark]').isSelected());
@@ -471,6 +479,66 @@ async function attachPermit() {
   await textIncludes('#attachments', 'permit.txt');
 }
 
+test('Attach offers files and folders outside Settings', { timeout: 45000 }, async () => {
+  await click('#attach-file');
+  await textIncludes('#select-file', 'Select file');
+  await textIncludes('#select-folder', 'Select folder');
+  await click('#text');
+  assert.equal(await browser().$('#attach-options').isDisplayed(), false);
+  assert.equal(await browser().$('[data-tab=documents]').isExisting(), false);
+  await attachPermit();
+  await click('#attach-file');
+  assert.equal(await browser().$('#select-folder').isEnabled(), false);
+});
+
+test('desktop folder embeddings are opt-in and apply to a new selection', { timeout: 160000 }, async () => {
+  await settings('models');
+  const panel = '#folder-embedding-settings';
+  await textIncludes(panel, 'Folder search · Native');
+  await click(panel + ' summary');
+  await textIncludes(panel, 'Qwen3-VL-Embedding-2B');
+  if (!process.env.PR3_VL_HOME) return;
+  await click(panel + ' input');
+  await textIncludes(panel, 'Qwen + native', 100000);
+  await click('#settings-close');
+  const folder = resolve(dir, 'selection');
+  await mkdir(folder, {recursive: true});
+  await writeFile(resolve(folder, 'note.txt'), 'A jar of sourdough starter is in the fridge.');
+  await send('/dir');
+  await textIncludes('#attachments', 'selection · Qwen', 25000);
+  await click('#attachments .file-chip');
+  await settings('models');
+  await textIncludes(panel, 'Qwen + native');
+  await click(panel + ' summary');
+  await click(panel + ' input');
+  await textIncludes(panel, 'Folder search · Native');
+});
+
+test('folder search is confined to the current conversation', { timeout: 60000 }, async () => {
+  await send('/dir');
+  assert.equal(await browser().$('#attachments .file-chip').isExisting(), false);
+  const folder = resolve(dir, 'selection');
+  await mkdir(folder);
+  await writeFile(resolve(folder, 'garden.txt'), 'Plant the tulips in the fall.');
+  await click('#attach-file');
+  await click('#select-folder');
+  await textIncludes('#attachments', 'selection');
+  assert.equal(await browser().$('#research-online').isEnabled(), false);
+  await send('Where are my tulips?');
+  await textIncludes('#log', 'garden.txt');
+  await textIncludes('#attachments', 'selection');
+  await send('When do I plant them?');
+  await textIncludes('#attachments', 'selection');
+  assert.deepEqual(await invoke('list_documents'), []);
+  await click('#attachments .file-chip');
+  assert.equal(await browser().$('#research-online').isEnabled(), true);
+  await send('/dir');
+  await textIncludes('#attachments', 'selection');
+  await click('#tasks-button'); await click('#new-thread');
+  await browser().$('#attachments .file-chip').waitForExist({ reverse: true });
+  assert.deepEqual(await invoke('list_documents'), []);
+});
+
 test('file drops follow the open chat or Files picker without sending a message', { timeout: 60000 }, async () => {
   const drop = (name: string) => browser().execute((filename: string) => {
     const data = new DataTransfer();
@@ -481,25 +549,25 @@ test('file drops follow the open chat or Files picker without sending a message'
   }, name);
   assert.equal(await drop('first.txt'), true);
   await textIncludes('#attachments', 'first.txt');
-  await settings('documents');
+  await savedFiles();
   await browser().$('#documents input[type=file]').waitForEnabled();
   assert.equal(await drop('second.txt'), true);
   await textIncludes('#documents', 'Added second.txt');
   assert.equal((await invoke('list_documents')).length, 2);
-  await click('#settings-close');
+  await click('#tasks-button');
   assert.doesNotMatch(await browser().$('#attachments').getText(), /second\.txt/);
   assert.equal((await browser().$$('#log .msg.user')).length, 0);
 });
 
 test('composer attachments and search-result removal use the selected file', { timeout: 60000 }, async () => {
   await addDocument('other.txt', 'Other application fee: 90 euros.');
-  await click('#settings-close');
+  await click('#tasks-button');
   await attachPermit();
   assert.equal(await browser().$('#research-online').isEnabled(), false);
   await send('What is the permit filing fee?');
   await textIncludes('#log', '23 euros');
   assert.equal(await browser().$('#attachments .file-chip').isExisting(), false);
-  await settings('documents');
+  await savedFiles();
   assert.equal(await browser().$('#file-results .document-row').isExisting(), false);
   await searchFiles('permit.txt');
   await textIncludes('#file-results', 'permit.txt');
@@ -934,7 +1002,7 @@ test('corrected memory survives restart; Forget requires confirmation and stays 
 // File selection is a fixture; change -> FileReader -> real import IPC -> encrypted
 // library is the production path. OS picker UI is covered by device testing.
 async function searchFiles(query: string) {
-  await settings('documents');
+  await savedFiles();
   await browser().$('[aria-label="Search documents"]').setValue(query);
   await click('#documents button=Search');
 }
@@ -944,7 +1012,7 @@ async function selectFile(name: string) {
 }
 
 async function addDocument(name: string, contents: string | Uint8Array) {
-  await settings('documents');
+  await savedFiles();
   await browser().execute((name, encoded) => {
     const bytes = Uint8Array.from(atob(encoded), ch => ch.charCodeAt(0));
     const selected = new DataTransfer(); selected.items.add(new File([bytes], name));
@@ -1060,7 +1128,7 @@ test('multi-chunk PDF can be stopped and retried with searchable OCR page number
 test('native PDF and Word imports retain page and table citations across restart', { timeout: 90000 }, async () => {
   await addDocument('archive.pdf', await readFile(resolve('test/fixtures/documents/archive.pdf')));
   await addDocument('inventory.docx', await readFile(resolve('test/fixtures/documents/inventory.docx')));
-  await stop(); await launch(); await settings('documents');
+  await stop(); await launch(); await savedFiles();
   const query = await browser().$('[aria-label="Search documents"]');
   await query.setValue('seal'); await click('#documents button=Search');
   await textIncludes('#documents .document-passage', 'page 3');
@@ -1106,7 +1174,7 @@ test('documents search, verified answer, restart, source inspection and deletion
 test('research compares sources, restores the report and removes dependent tasks', { timeout: 90000 }, async () => {
   await addDocument('alpha.md', 'Alpha price is 25.');
   await addDocument('beta.md', 'Beta price is 40.');
-  await click('#settings-close');
+  await click('#tasks-button');
   assert.equal(await browser().$$('#research-button').length, 0);
   assert.equal(await browser().$$('#research-dialog').length, 0);
   assert.equal(await browser().$('#research-online').isSelected(), false);
@@ -1133,7 +1201,7 @@ test('research compares sources, restores the report and removes dependent tasks
   await citation.click();
   await textIncludes('#log .chat-source[open] .source-body', 'Beta price is 40.');
   await citation.click();
-  await settings('documents');
+  await savedFiles();
   await searchFiles('alpha.md'); await click('#file-results .document-row button=Remove');
   await click('#remove-item-action');
   await browser().waitUntil(async () => (await invoke('list_documents')).length === 1);
@@ -1269,7 +1337,7 @@ test('selected dispute forms have cited titles and verified original-file compar
   await addDocument('first.pdf', pdf);
   await addDocument('copy.pdf', pdf);
   await addDocument('revision.pdf', Buffer.concat([pdf, Buffer.from('% metadata revision\n')]));
-  await stop(); await launch(); await settings('documents');
+  await stop(); await launch(); await savedFiles();
   await selectFile('first.pdf'); await selectFile('copy.pdf');
   await browser().$('[aria-label="Search documents"]').setValue('What are these?');
   await click('#documents button=Ask PR3'); await idle();
@@ -1279,7 +1347,7 @@ test('selected dispute forms have cited titles and verified original-file compar
   await send('Are these identical?'); await textIncludes('#log', 'byte-for-byte duplicates');
   await send('What should I attach?'); await textIncludes('#log', 'Attach the charge slip and the marked statement.');
   assert.match(await browser().$('#log').getText(), /page 2/);
-  await settings('documents');
+  await savedFiles();
   await selectFile('copy.pdf'); await selectFile('revision.pdf');
   await browser().$('[aria-label="Search documents"]').setValue('Are these identical?');
   await click('#documents button=Ask PR3'); await idle();
@@ -1751,7 +1819,7 @@ test('a reloaded WebView releases the old microphone and can call again', { time
 test('document search from a released note carries its verified sources into a call', { timeout: 60000 }, async () => {
   await addDocument('alpha.md', 'Alpha price is 25.');
   await addDocument('beta.md', 'Beta price is 40.');
-  await click('#settings-close');
+  await click('#tasks-button');
   await microphone('pointerdown');
   await spokenIncludes('[listening]');
   await say('Compare these documents');

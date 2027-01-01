@@ -60,6 +60,15 @@ pub trait Reply: Send {
 pub trait Talker: Send + Sync {
     /// Adds the user's speech, 16 kHz mono, to the turn they are taking.
     fn hear(&self, samples: Vec<f32>) -> Result<(), SpeechError>;
+    /// An optional head start during a pause. Do not publish, answer or act on
+    /// the transcript until `answer`. Further audio can still extend this turn.
+    fn prepare_transcript(&self) -> Result<(), SpeechError> {
+        Ok(())
+    }
+    /// Drop any audio or pending transcript for the unfinished turn.
+    fn discard_turn(&self) -> Result<(), SpeechError> {
+        Ok(())
+    }
     /// Ends the user's turn and answers it.
     fn answer(&self) -> Result<Box<dyn Reply>, SpeechError>;
     /// A model may skip synthesizing speech while the caller reads the captions.
@@ -262,10 +271,13 @@ enum Phase {
         quiet: usize,
         length: usize,
         pause: usize,
+        prepared: bool,
     },
     Answering {
         reply: Box<dyn Reply>,
         speaking: bool,
+        // The first packet can arrive while the caller is already speaking.
+        first: Option<(Instant, Vec<f32>)>,
         done: Option<bool>,
     },
 }
@@ -333,6 +345,7 @@ impl<'a> Turns<'a> {
             self.phase = Phase::Answering {
                 reply,
                 speaking: false,
+                first: None,
                 done: None,
             };
         }
@@ -342,6 +355,11 @@ impl<'a> Turns<'a> {
             // that started muted or carry its trailing partial frame forward.
             let muted = self.control.muted.load(Ordering::SeqCst);
             let read = self.microphone.read(READ)?;
+            if self.control.interrupted.swap(false, Ordering::SeqCst) {
+                pending.clear();
+                self.interrupt()?;
+                continue;
+            }
             let deaf = muted
                 || self.control.muted.load(Ordering::SeqCst)
                 || Instant::now() < self.deaf_until
@@ -364,23 +382,22 @@ impl<'a> Turns<'a> {
             let whole = frames.len() * FRAME;
             pending.drain(..whole);
             self.send_audio()?;
-            if self.control.interrupted.swap(false, Ordering::SeqCst) {
-                self.interrupt();
-            }
+            self.prepare_transcript()?;
             self.follow_answer()?;
         }
         Ok(())
     }
 
     /// The turn or answer under way is dropped, and the user is listened to afresh.
-    fn interrupt(&mut self) {
+    fn interrupt(&mut self) -> Result<(), SpeechError> {
         match &mut self.phase {
-            Phase::Listening => return,
-            Phase::Turn { .. } => {}
+            Phase::Listening => {}
+            Phase::Turn { .. } => self.talker.discard_turn()?,
             Phase::Answering {
                 reply,
                 speaking,
                 done,
+                ..
             } => {
                 self.speaker.stop();
                 if done.is_none() {
@@ -396,8 +413,11 @@ impl<'a> Turns<'a> {
         self.lead.clear();
         self.heard.clear();
         self.trailing.clear();
-        self.phase = Phase::Listening;
-        (self.on_event)(CallEvent::Listening);
+        if !matches!(self.phase, Phase::Listening) {
+            self.phase = Phase::Listening;
+            (self.on_event)(CallEvent::Listening);
+        }
+        Ok(())
     }
 
     fn listen(&mut self, frame: &[f32], voiced: bool) -> Result<(), SpeechError> {
@@ -405,6 +425,7 @@ impl<'a> Turns<'a> {
             self.phase,
             Phase::Answering {
                 speaking: false,
+                first: None,
                 ..
             }
         );
@@ -424,6 +445,7 @@ impl<'a> Turns<'a> {
                 quiet,
                 length,
                 pause,
+                ..
             } => {
                 if !voiced && *quiet >= TAIL && silent(frame) {
                     self.trailing.extend_from_slice(frame);
@@ -437,9 +459,11 @@ impl<'a> Turns<'a> {
                     self.trailing.clear();
                     self.send_audio()?;
                     let reply = self.talker.answer()?;
+                    self.window.clear();
                     self.phase = Phase::Answering {
                         reply,
                         speaking: false,
+                        first: None,
                         done: None,
                     };
                     (self.on_event)(CallEvent::Thinking);
@@ -467,6 +491,22 @@ impl<'a> Turns<'a> {
         self.talker.hear(std::mem::take(&mut self.heard))
     }
 
+    /// Wait for a sustained quiet interval after the word ending. The model
+    /// can use the rest of the pause without advancing the turn boundary.
+    fn prepare_transcript(&mut self) -> Result<(), SpeechError> {
+        if let Phase::Turn {
+            quiet, prepared, ..
+        } = &mut self.phase
+            && !*prepared
+            && *quiet >= PAUSE / 2
+            && self.trailing.len() >= PAUSE / 2 - TAIL
+        {
+            self.talker.prepare_transcript()?;
+            *prepared = true;
+        }
+        Ok(())
+    }
+
     fn keep_lead(&mut self, frame: &[f32]) {
         self.lead.extend(frame);
         let extra = self.lead.len().saturating_sub(LEAD);
@@ -482,6 +522,7 @@ impl<'a> Turns<'a> {
             quiet: 0,
             length,
             pause,
+            prepared: false,
         };
         (self.on_event)(CallEvent::Hearing);
     }
@@ -510,7 +551,11 @@ impl<'a> Turns<'a> {
             self.output_muted = muted;
             if muted {
                 self.speaker.stop();
-                if let Phase::Answering { speaking, .. } = &mut self.phase {
+                if let Phase::Answering {
+                    speaking, first, ..
+                } = &mut self.phase
+                {
+                    *first = None;
                     if *speaking && !self.duplex {
                         self.deaf_until = Instant::now() + SETTLE;
                     }
@@ -527,6 +572,7 @@ impl<'a> Turns<'a> {
         let Phase::Answering {
             reply,
             speaking,
+            first,
             done,
         } = &mut self.phase
         else {
@@ -537,7 +583,11 @@ impl<'a> Turns<'a> {
             if done.is_some() {
                 break;
             }
-            match reply.next(Duration::ZERO)? {
+            let (piece, held_since) = match first.take() {
+                Some((since, audio)) => (Some(Said::Audio(audio)), Some(since)),
+                None => (reply.next(Duration::ZERO)?, None),
+            };
+            match piece {
                 Some(Said::Heard(text)) => (self.on_event)(CallEvent::Heard(text)),
                 Some(Said::Text(text)) => (self.on_event)(CallEvent::Text(text)),
                 Some(Said::Audio(audio)) => {
@@ -547,6 +597,35 @@ impl<'a> Turns<'a> {
                     if self.control.output_muted.load(Ordering::SeqCst) {
                         self.update_output();
                         return Ok(());
+                    }
+                    // On a duplex Mac, let an interruption span the first
+                    // packet. Wait at most one window even if capture stalls.
+                    if cfg!(target_os = "macos")
+                        && self.duplex
+                        && !*speaking
+                        && self
+                            .window
+                            .iter()
+                            .rev()
+                            .take(WINDOW - CUT_IN + 1)
+                            .any(|&v| v)
+                    {
+                        let active = self
+                            .window
+                            .iter()
+                            .rev()
+                            .take(WINDOW)
+                            .filter(|&&v| v)
+                            .count();
+                        if active >= CUT_IN {
+                            self.cut_in();
+                            return Ok(());
+                        }
+                        let since = held_since.unwrap_or_else(Instant::now);
+                        if active >= START && since.elapsed() < READ * WINDOW as u32 {
+                            *first = Some((since, audio));
+                            return Ok(());
+                        }
                     }
                     self.speaker.play(&audio)?;
                     if !*speaking {
@@ -680,6 +759,7 @@ mod tests {
     struct Model {
         heard: Mutex<Vec<usize>>,
         turn: Mutex<usize>,
+        prepared: Mutex<Vec<usize>>,
         answers: Mutex<usize>,
         endless: bool,
         stopped: Arc<AtomicBool>,
@@ -690,6 +770,7 @@ mod tests {
             Arc::new(Self {
                 heard: Mutex::new(Vec::new()),
                 turn: Mutex::new(0),
+                prepared: Mutex::default(),
                 answers: Mutex::new(0),
                 endless,
                 stopped: Arc::new(AtomicBool::new(false)),
@@ -727,6 +808,17 @@ mod tests {
         fn hear(&self, samples: Vec<f32>) -> Result<(), SpeechError> {
             let mut turn = self.turn.lock().unwrap();
             *turn += samples.len();
+            Ok(())
+        }
+        fn prepare_transcript(&self) -> Result<(), SpeechError> {
+            self.prepared
+                .lock()
+                .unwrap()
+                .push(*self.turn.lock().unwrap());
+            Ok(())
+        }
+        fn discard_turn(&self) -> Result<(), SpeechError> {
+            *self.turn.lock().unwrap() = 0;
             Ok(())
         }
         fn answer(&self) -> Result<Box<dyn Reply>, SpeechError> {
@@ -827,6 +919,7 @@ mod tests {
         );
         // Keep the lead and the whole word ending, not the entire decision pause.
         let heard = model.heard.lock().unwrap()[0];
+        assert_eq!(*model.prepared.lock().unwrap(), [heard]);
         assert!(heard >= SAMPLE_RATE + TAIL, "{heard}");
         assert!(heard <= SAMPLE_RATE + TAIL + LEAD, "{heard}");
         assert_eq!(speaker.played.lock().unwrap().len(), 2400);
@@ -863,6 +956,90 @@ mod tests {
         let heard = model.heard.lock().unwrap();
         assert_eq!(heard.len(), 1);
         assert!(heard[0] >= SAMPLE_RATE * 224 / 100 + TAIL, "{heard:?}");
+        let prepared = model.prepared.lock().unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert!(prepared[0] < heard[0]);
+    }
+
+    #[test]
+    fn interrupted_pause_drops_uncommitted_audio_and_next_turn_starts_clean() {
+        let control = Control {
+            muted: AtomicBool::new(false),
+            output_muted: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
+        };
+        let mic = Played::new(vec![], true);
+        let speaker = Heard::default();
+        let model = Model::new(false);
+        let (_, handler) = events();
+        let mut turns = Turns::new(true, &*mic, &speaker, &*model, &handler, &control);
+        for _ in 0..START {
+            turns.listen(&[0.5; FRAME], true).unwrap();
+        }
+        for _ in 0..PAUSE / FRAME / 2 {
+            turns.listen(&[0.0; FRAME], false).unwrap();
+        }
+        turns.send_audio().unwrap();
+        turns.prepare_transcript().unwrap();
+        assert_eq!(*model.prepared.lock().unwrap(), [START * FRAME + TAIL]);
+        assert_eq!(*model.answers.lock().unwrap(), 0);
+        turns.interrupt().unwrap();
+        for _ in 0..START {
+            turns.listen(&[0.4; FRAME], true).unwrap();
+        }
+        for _ in 0..PAUSE / FRAME {
+            turns.listen(&[0.0; FRAME], false).unwrap();
+        }
+        assert_eq!(*model.heard.lock().unwrap(), [START * FRAME + TAIL]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn speech_spanning_first_audio_stops_the_reply_but_a_short_noise_releases_it_once() {
+        for continues in [true, false] {
+            let control = Control {
+                muted: AtomicBool::new(false),
+                output_muted: AtomicBool::new(false),
+                ended: AtomicBool::new(false),
+                interrupted: AtomicBool::new(false),
+            };
+            let mic = Played::new(vec![], true);
+            let speaker = Heard::default();
+            let model = Model::new(false);
+            let (seen, handler) = events();
+            let mut turns = Turns::new(true, &*mic, &speaker, &*model, &handler, &control);
+            turns.phase = Phase::Answering {
+                reply: model.answer().unwrap(),
+                speaking: false,
+                first: None,
+                done: None,
+            };
+            for _ in 0..START {
+                turns.listen(&[0.5; FRAME], true).unwrap();
+            }
+            turns.follow_answer().unwrap();
+            assert!(speaker.played.lock().unwrap().is_empty());
+            for _ in START..CUT_IN {
+                let sample = if continues { 0.5 } else { 0.0 };
+                turns.listen(&[sample; FRAME], continues).unwrap();
+                turns.follow_answer().unwrap();
+            }
+            if continues {
+                assert!(model.stopped.load(Ordering::SeqCst));
+                assert!(speaker.played.lock().unwrap().is_empty());
+                assert!(turns.heard.ends_with(&[0.5; CUT_IN * FRAME]));
+                assert!(
+                    seen.lock()
+                        .unwrap()
+                        .ends_with(&[CallEvent::Answered { stopped: true }, CallEvent::Hearing,])
+                );
+            } else {
+                turns.follow_answer().unwrap();
+                assert_eq!(speaker.played.lock().unwrap().len(), 2400);
+                assert!(!model.stopped.load(Ordering::SeqCst));
+            }
+        }
     }
 
     #[test]
@@ -881,6 +1058,7 @@ mod tests {
         turns.phase = Phase::Answering {
             reply: model.answer().unwrap(),
             speaking: false,
+            first: None,
             done: None,
         };
         for _ in 0..WINDOW {

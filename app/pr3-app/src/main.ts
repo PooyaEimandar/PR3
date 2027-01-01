@@ -15,7 +15,7 @@ import { type DeepStep, deepLine, stepAnnouncer } from "./deep-work.ts";
 import { type AbilityView, abilityChoices, abilityOptions, abilityProgress, abilityState, abilityUse, permissionText, recordWords, unchecked, usesFolder } from "./ability.ts";
 import { type Change, changeKind, changeSize, diffRows, type ProjectView, projectState, projectStep, testWarning, visible } from "./project.ts";
 import { speechQueue } from "./speech-queue.ts";
-import { localSpeech, messageActions } from "./message-actions.ts";
+import { localSpeech, messageActions, modelsShortcut } from "./message-actions.ts";
 import { readAloud } from "./read-aloud.ts";
 import { type CallOutput, changeCallOutput, sentencesOf, voiceNote } from "./call.ts";
 import { base, byLanguage, callLanguage, callLanguageChoices, callLanguageFor, hasLanguage, nameOf, nextLanguage, parseLanguages } from "./language.ts";
@@ -99,7 +99,7 @@ type Entry = (
   | { type: "user"; text: string }
   | { type: "reply"; text: string; response_ms?: number }
   | { type: "tool"; name: string; arguments: string; success: boolean; output: string; sources?: string[] }
-  | { type: "failed"; reason: string }
+  | { type: "failed"; reason: string; model_required?: boolean }
 ) & { at: number; result?: string };
 
 // A task opened from the list (task.rs's TaskView).
@@ -149,8 +149,20 @@ type Answer =
 // the failure, and the host has handled the rest.
 type Action =
   | { type: "reply"; content: string }
-  | { type: "failed"; reason: string }
+  | { type: "failed"; reason: string; model_required?: boolean }
   | { type: "infer" | "call_tool" | "propose" | "trace" };
+
+function openModels(): void {
+  showSettings(true);
+  openTab("models");
+  focusSettings(settingsBack);
+}
+
+function failureMessage(failure: { reason: string; model_required?: boolean }, at = Date.now()): HTMLElement {
+  const row = el("div", failure.reason, failure.model_required ? "msg model-required" : "msg error");
+  if (failure.model_required) row.append(modelsShortcut(openModels));
+  return timed(row, at);
+}
 
 // Model output is untrusted: always textContent, or markdown(), never innerHTML. A reply
 // still coming gets its time once it is in.
@@ -591,30 +603,30 @@ function setBusy(busy: boolean): void {
     if (!b.isConnected) memoryChoices.delete(b);
     else b.disabled = busy;
   }
-  button.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall || note !== null;
-  attachButton.disabled = button.disabled || abilitySelect.value !== "";
+  button.disabled = busy || workbooks.busy || storageLocked || searchFolder?.preparing === true || attaching || voiceCall !== null || endingVoiceCall || note !== null;
+  attachButton.disabled = button.disabled || !!searchFolder || abilitySelect.value !== "";
   button.hidden = busy || attaching;
   stopButton.hidden = !busy && !attaching;
   stopButton.disabled = (busy && activeStop?.requested === true) || importController?.signal.aborted === true;
   stopButton.textContent = stopButton.disabled ? "Stopping…" : "Stop";
-  talk.disabled = busy || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
+  talk.disabled = busy || searchFolder?.preparing === true || workbooks.busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall;
   input.disabled = storageLocked;
   input.readOnly = note !== null;
   languageSelect.disabled = busy || note !== null;
   renderLanguageSwitch();
   newThread.disabled = busy || storageLocked || attaching || voiceCall !== null || endingVoiceCall || note !== null;
-  input.placeholder = storageLocked ? "Unlock storage in Settings" : voiceCall ? "In a call with PR3…" : busy || workbooks.busy ? "PR3 is answering…" : workbooks.pending ? "Ask about this workbook…" : "Ask PR3…";
+  input.placeholder = storageLocked ? "Unlock storage in Settings" : voiceCall ? "In a call with PR3…" : busy || workbooks.busy ? "PR3 is answering…" : workbooks.pending ? "Ask about this workbook…" : searchFolder ? "Ask about this folder…" : "Ask PR3…";
   // A hands-free session keeps its initial sources until hang-up.
   for (const chip of document.querySelectorAll<HTMLButtonElement>("#attachments .file-chip")) {
     chip.disabled = voiceCall !== null || endingVoiceCall;
   }
   const sourcesLocked = busy || storageLocked || note !== null || voiceCall !== null || endingVoiceCall;
-  const filesPending = attaching || attachments.size > 0 || photoFiles.pending || workbooks.pending;
+  const filesPending = !!searchFolder || attaching || attachments.size > 0 || photoFiles.pending || workbooks.pending;
   // An ability brings its own tools and limits, so it goes with none of the others.
   const withAbility = abilitySelect.value !== "";
   find("#research-online", HTMLInputElement).disabled = sourcesLocked || filesPending || withAbility;
   find("#research-websites", HTMLInputElement).disabled = sourcesLocked;
-  deepWork.disabled = sourcesLocked || withAbility;
+  deepWork.disabled = sourcesLocked || !!searchFolder || withAbility;
   abilitySelect.disabled = sourcesLocked || filesPending;
   folderButton.disabled = sourcesLocked || choosingFolder;
   if (note) input.placeholder = note.releasing ? "Transcribing…" : "Listening… Release to send";
@@ -663,6 +675,7 @@ async function retryTask(id: number, status: HTMLElement): Promise<void> {
     const task = await invoke<TaskView>("open_task", { id });
     if (answering) return;
     if (!task.retryable) throw new Error("Review the recorded results and continue with a new message.");
+    if (searchFolder && id !== currentTask) throw new Error("Remove the folder before retrying another thread.");
     const last = [...task.chat].reverse().find((entry) => entry.type === "user");
     if (last?.type === "user") await send(last.text, id);
   } catch (err) { say(status, String(err)); }
@@ -670,7 +683,7 @@ async function retryTask(id: number, status: HTMLElement): Promise<void> {
 
 async function send(text: string, retryId?: number, documentIds?: number[], accepted?: () => void, spoken = false): Promise<void> {
   // In a call, PR3 answers out loud; typing waits until it ends.
-  if (answering || storageLocked || attaching || voiceCall || endingVoiceCall || note) return;
+  if (answering || storageLocked || attaching || searchFolder?.preparing || voiceCall || endingVoiceCall || note) return;
   // An offer to start a new task is for the message before this one.
   for (const offer of log.querySelectorAll(".msg.offer")) offer.remove();
   // What the turn changes is shown anew after it.
@@ -687,7 +700,7 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
   const localControls = chatControls(spoken, documentIds);
   const cancellation = beginStop();
   setBusy(true);
-  if (retryId === undefined && !documentIds?.length) {
+  if (!searchFolder && retryId === undefined && !documentIds?.length) {
     let handled = true;
     try {
       handled = await answerTaskWords(text);
@@ -810,7 +823,8 @@ async function send(text: string, retryId?: number, documentIds?: number[], acce
       } else if (action.type === "failed") {
         failed = true;
         bubble.remove();
-        show("error", action.reason);
+        addToLog(failureMessage(action));
+        announce(action.reason);
       }
     }
   } catch (err) {
@@ -847,6 +861,7 @@ function offerNewTask(said: Element): void {
         const opened = await invoke<Opened>("start_new_task");
         currentTask = opened.id;
         card.remove();
+        removeSearchFolder();
         clearConversation(said);
       } catch (err) {
         card.replaceChildren(el("span", String(err)));
@@ -1042,6 +1057,7 @@ async function askAgain(id: number): Promise<void> {
 }
 
 function chatControls(spoken: boolean, documents?: number[]) {
+  if (searchFolder) return { web: false, websites: "", document_ids: [], spoken, folder_key: searchFolder.key };
   // Voice stays as usual while an ability is chosen.
   if (!spoken && !documents?.length && abilitySelect.value) {
     return { web: false, websites: "", document_ids: [], spoken, ability: abilitySelect.value, ...(needsFolder() && folder && { project: folder.id }) };
@@ -1321,6 +1337,7 @@ function abilityCard(a: AbilityView): HTMLElement {
 }
 
 async function sendFromComposer(text: string, spoken = false): Promise<void> {
+  if (searchFolder) return send(text, undefined, undefined, undefined, spoken);
   const workbook = workbooks.consume(text);
   if (!spoken && workbook === "blocked") setDraft(text);
   if (workbook) return;
@@ -1347,6 +1364,11 @@ form.addEventListener("submit", (event) => {
   if (note) return;
   const text = input.value.trim();
   if (!text || button.disabled) return;
+  if (text.toLowerCase() === "/dir") {
+    setDraft("");
+    void chooseSearchFolder();
+    return;
+  }
   // The draft waits until PR3 knows which folder it is about.
   if (needsFolder() && !folder) { void chooseFolder(); return; }
   setDraft("");
@@ -1851,9 +1873,14 @@ interface Peer {
   paired_at: number;
 }
 
+interface PairingNetwork {
+  addresses: string[];
+  problem: string | null;
+}
+
 // What the devices panel shows (hybrid.rs's DevicesInfo).
 type DevicesInfo =
-  | { role: "node"; name: string; listen: string; phones: Peer[] }
+  | { role: "node"; name: string; network: PairingNetwork; phones: Peer[]; pairing: boolean }
   | { role: "phone"; node: Peer | null }
   | { role: "off" };
 
@@ -1861,7 +1888,7 @@ type DevicesInfo =
 interface Pairing {
   code: string;
   expires_in_s: number;
-  listen: string;
+  network: PairingNetwork;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string): HTMLElementTagNameMap[K] {
@@ -1918,7 +1945,7 @@ async function forgetDevice(peer: Peer, command: "forget_phone" | "unpair"): Pro
 let devicesRenderVersion = 0;
 async function renderDevices(): Promise<void> {
   const version = ++devicesRenderVersion;
-  const current = () => version === devicesRenderVersion;
+  const current = () => version === devicesRenderVersion && showing("devices");
   clearInterval(pairingTimer);
   panel.replaceChildren();
   let info: DevicesInfo;
@@ -1931,33 +1958,79 @@ async function renderDevices(): Promise<void> {
   if (!current()) return;
   panel.replaceChildren();
   if (info.role === "node") {
-    panel.append(el("h2", `Share this computer’s model`));
-    panel.append(el("p", `${info.name} · listening on ${info.listen}`, "meta"));
+    panel.append(el("h2", "Share this computer’s model"), el("p", info.name, "meta"));
+    const network = el("div", undefined, "pairing-network");
+    network.setAttribute("aria-live", "polite");
+    function showNetwork({ addresses, problem }: PairingNetwork): void {
+      const text = problem ?? addresses.join("\n");
+      if (network.textContent === text) return;
+      network.textContent = text;
+      network.classList.toggle("meta", !!problem);
+    }
+    showNetwork(info.network);
     const pairArea = el("div");
+    const remaining = el("p", "", "meta");
+    let until = 0;
+    let attempt = 0;
     const pair = makeButton("Pair a phone", async () => {
+      pair.disabled = true;
+      attempt++;
       try {
         const p = await invoke<Pairing>("start_pairing");
+        if (!current()) return;
+        showNetwork(p.network);
+        until = Date.now() + p.expires_in_s * 1000;
         pairArea.replaceChildren(
-          el("p", "On your phone, go to Settings → Devices."),
+          el("p", "On your phone, enter the address and code in Settings → Devices.", "meta"),
           el("p", p.code.replace(/(\d{3})(\d{3})/, "$1 $2"), "code"),
-          el("p", `Address: ${p.listen} (the Android emulator uses 10.0.2.2:${p.listen.split(":").pop()})`, "meta"),
+          remaining,
         );
-        const left = el("p", "", "meta");
-        pairArea.append(left);
-        const until = Date.now() + p.expires_in_s * 1000;
-        const tick = () => {
-          const s = Math.max(0, Math.round((until - Date.now()) / 1000));
-          left.textContent = s ? `Valid for one try, ${s}s` : "Expired";
-          if (!s) clearInterval(pairingTimer);
-        };
-        tick();
-        clearInterval(pairingTimer);
-        pairingTimer = setInterval(tick, 1000);
+        countdown();
       } catch (err) {
+        until = 0;
         pairArea.replaceChildren(el("p", String(err), "error-text"));
+      } finally {
+        pair.disabled = false;
       }
     }, "small");
-    panel.append(pair, pairArea, el("h3", "Paired phones"));
+    function countdown(): void {
+      if (!until) return;
+      const seconds = Math.ceil((until - Date.now()) / 1000);
+      if (seconds > 0) remaining.textContent = `One try · ${seconds}s left`;
+      else {
+        until = 0;
+        pairArea.replaceChildren(el("p", "Code expired. Pair again for a new code.", "meta"));
+      }
+    }
+    // Refresh only the addresses while a code is visible. Never issue a new code on
+    // a network change, or let a slow status request overwrite a newer attempt.
+    const phones = JSON.stringify(info.phones);
+    let checking = false;
+    let ticks = 0;
+    pairingTimer = setInterval(async () => {
+      countdown();
+      if (++ticks % 3 || checking || pair.disabled || document.hidden) return;
+      const started = attempt;
+      checking = true;
+      try {
+        const latest = await invoke<DevicesInfo>("devices_info");
+        if (!current() || started !== attempt || latest.role !== "node") return;
+        if (JSON.stringify(latest.phones) !== phones) {
+          void renderDevices();
+          return;
+        }
+        showNetwork(latest.network);
+        if (until && !latest.pairing) {
+          until = 0;
+          pairArea.replaceChildren(el("p", "Code used. Pair again if needed.", "meta"));
+        }
+      } catch {
+        if (current() && started === attempt) showNetwork({ addresses: [], problem: "Checking network…" });
+      } finally {
+        checking = false;
+      }
+    }, 1000);
+    panel.append(pair, network, pairArea, el("h3", "Paired phones"));
     if (info.phones.length === 0) panel.append(el("p", "None yet.", "meta"));
     for (const phone of info.phones) {
       const row = el("div", undefined, "row");
@@ -1977,11 +2050,14 @@ async function renderDevices(): Promise<void> {
     panel.append(el("p", "On your computer, choose Settings → Devices → Pair a phone.", "meta"));
     const form = el("form");
     const address = el("input");
-    address.placeholder = document.body.classList.contains("android") ? "10.0.2.2:7313" : "127.0.0.1:7313";
-    address.value = address.placeholder;
+    address.placeholder = "Address shown on computer";
+    address.required = true;
+    address.autocapitalize = "none";
+    address.spellcheck = false;
     address.setAttribute("aria-label", "Computer address");
     const code = el("input");
     code.inputMode = "numeric";
+    code.required = true;
     code.placeholder = "6-digit code";
     code.setAttribute("aria-label", "Pairing code");
     const status = el("p", "", "meta");
@@ -2382,6 +2458,47 @@ const amount = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math
 const progressText = (bytes: number, size: number) =>
   `${amount(bytes)} of ${amount(size)} (${Math.floor((100 * bytes) / size)}%)`;
 
+interface EmbeddingStatus {
+  installed: boolean;
+  enabled: boolean;
+  folder: string | null;
+  peer: Peer | null;
+}
+
+async function folderModel(): Promise<HTMLElement | null> {
+  const info = await invoke<EmbeddingStatus>("folder_embeddings");
+  if (!info.folder) return null;
+  const section = el("details", undefined, "settings-help");
+  section.id = "folder-embedding-settings";
+  section.append(el("summary", "Folder search · " + (info.enabled && info.installed ? "Qwen + native" : "Native")));
+  if (info.installed || info.enabled) {
+    const label = el("label", undefined, "toggle");
+    const box = el("input");
+    box.type = "checkbox";
+    box.checked = info.enabled;
+    const hint = el("p", "Search new folders offline. Paired phones can also use this model.", "meta");
+    box.addEventListener("change", async () => {
+      box.disabled = true;
+      hint.textContent = box.checked ? "Checking local model…" : "Unloading…";
+      try {
+        await invoke("set_folder_embeddings", {enabled: box.checked});
+        await renderModels();
+      } catch (err) {
+        hint.textContent = String(err);
+        box.checked = info.enabled;
+        box.disabled = false;
+      }
+    });
+    label.append(box, "Qwen3-VL-Embedding-2B");
+    section.append(label, hint);
+  }
+  if (!info.installed) {
+    section.append(el("p", "Optional Qwen3-VL-Embedding-2B · Install the offline search pack here.", "meta"),
+      el("p", info.folder, "meta"));
+  }
+  return section;
+}
+
 async function renderModels(problem?: string): Promise<void> {
   let info: ModelsInfo;
   try {
@@ -2396,6 +2513,8 @@ async function renderModels(problem?: string): Promise<void> {
   if (info.problem) modelsPane.append(el("p", info.problem, "error-text"));
   if (info.forced) modelsPane.append(el("p", `PR3_MODEL chooses the model: ${info.forced}`, "meta"));
   if (info.mobile_data !== null) modelsPane.append(mobileDataToggle(info.mobile_data));
+  const folderSearch = await folderModel().catch(() => null);
+  if (folderSearch) modelsPane.append(folderSearch);
   const unavailable = el("details", undefined, "settings-help");
   for (const m of info.models.sort((a, b) => Number(b.active) - Number(a.active))) {
     // Keep downloads, errors and anything the user can manage in the main list.
@@ -2816,7 +2935,7 @@ let endingVoiceCall = false;
 function renderCallButton(): void {
   const c = callStatus;
   callButton.hidden = !c?.offered || !c.available;
-  callButton.disabled = workbooks.pending || photoFiles.pending || endingVoiceCall || voiceCall !== null || note !== null || answering || storageLocked || attaching;
+  callButton.disabled = searchFolder?.preparing === true || workbooks.pending || photoFiles.pending || endingVoiceCall || voiceCall !== null || note !== null || answering || storageLocked || attaching;
 }
 
 // "1:05", or "1:02:05" past an hour.
@@ -2887,7 +3006,7 @@ function openCallSettings(): void {
 
 // The model is downloaded in Settings first; the button takes the user there.
 async function startVoiceCall(): Promise<void> {
-  if (endingVoiceCall || voiceCall || answering || storageLocked || attaching || workbooks.pending || photoFiles.pending) return;
+  if (searchFolder?.preparing || endingVoiceCall || voiceCall || answering || storageLocked || attaching || workbooks.pending || photoFiles.pending) return;
   const c = callStatus;
   if (!c?.available) return;
   if (!c.installed) {
@@ -3445,7 +3564,7 @@ async function renderResearchScope(): Promise<void> {
   const scope = find("#research-scope", HTMLElement);
   find("#chat-sources", HTMLDetailsElement).hidden = !researchOnline.checked;
   const ability = abilitySelect.value && abilitySelect.selectedOptions[0]?.textContent;
-  scope.textContent = ability ? `${ability} · without Web or documents` : workbooks.pending ? "Workbook · on device" : photoFiles.pending ? "Photos · on device" : attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
+  scope.textContent = searchFolder ? "Selected folder only" : ability ? `${ability} · without Web or documents` : workbooks.pending ? "Workbook · on device" : photoFiles.pending ? "Photos · on device" : attachments.size ? "Attached files · local search" : researchOnline.checked ? "Checking web access…" : savedChatScope.length ? "Saved sources only" : "Local documents";
   messageSources.classList.toggle("online", researchOnline.checked);
   scope.title = "Ask naturally in this chat. Saved sources stay with the current task.";
   if (!researchOnline.checked) return;
@@ -3463,6 +3582,7 @@ async function renderResearchScope(): Promise<void> {
 researchOnline.addEventListener("change", () => { void renderResearchScope(); });
 async function synchronizeChatScope(reset = false): Promise<void> {
   if (reset) {
+    removeSearchFolder();
     researchOnline.checked = false;
     researchWebsites.value = "";
     savedChatScope = [];
@@ -3476,7 +3596,7 @@ async function synchronizeChatScope(reset = false): Promise<void> {
   const task = currentTask, value = researchWebsites.value;
   if (reset && task !== null) {
     void invoke<string | null>("chat_ability").catch(() => null).then((used) => {
-      if (used && currentTask === task && !chatAbility) setAbility(used);
+      if (used && !searchFolder && currentTask === task && !chatAbility) setAbility(used);
     });
   }
   try {
@@ -3488,20 +3608,6 @@ async function synchronizeChatScope(reset = false): Promise<void> {
     }
   } catch { /* Locked storage does not grant web access or reset saved scope. */ }
 }
-interface ScanProgress { running: boolean; indexed: number; skipped: number; errors: number; message: string }
-interface FolderStatus { folders: { id: number; label: string }[]; progress: ScanProgress }
-function scanSummary(p: ScanProgress): string {
-  if (p.running) return "Scanning folders…";
-  const summary = [`${p.indexed} new or updated`];
-  if (p.skipped) summary.push(`${p.skipped} skipped`);
-  if (p.errors) summary.push(`${p.errors} issues. ${p.message}`);
-  return summary.join(" · ");
-}
-window.__TAURI__.event.listen<ScanProgress>("document-scan", ({payload}) => {
-  const summary = documentsPane.querySelector("[data-scan-progress]");
-  if (summary) summary.textContent = scanSummary(payload);
-  if (!payload.running && showing("documents")) void refreshFileResults?.();
-});
 
 // The native importer accepts one chunk stream at a time, across both pickers.
 let importQueue: Promise<unknown> = Promise.resolve();
@@ -3570,6 +3676,7 @@ function attachmentChanged(): void {
 }
 const photoFiles = photoQueue(openPhotos, attachmentChanged);
 const workbooks = workbookQueue({
+  modelsShortcut: () => modelsShortcut(openModels),
   message: show,
   analyze: (file, query, signal) => {
     const next = importQueue.then(() => sendChunks<WorkbookAnswer>(file, "analyze_workbook_chunk", {query}, signal));
@@ -3601,11 +3708,122 @@ function drawChips(into: HTMLElement, files: Map<number, string>, changed: () =>
   }
 }
 function drawAttachments(): void {
-  drawChips(find("#attachments", HTMLElement), attachments, drawAttachments);
+  const chips = find("#attachments", HTMLElement);
+  drawChips(chips, attachments, drawAttachments);
+  if (searchFolder) {
+    const { label, preparing } = searchFolder;
+    const chip = makeButton(preparing ? "Preparing data… ×" : `Folder · ${label} ×`, removeSearchFolder, "file-chip");
+    chip.setAttribute("aria-label", preparing ? "Cancel folder search" : `Stop accessing ${label}`);
+    chips.append(chip);
+  }
   attachmentChanged();
 }
 
-attachButton.addEventListener("click", () => attachPicker.click());
+const attachOptions = find("#attach-options", HTMLElement);
+const selectFile = find("#select-file", HTMLButtonElement);
+const selectFolder = find("#select-folder", HTMLButtonElement);
+let searchFolder: {key: string; label: string; preparing: boolean} | null = null;
+
+const pairedOption = find("#paired-embedding-option", HTMLLabelElement);
+const pairedSearch = find("#paired-embedding", HTMLInputElement);
+let optionVersion = 0;
+function showAttachOptions(open: boolean): void {
+  const version = ++optionVersion;
+  if (open) {
+    pairedOption.hidden = true;
+    pairedSearch.checked = false;
+    pairedSearch.value = "";
+    void invoke<EmbeddingStatus>("folder_embeddings").then(({peer}) => {
+      if (version !== optionVersion || !peer || selectFolder.disabled) return;
+      pairedSearch.value = peer.id;
+      pairedOption.replaceChildren(pairedSearch,
+        "Send folder text, image previews, video frames and queries to " + peer.name + " for this search");
+      pairedOption.hidden = false;
+    }).catch(() => { /* Native search remains available. */ });
+  }
+  attachOptions.hidden = !open;
+  attachButton.setAttribute("aria-expanded", String(open));
+  if (open) {
+    messageSources.open = false;
+    selectFolder.disabled = !!attachments.size || workbooks.pending || photoFiles.pending;
+    selectFile.focus();
+  }
+}
+attachButton.addEventListener("click", () => showAttachOptions(!!attachOptions.hidden));
+document.addEventListener("click", event => {
+  if (!attachOptions.hidden && event.target instanceof Node && !attachButton.contains(event.target) && !attachOptions.contains(event.target)) showAttachOptions(false);
+});
+form.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !attachOptions.hidden) {
+    showAttachOptions(false);
+    attachButton.focus();
+    event.preventDefault();
+  }
+});
+selectFile.addEventListener("click", () => { showAttachOptions(false); attachPicker.click(); });
+selectFolder.addEventListener("click", () => {
+  const peer = !attachOptions.hidden && !pairedOption.hidden && pairedSearch.checked ? pairedSearch.value : null;
+  void chooseSearchFolder(peer);
+});
+
+function removeSearchFolder(): void {
+  if (!searchFolder) return;
+  const {key} = searchFolder;
+  searchFolder = null;
+  attachStatus.textContent = "";
+  drawAttachments();
+  void invoke("forget_document_folder", {key}).catch(err => { attachStatus.textContent = String(err); });
+}
+
+interface FolderInfo {
+  label: string;
+  embeddings: number;
+  fallback: boolean;
+  progress: {indexed: number; skipped: number; errors: number; message: string};
+}
+async function chooseSearchFolder(embeddingPeer: string | null = null): Promise<void> {
+  showAttachOptions(false);
+  if (attachButton.disabled || attachments.size || workbooks.pending || photoFiles.pending) {
+    attachStatus.textContent = "Remove the current attachment or ability before selecting a folder.";
+    return;
+  }
+  if (savedChatScope.length) {
+    attachStatus.textContent = "Start a new thread to search outside the saved websites.";
+    return;
+  }
+  const selection = {key: crypto.getRandomValues(new Uint32Array(4)).join("-"), label: "", preparing: true};
+  searchFolder = selection;
+  attachStatus.textContent = "";
+  drawAttachments();
+  try {
+    const info = await invoke<FolderInfo | null>("choose_document_folder", {key: selection.key, embeddingPeer});
+    if (searchFolder !== selection) {
+      if (info) await invoke("forget_document_folder", {key: selection.key});
+      return;
+    }
+    if (!info) { searchFolder = null; return; }
+    researchOnline.checked = false;
+    researchWebsites.value = "";
+    setDeepWork(false);
+    selection.label = info.label.split(/[\\/]/).filter(Boolean).pop() ?? info.label;
+    if (!info.fallback && info.embeddings) selection.label += embeddingPeer ? " · Paired Qwen" : " · Qwen";
+    selection.preparing = false;
+    const {indexed, skipped, errors, message} = info.progress;
+    attachStatus.textContent = [
+      `${indexed} file${indexed === 1 ? "" : "s"}`,
+      info.fallback && "Qwen unavailable. Using native search.",
+      skipped && `${skipped} skipped`,
+      errors && `${errors} unreadable. ${message}`,
+    ].filter(Boolean).join(" · ");
+  } catch (err) {
+    if (searchFolder !== selection) return;
+    searchFolder = null;
+    attachStatus.textContent = String(err);
+  } finally {
+    drawAttachments();
+    if (!form.hidden && !searchFolder?.preparing && !note) input.focus();
+  }
+}
 attachPicker.addEventListener("change", () => {
   const files = Array.from(attachPicker.files ?? []);
   attachPicker.value = "";
@@ -3658,7 +3876,7 @@ async function attachFiles(files: File[]): Promise<void> {
 let libraryDrop: (() => FileDrop | undefined) | undefined;
 fileDrops(() => {
   if (storageLocked) return;
-  if (showing("documents")) return libraryDrop?.();
+  if (!tasksSection.hidden && !taskList.hidden && savedFiles.open) return libraryDrop?.();
   if (!settings.hidden || !tasksSection.hidden || attachButton.disabled) return;
   return {
     label: "Drop to attach",
@@ -3667,7 +3885,10 @@ fileDrops(() => {
   };
 });
 
-let refreshFileResults: (() => Promise<void>) | undefined;
+const savedFiles = find("#saved-files", HTMLDetailsElement);
+savedFiles.addEventListener("toggle", () => {
+  if (savedFiles.open && !documentsPane.childElementCount) void renderDocuments();
+});
 async function renderDocuments(): Promise<void> {
   documentsPane.replaceChildren(el("h2", "Files"));
   const status = el("p", "", "meta"); status.setAttribute("role", "status");
@@ -3706,7 +3927,11 @@ async function renderDocuments(): Promise<void> {
   const submit = el("button", "Search"); submit.type = "submit";
   const answer = makeButton("Ask PR3", async () => {
     if (!query.value.trim() || answering || attaching) return;
-    showSettings(false);
+    if (searchFolder) {
+      status.textContent = "Remove the folder in chat before asking about saved files.";
+      return;
+    }
+    showTasks(false);
     await send(`Search my documents: ${query.value.trim()}`, undefined, [...selectedDocuments.keys()]);
   }, "secondary");
   const results = el("div"); results.id = "file-results"; results.setAttribute("aria-live", "polite");
@@ -3757,41 +3982,11 @@ async function renderDocuments(): Promise<void> {
       drawSelection();
     } catch (err) { if (request === version) results.replaceChildren(el("p", String(err), "error-text")); }
   }
-  refreshFileResults = refresh;
   query.addEventListener("input", () => { submitted = ""; version++; results.replaceChildren(); });
   search.addEventListener("submit", event => { event.preventDefault(); submitted = query.value.trim(); void refresh(); });
   search.append(query, submit, answer);
   drawSelection();
-  const folders = el("section");
-  folders.append(el("h3", "Background folder access"), el("p", "PR3 scans allowed folders now, at startup and every 15 minutes while open. Stopping access keeps saved copies.", "meta"));
-  const choose = makeButton("Allow a folder…", async () => {
-    choose.disabled = true;
-    try { await invoke("choose_document_folder"); await renderDocuments(); }
-    catch (err) { status.textContent = String(err); }
-    finally { choose.disabled = false; }
-  }, "secondary small");
-  folders.append(choose);
-  documentsPane.append(search, selection, results, picker, stopImport, status, folders);
-  try {
-    const info = await invoke<FolderStatus>("document_folder_status");
-    if (info.folders.length) {
-      const scan = makeButton("Scan now", async () => {
-        try { await invoke("scan_document_folders"); } catch (err) { status.textContent = String(err); }
-      }, "secondary small");
-      folders.append(scan);
-      for (const folder of info.folders) {
-        const row = el("div", undefined, "document-row");
-        const stop = makeButton("Stop access", async () => {
-          stop.disabled = true;
-          try { await invoke("forget_document_folder", {id:folder.id}); await renderDocuments(); }
-          catch(err) { status.textContent = String(err); stop.disabled = false; }
-        }, "secondary small");
-        row.append(el("span", folder.label),stop); folders.append(row);
-      }
-      const progress=el("p",scanSummary(info.progress),"meta");
-      progress.dataset.scanProgress=""; progress.setAttribute("role","status"); folders.append(progress);
-    }
-  } catch(err) { status.textContent=String(err); }
+  documentsPane.append(search, selection, results, picker, stopImport, status);
 }
 
 const settings = find("#settings", HTMLElement);
@@ -3828,7 +4023,7 @@ for (const option of themes) option.addEventListener("change", () => {
   applyTheme();
   syncNativeTheme();
 });
-const TABS = ["theme", "models", "abilities", "voice", "memory", "devices", "documents", "web", "storage", "licences"] as const;
+const TABS = ["theme", "models", "abilities", "voice", "memory", "devices", "web", "storage", "licences"] as const;
 type Tab = (typeof TABS)[number];
 const isTab = (name: string | null | undefined): name is Tab => TABS.some((t) => t === name);
 const panes: Record<Tab, HTMLElement> = {
@@ -3839,7 +4034,6 @@ const panes: Record<Tab, HTMLElement> = {
   memory: memoryPanel,
   devices: panel,
   web: webPane,
-  documents: documentsPane,
   storage: find("#storage", HTMLElement),
   licences: find("#licences", HTMLElement),
 };
@@ -3863,7 +4057,6 @@ function openTab(name: Tab | null): void {
   else if (name === "memory") renderMemory();
   else if (name === "devices") renderDevices();
   else if (name === "web") renderWeb();
-  else if (name === "documents") renderDocuments();
   else if (name === "storage") void renderStorage();
 }
 
@@ -4135,7 +4328,7 @@ function entryNode(entry: Entry, taskId: number | null, question: string, steps:
     case "tool":
       return toolNode(entry, taskId);
     case "failed": {
-      const failed = timed(el("div", entry.reason, "msg error"), entry.at);
+      const failed = failureMessage(entry, entry.at);
       if (entry.result && showRecordedResult(question, entry.result)) failed.append(resultNode(entry.result));
       return failed;
     }
@@ -4452,6 +4645,7 @@ function clearConversation(from?: Element): void {
   if (workbooks.pending) workbooks.clear();
   // The chat that was here is closed, deleted or on the other device now.
   if (!from) {
+    removeSearchFolder();
     setAbility("");
     folder = null;
     void refreshFolder();

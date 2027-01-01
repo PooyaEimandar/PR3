@@ -56,6 +56,20 @@ struct HostGenerator {
 }
 
 impl Generator for HostGenerator {
+    #[cfg(desktop)]
+    fn embeddings(&self) -> bool {
+        self.app
+            .try_state::<Arc<crate::vl::Runtime>>()
+            .is_some_and(|r| r.enabled() && r.installed())
+    }
+
+    #[cfg(desktop)]
+    fn embed(&self, input: pr3_protocol::EmbeddingInput) -> Option<Vec<i16>> {
+        self.app
+            .try_state::<Arc<crate::vl::Runtime>>()?
+            .paired(input)
+    }
+
     fn model(&self) -> String {
         self.app.state::<Host>().backend_label()
     }
@@ -80,14 +94,19 @@ pub fn start_node(
     app: &tauri::AppHandle,
     dir: &Path,
     settings: &config::Node,
-) -> Option<Arc<Node>> {
+) -> Option<crate::NodeHandle> {
     if !settings.serve {
         return None;
     }
     let generator = Arc::new(HostGenerator { app: app.clone() });
     let started = Node::open(dir, &device_name(), generator).and_then(|node| {
         node.set_continuity(Arc::new(crate::continuity::NodeSync(app.clone())));
-        let bound = node.serve(&settings.listen)?;
+        // In auto mode keep the simulator listener, then bind the same actual port
+        // on individual LAN interfaces only when a phone needs it.
+        let bound = match settings.listen.strip_prefix("auto:") {
+            Some(port) => node.serve(&format!("{}:{port}", std::net::Ipv4Addr::LOCALHOST))?,
+            None => node.serve(&settings.listen)?,
+        };
         Ok((node, bound))
     });
     match started {
@@ -105,7 +124,15 @@ pub fn start_node(
             {
                 eprintln!("PR3 node: pairing code {}", code.code);
             }
-            Some(node)
+            Some(crate::NodeHandle {
+                #[cfg(desktop)]
+                network: crate::lan::Network::new(
+                    &node,
+                    bound,
+                    settings.listen.starts_with("auto:"),
+                ),
+                node,
+            })
         }
         Err(e) => {
             eprintln!("PR3 node: not started: {e}");
@@ -348,6 +375,66 @@ mod memory_review_tests {
     use super::*;
 
     #[test]
+    fn a_phone_without_a_model_can_use_its_paired_computer() {
+        struct Remote;
+        impl Generator for Remote {
+            fn model(&self) -> String {
+                "remote".into()
+            }
+            fn generate(
+                &self,
+                _: &InferenceRequest,
+                _: &mut dyn FnMut(&str) -> bool,
+            ) -> Result<Generated, String> {
+                Ok(Generated {
+                    content: "Answer from the computer".into(),
+                    tool_calls: vec![],
+                    info: Default::default(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let computer = Node::open(&dir.path().join("node"), "Computer", Arc::new(Remote)).unwrap();
+        let address = computer.serve("127.0.0.1:0").unwrap().to_string();
+        let link = Link::default();
+        link.pair(
+            &dir.path().join("phone"),
+            &address,
+            &computer.start_pairing().unwrap().code,
+        )
+        .unwrap();
+        let phone = Delegating::new(link, Arc::new(crate::host::NoModel));
+        let request = InferenceRequest {
+            id: pr3_core::RequestId(1),
+            session: pr3_core::SessionId(1),
+            tools: vec![],
+            messages: vec![pr3_core::Message::new(
+                pr3_core::Role::User,
+                "Hello".into(),
+                crate::host::now(),
+            )],
+        };
+        assert_eq!(
+            phone.generate(&request, &mut |_| {}).unwrap().content,
+            "Answer from the computer"
+        );
+        // Local-only context must still stay here, even with a working peer.
+        assert_eq!(
+            phone
+                .generate_on_device(&request, &mut |_| panic!(), &AtomicBool::new(false))
+                .err()
+                .as_deref(),
+            Some(crate::host::MODEL_REQUIRED)
+        );
+        let id = computer.phones()[0].id();
+        computer.forget(&id).unwrap();
+        assert_eq!(
+            phone.generate(&request, &mut |_| panic!()).err().as_deref(),
+            Some(crate::host::MODEL_REQUIRED)
+        );
+    }
+
+    #[test]
     fn fallback_is_only_allowed_before_the_first_remote_piece() {
         struct Interrupted;
         impl Generator for Interrupted {
@@ -556,8 +643,9 @@ pub enum DevicesInfo {
     /// A computer lending its model.
     Node {
         name: String,
-        listen: String,
+        network: crate::PairingNetwork,
         phones: Vec<PeerInfo>,
+        pairing: bool,
     },
     /// A phone, paired or not.
     Phone { node: Option<PeerInfo> },

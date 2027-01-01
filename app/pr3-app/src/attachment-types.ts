@@ -17,6 +17,7 @@ export interface WorkbookAnswer {
   metric: string | null;
   chart: number | null;
   reply?: string;
+  model_required?: boolean;
   edits?: Edit[];
   unchanged?: string[];
 }

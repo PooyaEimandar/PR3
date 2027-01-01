@@ -2219,3 +2219,71 @@ fn facts_about_pr3_keep_no_turn_off_a_paired_computer() {
         assert_eq!(asked, [(here, here)], "answers here: {here}");
     }
 }
+
+#[test]
+fn folder_scope_excludes_other_sources_and_tools() {
+    let folder = ChatControls {
+        folder_key: Some("selection".into()),
+        ..Default::default()
+    };
+    assert!(folder.validate().is_ok());
+    for invalid in [
+        ChatControls {
+            web: true,
+            ..folder.clone()
+        },
+        ChatControls {
+            websites: "example.org".into(),
+            ..folder.clone()
+        },
+        ChatControls {
+            document_ids: vec![1],
+            ..folder.clone()
+        },
+        ChatControls {
+            ability: Some("example".into()),
+            ..folder.clone()
+        },
+        ChatControls {
+            deep: true,
+            ..folder.clone()
+        },
+        ChatControls {
+            folder_key: Some(String::new()),
+            ..folder.clone()
+        },
+    ] {
+        assert!(invalid.validate().is_err());
+    }
+}
+
+#[test]
+fn expired_folder_never_falls_back_to_library_or_web_on_retry() {
+    let db = library();
+    let search = Arc::new(SearchLog::default());
+    let host = make_host(db, search.clone(), false);
+    let ask = tauri::async_runtime::block_on(host.send_chat(
+        "Research prices".into(),
+        ChatControls {
+            folder_key: Some("expired".into()),
+            ..Default::default()
+        },
+        0,
+        |_| {},
+    ));
+    assert!(matches!(ask,Err(HostError::Host(reason)) if reason.contains("no longer attached")));
+    let id = host.current_task().unwrap().unwrap().card.id;
+    let retry = tauri::async_runtime::block_on(host.retry_with_controls(
+        SessionId(id),
+        Some(ChatControls {
+            web: true,
+            ..Default::default()
+        }),
+        0,
+        |_| {},
+    ));
+    assert!(
+        matches!(retry,Err(HostError::Host(reason)) if reason.contains("Folder access changed"))
+    );
+    assert!(search.0.lock().unwrap().is_empty());
+}

@@ -114,6 +114,9 @@ pub struct VoiceConfig {
     /// Hears the user in place of the call model, which still hears the turns this one
     /// makes nothing of, and very long ones.
     pub recognizer: Option<Arc<dyn Recognizer>>,
+    /// Allow one recognition pass during the caller's pause. Keeps a bounded
+    /// copy of this turn in memory in case the caller continues.
+    pub early_transcription: bool,
     /// Answers selected turns directly and replaces poor drafts. Without one,
     /// the model's own is always said.
     pub writer: Option<Arc<dyn Writer>>,
@@ -218,6 +221,7 @@ impl VoiceConfig {
             seed: None,
             threads: std::thread::available_parallelism().map_or(4, |n| n.get().min(4)),
             recognizer: None,
+            early_transcription: false,
             writer: None,
             writer_waits: false,
         }
@@ -653,6 +657,8 @@ impl Answer {
 
 enum Job {
     Hear(Vec<f32>),
+    PrepareTranscript,
+    DiscardTurn,
     Answer {
         spoken: mpsc::Sender<Result<Spoken, EngineError>>,
         stop: Arc<AtomicBool>,
@@ -737,6 +743,17 @@ impl VoiceChat {
     /// its own thread, after any answer under way.
     pub fn hear(&self, samples: Vec<f32>) -> Result<(), EngineError> {
         self.send(Job::Hear(samples))
+    }
+
+    /// Finish recognition on the voice worker while the turn is still open.
+    /// A later `hear` invalidates this result. Only `answer` can call the writer.
+    pub fn prepare_transcript(&self) -> Result<(), EngineError> {
+        self.send(Job::PrepareTranscript)
+    }
+
+    /// Cancel unfinished speech without losing any completed exchanges.
+    pub fn discard_turn(&self) -> Result<(), EngineError> {
+        self.send(Job::DiscardTurn)
     }
 
     /// Ends the user's turn and answers it. Pieces arrive on [`Answer::spoken`] as they
@@ -936,6 +953,7 @@ fn run(
     inbox: &mpsc::Receiver<Job>,
     output_muted: Arc<AtomicBool>,
 ) {
+    let early_transcription = config.early_transcription;
     let recognizer = config.recognizer.take();
     let mut talk = match load_voice(model, projector, config, output_muted) {
         Ok(talk) => talk,
@@ -949,7 +967,7 @@ fn run(
     if ready.send(Ok(speed)).is_err() {
         return;
     }
-    serve(&mut talk, inbox);
+    serve(&mut talk, inbox, early_transcription);
 }
 
 /// Synthesize existing text with the call voice, without opening a conversation,
@@ -1070,20 +1088,74 @@ fn load_voice(
     })
 }
 
-fn serve(talk: &mut Conversation, inbox: &mpsc::Receiver<Job>) {
+type Transcript = (String, Option<String>);
+
+/// Finishing the recognizer consumes its stream. Keep the exact samples until
+/// the caller commits or resumes. Longer turns stay on the normal streaming
+/// path to bound both storage and the cost of reopening the stream.
+#[derive(Default)]
+struct TurnPreview {
+    samples: Vec<f32>,
+    transcript: Option<Transcript>,
+}
+
+const PREVIEW_LIMIT: usize = 12 * HEARD_RATE as usize;
+
+fn serve(talk: &mut Conversation, inbox: &mpsc::Receiver<Job>, early_transcription: bool) {
+    let new_preview = || early_transcription.then(TurnPreview::default);
+    let mut preview = new_preview();
     while let Ok(job) = inbox.recv() {
         match job {
             Job::Hear(samples) => {
+                if samples.is_empty() {
+                    continue;
+                }
+                if let Some(pending) = &mut preview {
+                    if pending.transcript.is_some() {
+                        // Caller resumed. Restore the entire prefix once, including
+                        // quiet consonants, then stream normally until answer().
+                        talk.drop_turn();
+                        talk.failed = talk.hear(&pending.samples).err();
+                        preview = None;
+                    } else if pending.samples.len() + samples.len() <= PREVIEW_LIMIT {
+                        pending.samples.extend_from_slice(&samples);
+                    } else {
+                        preview = None;
+                    }
+                }
                 if talk.failed.is_none()
                     && let Err(e) = talk.hear(&samples)
                 {
                     talk.failed = Some(e);
                 }
             }
+            Job::PrepareTranscript => {
+                if let Some(pending) = &mut preview
+                    && pending.transcript.is_none()
+                    && talk.failed.is_none()
+                    && talk.voiced >= QUIETEST_TURN
+                {
+                    match talk.transcribe() {
+                        Ok(text) => pending.transcript = Some(text),
+                        Err(_) => {
+                            // An optional early pass must not lose the question.
+                            talk.drop_turn();
+                            talk.failed = talk.hear(&pending.samples).err();
+                            preview = None;
+                        }
+                    }
+                }
+            }
+            Job::DiscardTurn => {
+                preview = new_preview();
+                talk.drop_turn();
+            }
             Job::Answer { spoken, stop } => {
+                let transcript = preview.take().and_then(|p| p.transcript);
+                preview = new_preview();
                 let result = match talk.failed.take() {
                     Some(e) => Err(e),
-                    None => talk.answer(&spoken, &stop),
+                    None => talk.answer(&spoken, &stop, transcript),
                 };
                 if let Err(e) = result {
                     // The conversation may be half written; the next turn starts over.
@@ -1097,8 +1169,14 @@ fn serve(talk: &mut Conversation, inbox: &mpsc::Receiver<Job>) {
                     let _ = spoken.send(Err(e));
                 }
             }
-            Job::Language(language, recognizer) => talk.change_language(language, recognizer),
-            Job::StartOver => talk.start_over(),
+            Job::Language(language, recognizer) => {
+                preview = new_preview();
+                talk.change_language(language, recognizer);
+            }
+            Job::StartOver => {
+                preview = new_preview();
+                talk.start_over();
+            }
         }
     }
 }
@@ -1334,6 +1412,7 @@ impl Conversation {
         &mut self,
         spoken: &mpsc::Sender<Result<Spoken, EngineError>>,
         stop: &Arc<AtomicBool>,
+        prepared: Option<Transcript>,
     ) -> Result<(), EngineError> {
         // Silence is no turn: the model's hearing makes up a word for it ("you").
         let (mut heard, other) = if self.voiced < QUIETEST_TURN {
@@ -1341,6 +1420,8 @@ impl Conversation {
             self.turn = None;
             self.llama.clear(ffi::HEARING);
             (String::new(), None)
+        } else if let Some(transcript) = prepared {
+            transcript
         } else {
             self.transcribe()?
         };

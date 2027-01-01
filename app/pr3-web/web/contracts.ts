@@ -47,7 +47,7 @@ export interface LocalModel extends ChatModel {
 }
 type Display =
     | { type: "reply"; content: string }
-    | { type: "failed"; reason: string }
+    | { type: "failed"; reason: string; model_required?: boolean }
     | { type: "trace"; steps: unknown[]; total_tokens: number };
 export type Action = Display | Inference | (Call & { type: "call_tool" | "propose" });
 export type View = Display

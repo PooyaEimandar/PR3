@@ -85,7 +85,7 @@ header nav button { min-width: 44px; }
 header nav button[aria-expanded="true"], header nav button:hover, .settings-row:hover {
   background: var(--hover); color: var(--accent);
 }
-header svg, #attach-file svg, #deep-work svg, #ability-picker svg, #project-folder svg, #settings .settings-row svg, .composer-line summary svg, #composer button[type=submit] svg {
+header svg, #attach-file svg, #attach-options svg, #deep-work svg, #ability-picker svg, #project-folder svg, #settings .settings-row svg, .composer-line summary svg, #composer button[type=submit] svg {
   width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7;
   stroke-linecap: round; stroke-linejoin: round;
 }
@@ -113,6 +113,9 @@ header svg, #attach-file svg, #deep-work svg, #ability-picker svg, #project-fold
   background: var(--user);
   border-radius: 16px 16px 5px 16px;
 }
+
+.msg.model-required { align-self: flex-start; padding-inline: 0; }
+.msg .models-shortcut { display: block; margin-top: 8px; }
 
 .msg.assistant {
   align-self: flex-start;
@@ -662,6 +665,16 @@ button.small {
   accent-color: var(--accent);
 }
 
+#devices .pairing-network:empty { display: none; }
+#devices .pairing-network:not(.meta) {
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 #devices .code {
   font-size: 32px;
   letter-spacing: 0.15em;
@@ -1051,6 +1064,21 @@ body.ios::before {
 @media (prefers-color-scheme: dark) { body.ios::before { background: #101512; } }
 
 #attach-file { display: grid; place-items: center; flex: none; width: 38px; height: 40px; padding: 0; background: transparent; color: var(--muted); }
+#attach-options { width: min(210px, 100%); padding: 5px; gap: 0; }
+#attach-options button {
+  display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 8px 12px;
+  color: var(--text); background: transparent; font-size: 15px;
+}
+#attach-options button:enabled:is(:hover, :focus-visible) { background: var(--hover); }
+#attach-options svg { color: var(--accent); }
+#paired-embedding-option:not([hidden]) {
+  display: flex; gap: 8px; align-items: flex-start; padding: 9px;
+  font-size: .85rem; line-height: 1.4; overflow-wrap: anywhere; cursor: pointer;
+}
+#paired-embedding { flex: none; accent-color: var(--accent); }
+#saved-files { margin: 12px 0; flex: none; }
+#saved-files summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+#saved-files #documents { padding: 10px 0; }
 .file-chips { display: flex; gap: 4px; flex-wrap: wrap; }
 #photo-attachments { max-height: 18vh; overflow: auto; }
 #photo-hint:empty, .file-chips:empty, #attach-status:empty, #file-results:empty { display: none; }

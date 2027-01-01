@@ -60,10 +60,9 @@ enabled = true
 [node]
 # On a computer: accept paired phones. Phones ignore this section.
 serve = true
-# 127.0.0.1 reaches only this computer: the iOS simulator, and the Android emulator as
-# 10.0.2.2. For a phone on your network use "0.0.0.0:7313"; macOS then asks whether PR3
-# may accept incoming connections.
-listen = "127.0.0.1:7313"
+# auto follows private LAN addresses while pairing or serving paired phones. Loopback
+# stays available for simulators. Use an explicit address to restrict the listener.
+listen = "auto:7313"
 
 # PR3's speech pack (docs Sec. 4.3): tinyasr's recognizers (Apache-2.0), which hear on the
 # device what its own recognizer does not, such as Persian and Arabic on most phones and

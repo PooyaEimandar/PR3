@@ -890,6 +890,7 @@ fn a_model_server_completes_shaped_chats_and_keeps_a_device_that_asked_posted() 
             node: "GPU server".into(),
             model: "Qwen4-35B-A3B".into(),
             continuity: Some(false),
+            embeddings: false,
             shaped: true,
             engine: Some("test".into()),
             build: Some(env!("CARGO_PKG_VERSION").into()),

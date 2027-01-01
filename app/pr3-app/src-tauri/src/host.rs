@@ -75,7 +75,7 @@ pub struct Room {
 
 /// A model the host can run. Host-side and `std`; the core never sees it.
 pub trait Backend: Send + Sync {
-    /// Short label for the UI, e.g. "mock model" or "Qwen3-0.6B Q8_0".
+    /// Short label for the UI, e.g. "No model loaded" or "Qwen3-0.6B Q8_0".
     fn label(&self) -> String;
 
     /// Can make the tool-free chat source selection before generating an answer.
@@ -341,6 +341,7 @@ pub struct Host {
     /// without having to ask.
     memory: Option<SharedMemory>,
     research_store: Option<Arc<Mutex<SqliteMemory>>>,
+    pub(crate) folders: crate::documents::folders::Folders,
     /// The trusted path for consequential tools; without it they are refused.
     actions: Option<Arc<Actions>>,
     /// The abilities the user can add (docs RFC-004).
@@ -384,6 +385,7 @@ impl Host {
             tools: by_name,
             memory: None,
             research_store: None,
+            folders: Default::default(),
             actions: None,
             abilities: None,
             projects: None,
@@ -518,7 +520,7 @@ impl Host {
     /// it before the process exits. Later models are not installed.
     pub fn shut_down(&self) -> Arc<dyn Backend> {
         self.shutting_down.store(true, Ordering::SeqCst);
-        let placeholder: Arc<dyn Backend> = Arc::new(MockBackend::default());
+        let placeholder: Arc<dyn Backend> = Arc::new(NoModel);
         let model = match self.backend.write() {
             Ok(mut current) => std::mem::replace(&mut *current, placeholder),
             Err(_) => placeholder,
@@ -589,7 +591,9 @@ impl Host {
     }
 
     pub fn finish_task(&self, id: SessionId) -> Result<TaskCard, String> {
-        self.tasks().map_err(|e| e.to_string())?.finish(id, now())
+        let card = self.tasks().map_err(|e| e.to_string())?.finish(id, now())?;
+        self.folders.clear_thread(id.0);
+        Ok(card)
     }
 
     pub fn current_task(&self) -> Result<Option<TaskView>, String> {
@@ -673,6 +677,7 @@ impl Host {
             .tasks()
             .map_err(|e| e.to_string())?
             .start_new_task(now())?;
+        self.folders.clear(None);
         // Both tasks get their exchanges back from the task list on their next turn.
         self.core
             .lock()
@@ -779,19 +784,27 @@ impl Host {
     }
 
     pub fn new_topic(&self) -> Result<Option<TaskCard>, String> {
-        self.tasks().map_err(|e| e.to_string())?.new_topic(now())
+        let opened = self.tasks().map_err(|e| e.to_string())?.new_topic(now())?;
+        self.folders.clear(None);
+        Ok(opened)
     }
 
     pub fn continue_task(&self, id: SessionId) -> Result<Continued, String> {
-        self.tasks()
+        let next = self
+            .tasks()
             .map_err(|e| e.to_string())?
-            .continue_task(id, now())
+            .continue_task(id, now())?;
+        self.folders.clear(None);
+        Ok(next)
     }
 
     pub fn follow_up(&self, id: SessionId) -> Result<FollowingUp, String> {
-        self.tasks()
+        let next = self
+            .tasks()
             .map_err(|e| e.to_string())?
-            .follow_up(id, now())
+            .follow_up(id, now())?;
+        self.folders.clear(None);
+        Ok(next)
     }
 
     /// Deletes a task: its chat here, and its history in the core.
@@ -803,6 +816,7 @@ impl Host {
             .forget(id)
             .map_err(|e| e.to_string())?;
         self.tasks().map_err(|e| e.to_string())?.delete(id, now())?;
+        self.folders.clear_thread(id.0);
         self.drop_projects_of_gone_chats();
         Ok(())
     }
@@ -1174,6 +1188,15 @@ impl Host {
                 return Err(e);
             }
         };
+        // Retry cannot cross a folder boundary, including after a reload or removal.
+        if controls.as_ref().and_then(|c| c.folder_key.as_ref())
+            != current.as_ref().and_then(|c| c.folder_key.as_ref())
+        {
+            let reason =
+                "Folder access changed. Select the folder and ask again in chat.".to_owned();
+            self.tasks()?.end(id, Err(reason.clone()), now());
+            return Err(HostError::Host(reason));
+        }
         if let Some(current) = current {
             let mut original = controls.unwrap_or_else(|| chat::ChatControls {
                 web: pr3_tool::research::command(&text).is_some_and(|(_, web)| web),
@@ -1240,6 +1263,7 @@ impl Host {
         let mut lookup = match &controls {
             Some(controls)
                 if controls.validate().is_ok()
+                    && controls.folder_key.is_none()
                     && controls.ability.is_none()
                     && self.tools.contains_key(pr3_tool::documents::SEARCH)
                     && !speech.as_ref().is_some_and(SpokenTurn::bypass_documents) =>
@@ -1295,6 +1319,14 @@ impl Host {
         let mut controls = controls;
         let prepared = match (persisted, speech, controls.as_mut()) {
             (Err(e), _, _) => Err(e),
+            (Ok(()), _, Some(settings)) if settings.folder_key.is_some() => self
+                .answer_in_folder(
+                    session,
+                    settings.folder_key.as_deref().unwrap_or_default(),
+                    &text,
+                )
+                .await
+                .map(Some),
             (Ok(()), Some(speech), Some(settings)) => {
                 let repair = speech.repair_needed(&text);
                 let route = documents.is_none() && crate::memory::command(&text).is_none();
@@ -1314,7 +1346,14 @@ impl Host {
             _ => Ok(None),
         };
         let result = if let Err(error) = prepared {
-            Err(error)
+            if matches!(&error, HostError::Host(reason) if reason == MODEL_REQUIRED) {
+                Ok(vec![Action::Failed {
+                    session,
+                    reason: MODEL_REQUIRED.into(),
+                }])
+            } else {
+                Err(error)
+            }
         } else if let Ok(Some(content)) = prepared {
             Ok(vec![Action::Reply { session, content }])
         } else if let Some(command) = crate::memory::command(&text) {
@@ -1376,6 +1415,46 @@ impl Host {
         }
         saved.map_err(HostError::Host)?;
         result
+    }
+
+    /// A folder turn has no library, Web, paired inference or tool fallback.
+    async fn answer_in_folder(
+        &self,
+        session: SessionId,
+        key: &str,
+        text: &str,
+    ) -> Result<String, HostError> {
+        let said = self.tasks()?.said(session);
+        let run = self.research_state(session)?;
+        if pr3_tool::research_scope::SourceScope::from_user(
+            run.as_ref().map_or(text, |r| r.topic.as_str()),
+            said.iter().map(String::as_str),
+        )
+        .restricted()
+        {
+            return Err(HostError::Host(
+                "Start a new thread to search outside the saved websites.".into(),
+            ));
+        }
+        let index = self
+            .folders
+            .for_chat(key, session.0)
+            .map_err(HostError::Host)?;
+        self.preempt_background();
+        let _settled = self.settling.lock().await;
+        self.cancelled(session)?;
+        let stop = self.tasks()?.cancellation(session).unwrap_or_default();
+        let backend = self.backend();
+        let question = text.to_owned();
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            index.answer(&*backend, session, &question, &stop)
+        })
+        .await
+        .map_err(|e| HostError::Host(e.to_string()))?
+        .map_err(HostError::Host)?;
+        self.cancelled(session)?;
+        self.core()?.forget(session)?;
+        Ok(result)
     }
 
     fn save_chat_request(
@@ -2089,9 +2168,9 @@ impl Host {
                             } else {
                                 "Supply source and an exact quote from each relevant passage."
                             };
-                            request.messages.push(Message::new(Role::System, format!("Use answer_documents now. Select only evidence that directly answers the latest question. {selection} Cite each distinct requirement once. If evidence is insufficient, return empty citations."), now()));
+                            request.messages.push(Message::new(Role::System, format!("Use answer_documents now. If no passage directly states the requested fact, return {{\"citations\":[]}}. Never cite a passage just because it mentions the same subject. {selection} Cite each distinct requirement once."), now()));
                             if let Some(spec) = request.tools.first_mut() {
-                                spec.description = "Report the exact answer from retrieved passages, or report missing evidence with an empty citations array.".into();
+                                spec.description = "Return empty citations unless the quoted words alone would answer the user’s question.".into();
                                 let mut schema: Value = serde_json::from_str(&spec.parameters)
                                     .map_err(|e| HostError::Host(e.to_string()))?;
                                 let citations = &mut schema["properties"]["citations"];
@@ -3255,41 +3334,43 @@ impl Backend for LoadingBackend {
         _: &mut dyn FnMut(&str),
     ) -> Result<Generation, String> {
         Err(format!(
-            "{} is still loading; try again in a moment.",
+            "{} is still loading. Try again in a moment.",
             self.model
         ))
     }
 }
 
-/// Stand-in model used when no model file is installed. Deterministic, and it streams
-/// word by word so the UI path is exercised exactly like a real model.
+/// Only fail requests that actually reach inference. Paired generation and
+/// operations such as saving a memory can still work without a local model.
+pub struct NoModel;
+
+pub const MODEL_REQUIRED: &str = "Please load a model first so I can answer.";
+
+impl Backend for NoModel {
+    fn label(&self) -> String {
+        "No model loaded".into()
+    }
+
+    fn generate(
+        &self,
+        _: &InferenceRequest,
+        _: &mut dyn FnMut(&str),
+    ) -> Result<Generation, String> {
+        // A setup notice is a retryable failure, never generated conversation
+        // content, a spoken answer or a successful result for a paired phone.
+        Err(MODEL_REQUIRED.into())
+    }
+}
+
+/// Test fixture for token streaming and history. Never ship the echo backend.
+#[cfg(test)]
 #[derive(Default)]
-pub struct MockBackend {
-    note: Option<String>,
-}
+pub struct MockBackend {}
 
-impl MockBackend {
-    /// A mock that tells the user which model to download, and where.
-    pub fn missing_model(file: &str) -> Self {
-        Self {
-            note: Some(format!("download {file} in Settings")),
-        }
-    }
-
-    /// A mock standing in for a model that exists but failed to load.
-    pub fn failed_model(reason: &str) -> Self {
-        Self {
-            note: Some(format!("model failed to load: {reason}")),
-        }
-    }
-}
-
+#[cfg(test)]
 impl Backend for MockBackend {
     fn label(&self) -> String {
-        match &self.note {
-            Some(note) => format!("mock model ({note})"),
-            None => "mock model".to_string(),
-        }
+        "mock model".into()
     }
 
     fn generate(
@@ -3579,6 +3660,58 @@ mod tests {
         drop(memory);
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn missing_model_is_actionable_in_chat_and_history_without_echoing_the_request() {
+        let store = Arc::new(Mutex::new(
+            pr3_memory_sqlite::SqliteMemory::open_in_memory().unwrap(),
+        ));
+        let host = crate::compose_host(Arc::new(NoModel), Some(store), None, 30, None).unwrap();
+        let actions = tauri::async_runtime::block_on(host.send_chat(
+            "Explain how a rainbow forms.".into(),
+            chat::ChatControls::default(),
+            0,
+            |event| assert!(!matches!(event, TurnEvent::Token { .. })),
+        ))
+        .unwrap();
+        let wire = serde_json::to_value(crate::chat_actions(actions)).unwrap();
+        assert_eq!(wire[0]["type"], "failed");
+        assert_eq!(wire[0]["reason"], MODEL_REQUIRED);
+        assert_eq!(wire[0]["model_required"], true);
+        let task = host.current_task().unwrap().unwrap();
+        assert!(task.chat.last().unwrap().model_required);
+        assert!(task.retryable);
+        // The same text from a real answer must never create a UI control.
+        let answer = Action::Reply {
+            session: SessionId(task.card.id),
+            content: MODEL_REQUIRED.into(),
+        };
+        let wire = serde_json::to_value(crate::chat_actions(vec![answer])).unwrap();
+        assert!(wire[0].get("model_required").is_none());
+        host.set_backend(Arc::new(MockBackend::default()));
+        let (next, _) = run(&host, "Can you answer now?");
+        let next = next.unwrap();
+        assert!(reply(&next).contains("Can you answer now?"));
+    }
+
+    #[test]
+    fn loading_is_distinct_from_a_missing_model() {
+        let (actions, _) = run(
+            &host(LoadingBackend {
+                model: "Test".into(),
+            }),
+            "Hello",
+        );
+        let wire = serde_json::to_value(crate::chat_actions(actions.unwrap())).unwrap();
+        assert_eq!(wire[0]["type"], "failed");
+        assert!(
+            wire[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("still loading")
+        );
+        assert!(wire[0].get("model_required").is_none());
     }
 
     #[test]
@@ -5167,7 +5300,7 @@ mod tests {
         host.set_backend(Arc::new(CrashingOnce(std::sync::atomic::AtomicBool::new(
             true,
         ))));
-        assert_eq!(host.backend_label(), MockBackend::default().label());
+        assert_eq!(host.backend_label(), NoModel.label());
     }
 }
 

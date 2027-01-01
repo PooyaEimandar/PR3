@@ -70,7 +70,7 @@ export async function askPdf(pdf: Pdf, question: string, model: LocalModel | nul
     matches.unshift(...rows.sort((a, b) => b.score - a.score).slice(0, 8));
     if (!model) {
         return matches.slice(0, 3).map(m => "Page " + m.page + "\n" + m.text).join("\n\n")
-            || "No matching text. Try a word from the PDF or load a local model for questions.";
+            || "No matching text. Try a word from the PDF.";
     }
     // For an overview, sample across the file instead of filling the model's
     // context with adjacent blocks from the first page.

@@ -149,6 +149,11 @@ struct Turn {
 /// Feeds `audio` 100 ms at a time at the pace it is spoken, then asks for the answer;
 /// `stop_after` stops it once that much speech has come.
 fn turn(chat: &VoiceChat, audio: &[f32], stop_after: Option<usize>) -> Turn {
+    feed(chat, audio);
+    finish_turn(chat, stop_after)
+}
+
+fn feed(chat: &VoiceChat, audio: &[f32]) {
     let started = Instant::now();
     for (i, piece) in audio.chunks(HEARD_RATE as usize / 10).enumerate() {
         chat.hear(piece.to_vec()).unwrap();
@@ -157,6 +162,9 @@ fn turn(chat: &VoiceChat, audio: &[f32], stop_after: Option<usize>) -> Turn {
             std::thread::sleep(wait);
         }
     }
+}
+
+fn finish_turn(chat: &VoiceChat, stop_after: Option<usize>) -> Turn {
     let asked = Instant::now();
     let answer = chat.answer().unwrap();
     let mut done = Turn {
@@ -207,6 +215,84 @@ fn turn(chat: &VoiceChat, audio: &[f32], stop_after: Option<usize>) -> Turn {
         pitch(&done.speech),
     );
     done
+}
+
+#[test]
+#[ignore = "needs the local call model and macOS voices"]
+fn preparing_a_transcript_hides_recognition_time_without_committing_a_pause() {
+    // Hold the reply constant to isolate recognition and time to first PCM.
+    struct Fixed(AtomicUsize);
+    impl Writer for Fixed {
+        fn owns_conversation(&self) -> bool {
+            true
+        }
+        fn write(
+            &self,
+            _: &[(String, String)],
+            _: &str,
+            _: Need,
+            _: &Arc<AtomicBool>,
+            piece: &mut dyn FnMut(&str) -> bool,
+        ) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            piece("Here is the answer.");
+            Ok(())
+        }
+    }
+    let dir = folder();
+    let writer = Arc::new(Fixed(AtomicUsize::new(0)));
+    let mut config = VoiceConfig::new("en", Gender::Female);
+    config.seed = Some(7);
+    config.writer = Some(writer.clone());
+    config.early_transcription = true;
+    let chat = VoiceChat::open(&dir.join(MODEL), &dir.join(PROJECTOR), config).unwrap();
+    for (i, voice) in ["Samantha", "Daniel", "Rishi", "Samantha"]
+        .iter()
+        .enumerate()
+    {
+        let audio = said(
+            voice,
+            "Which framework would you use to build a distributed database?",
+        );
+        let mut previous = None;
+        for early in [i % 2 == 0, i % 2 != 0] {
+            let calls = writer.0.load(Ordering::Relaxed);
+            feed(&chat, &audio);
+            std::thread::sleep(Duration::from_millis(300));
+            if early {
+                chat.prepare_transcript().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(writer.0.load(Ordering::Relaxed), calls);
+            let result = finish_turn(&chat, None);
+            assert_eq!(writer.0.load(Ordering::Relaxed), calls + 1);
+            assert!(result.heard.to_lowercase().contains("database"));
+            println!(
+                "preview={early} first_pcm_ms={}",
+                result.first_sound.unwrap().as_millis()
+            );
+            if let Some(text) = previous {
+                assert_eq!(result.heard, text);
+            }
+            previous = Some(result.heard);
+        }
+    }
+
+    chat.mute_output(true);
+    chat.hear(said("Samantha", "I am going to Paris.")).unwrap();
+    chat.prepare_transcript().unwrap();
+    chat.hear(vec![0.0; HEARD_RATE as usize / 2]).unwrap();
+    chat.hear(said("Samantha", "And then to London.")).unwrap();
+    let resumed = finish_turn(&chat, None).heard.to_lowercase();
+    assert!(
+        resumed.contains("paris") && resumed.contains("london"),
+        "{resumed}"
+    );
+    chat.hear(said("Samantha", "I am going to Paris.")).unwrap();
+    chat.prepare_transcript().unwrap();
+    chat.discard_turn().unwrap();
+    let next = heard_in(&chat, said("Samantha", "Where is London?")).to_lowercase();
+    assert!(!next.contains("paris") && next.contains("london"), "{next}");
 }
 
 #[test]

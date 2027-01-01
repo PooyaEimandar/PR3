@@ -30,7 +30,7 @@ function closeSettings(restoreFocus = true) {
     if (restoreFocus) (settingsOpener.getClientRects().length ? settingsOpener : settingsTrigger).focus();
 }
 
-function openSettings(shortcut?: HTMLElement) {
+export function openSettings(shortcut?: HTMLElement) {
     messageSources.open = false;
     settingsOpener = shortcut ?? settingsTrigger;
     const pane = shortcut?.getAttribute("aria-controls") ?? undefined;
@@ -99,7 +99,7 @@ byId("tasks-button").onclick = () => {
 document.addEventListener("click", ({ target }) => {
     if (!(target instanceof Node)) return;
     if (!settings.hidden && !settings.contains(target) && !settingsTrigger.contains(target)
-        && !shortcuts.some(shortcut => shortcut.contains(target))) closeSettings(false);
+        && !settingsOpener.contains(target) && !shortcuts.some(shortcut => shortcut.contains(target))) closeSettings(false);
     if (messageSources.open && !messageSources.contains(target)) messageSources.open = false;
 });
 document.addEventListener("keydown", event => {

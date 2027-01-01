@@ -87,6 +87,9 @@ pub struct ChatControls {
     pub web: bool,
     pub websites: String,
     pub document_ids: Vec<i64>,
+    /// Opaque, live picker selection. Never a path or a library document ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_key: Option<String>,
     /// Said aloud in a voice conversation rather than typed: what PR3 keeps from it is
     /// marked for the user to audit (speech can mishear; anyone nearby can speak).
     pub spoken: bool,
@@ -130,6 +133,18 @@ impl ChatControls {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(key) = &self.folder_key
+            && (key.is_empty()
+                || key.len() > 80
+                || self.web
+                || !self.websites.is_empty()
+                || !self.document_ids.is_empty()
+                || self.ability.is_some()
+                || self.deep
+                || self.project.is_some())
+        {
+            return Err("Search the selected folder on its own.".into());
+        }
         if self.ability.is_some()
             && (self.web
                 || self.deep

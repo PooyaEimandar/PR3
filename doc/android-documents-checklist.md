@@ -2,7 +2,7 @@
 
 Record the phone model, Android version, PR3 build, chosen model, and whether inference uses a paired computer. Desktop automated tests do not establish physical-device acceptance.
 
-1. Open Settings → Files. Check that Contacts is absent and Android no longer lists Contacts as a requested app permission.
+1. Open History → Saved files. Check that Contacts is absent and Android no longer lists Contacts as a requested app permission.
 2. Choose a local UTF-8 text or Markdown file with `The permit code is JN-371.`. Cancel once, then import. No broad storage permission should be requested; folder scanning stays off until a folder is chosen.
 3. Search `permit code` with no model loaded. Inspect the exact passage. Unsupported/binary/oversized files must show an error without corrupting the library.
 4. Load the local model. Enable airplane mode. Ask PR3 for the permit code; it must quote the source and display its name/lines. Tap View source.
@@ -16,7 +16,9 @@ Attach [the mixed PDF](../crate/pr3-pdf/tests/mixed.pdf) with Web off. Search fo
 
 Repeat with the PDF and DOCX in `app/pr3-app/test/fixtures/documents/`. Search for “seal” and open page 3. Search for “کهربا” and inspect the Word table text. Import a code file and a Latin-1 text file. Limits are 64 MiB per file, 8 MiB of extracted text, and 2,000 snapshots / 128 MiB of text per library.
 
-Choose **Allow a folder…**, cancel once, then grant a test directory from Android Files. Search a nested file, edit it, and use **Scan now**. Restart and check again. Tap **Stop access**, add a new file and verify that PR3 never indexes it. Existing snapshots can be removed individually.
+In chat, use **Attach → Select folder**. Cancel once, then select a test folder from Android Files. Ask about a nested file and text in a screenshot. On Android 8.1 or later, also search for a unique phrase shown throughout a short local MP4. Verify that an unrelated saved file never appears. Remove the folder chip, edit a file and select the folder again with `/dir`. Check that the change appears. Start a new thread, then restart PR3. Verify that the folder stays detached and its files are absent from **Saved files**.
+
+With desktop Qwen folder search enabled, pair the phone and opt in from **Attach** before selecting the folder. Check the paired chip, search for a photo by description, and confirm a missing ID produces no false match. Disconnect the computer and verify local search still works. Remove the chip and check that a new selection leaves sharing off.
 
 
 ## Research acceptance

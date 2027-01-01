@@ -693,6 +693,7 @@ fn call_audio(_app: &AppHandle, _updates: &Channel<CallUpdate>) -> Result<CallAu
 fn voice_config(language: &str, voice: Gender) -> VoiceConfig {
     let mut config = VoiceConfig::new(language, voice);
     config.gpu = cfg!(target_vendor = "apple") && !cfg!(target_abi = "sim");
+    config.early_transcription = cfg!(target_os = "macos");
     if cfg!(target_os = "android") {
         config.threads = phone_threads(std::thread::available_parallelism().map_or(4, usize::from));
         config.writer_waits = true;
@@ -733,6 +734,15 @@ impl Talker for Talking {
 
     fn hear(&self, samples: Vec<f32>) -> Result<(), SpeechError> {
         self.0.hear(samples).map_err(model_failed)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare_transcript(&self) -> Result<(), SpeechError> {
+        self.0.prepare_transcript().map_err(model_failed)
+    }
+
+    fn discard_turn(&self) -> Result<(), SpeechError> {
+        self.0.discard_turn().map_err(model_failed)
     }
 
     fn answer(&self) -> Result<Box<dyn Reply>, SpeechError> {
@@ -1410,7 +1420,9 @@ pub(crate) fn guide_reply(
 ) {
     let mut prompt = format!(
         "{SPOKEN_GUIDE} After using the required tools, give the final answer in {} \
-         in one or two short sentences unless asked for detail. Skip preambles and formatting.",
+         in one or two short sentences unless asked for detail. Skip preambles and formatting. \
+         When asked how to build software, recommend an underlying library, algorithm or design \
+         pattern and explain its role. Avoid naming finished products as implementation tools.",
         language_name(language)
     );
     if request

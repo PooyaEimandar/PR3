@@ -1,5 +1,5 @@
-//! The renderer can request a picker or revoke a row ID. Only native code handles
-//! folder capabilities. A single worker serializes scans and coalesces refreshes.
+//! A native picker grants one read-only scan. The resulting in-memory search
+//! index belongs to the active chat and is never part of the saved library.
 use super::{extract, library};
 use pr3_memory_sqlite::{document_folders::DocumentFolder, documents::LIBRARY_FULL};
 use pr3_tool::documents::Library;
@@ -8,13 +8,11 @@ use std::{
     collections::HashSet,
     io::Read,
     sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
 };
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 #[cfg(target_os = "android")]
 pub mod android;
 #[cfg(not(target_os = "android"))]
@@ -23,7 +21,10 @@ mod filesystem;
 mod ios;
 
 const MAX_ENTRIES: usize = 100_000;
-const INTERVAL: Duration = Duration::from_secs(15 * 60);
+pub mod embeddings;
+#[cfg(target_vendor = "apple")]
+mod media;
+mod search;
 struct Entry {
     key: String,
     name: String,
@@ -34,10 +35,11 @@ struct Entry {
 trait Tree {
     fn children(&self, parent: Option<&str>) -> Result<Vec<Entry>, String>;
     fn open(&self, key: &str) -> Result<std::fs::File, String>;
+    #[cfg(target_os = "android")]
+    fn frame(&self, key: &str, sample: u8) -> Result<android::Frame, String>;
 }
 #[derive(Clone, Default, Serialize)]
 pub struct Progress {
-    running: bool,
     indexed: usize,
     skipped: usize,
     errors: usize,
@@ -45,93 +47,88 @@ pub struct Progress {
 }
 #[derive(Serialize)]
 pub struct FolderInfo {
-    id: i64,
     label: String,
-}
-#[derive(Serialize)]
-pub struct FolderStatus {
-    folders: Vec<FolderInfo>,
     progress: Progress,
-}
-pub struct Scanner {
-    wake: mpsc::SyncSender<()>,
-    generation: AtomicU64,
-    grant_changes: tauri::async_runtime::Mutex<()>,
-    progress: Mutex<Progress>,
+    embeddings: usize,
+    fallback: bool,
 }
 
+const CLOSED: &str = "This folder is no longer attached. Select it again in chat.";
+
+#[derive(Default)]
+pub(crate) struct Folders(Mutex<Option<Selection>>);
+
+struct Selection {
+    key: String,
+    thread: Option<u64>,
+    cancel: Arc<AtomicBool>,
+    index: Option<Arc<search::Index>>,
+}
+impl Drop for Selection {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl Folders {
+    pub(crate) fn clear(&self, key: Option<&str>) {
+        if let Ok(mut slot) = self.0.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|s| key.is_none_or(|key| key == s.key))
+        {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn clear_thread(&self, thread: u64) {
+        if let Ok(mut slot) = self.0.lock()
+            && slot.as_ref().is_some_and(|s| s.thread == Some(thread))
+        {
+            *slot = None;
+        }
+    }
+
+    pub(crate) fn for_chat(&self, key: &str, thread: u64) -> Result<Arc<search::Index>, String> {
+        let mut slot = self.0.lock().map_err(|_| CLOSED)?;
+        let selection = slot.as_mut().filter(|s| s.key == key).ok_or(CLOSED)?;
+        let index = selection
+            .index
+            .as_ref()
+            .ok_or("Still preparing this folder.")?;
+        if *selection.thread.get_or_insert(thread) != thread {
+            return Err(CLOSED.into());
+        }
+        Ok(Arc::clone(index))
+    }
+}
+
+/// Retire legacy grants with the same retention rules as the old Stop access
+/// action. Users can still inspect or delete their previously saved copies.
 pub fn start(app: &AppHandle) {
-    let (wake, rx) = mpsc::sync_channel(1);
-    app.manage(Scanner {
-        wake,
-        generation: AtomicU64::new(0),
-        grant_changes: tauri::async_runtime::Mutex::new(()),
-        progress: Mutex::default(),
-    });
-    let app = app.clone();
-    std::thread::spawn(move || {
-        loop {
-            let mut periodic = false;
-            if let Ok(db) = library(&app) {
-                let state = app.state::<Scanner>();
-                // Before a scan, so copies left by earlier ones never use up its room.
-                prune(&app, &db);
-                let generation = state.generation.load(Ordering::Acquire);
-                let folders = db
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.document_folders().ok())
-                    .unwrap_or_default();
-                if !folders.is_empty() {
-                    periodic = true;
-                    let mut progress = Progress {
-                        running: true,
-                        ..Progress::default()
-                    };
-                    publish(&app, &state, &progress);
-                    for folder in folders {
-                        let current = || state.generation.load(Ordering::Acquire) == generation;
-                        if !current() {
-                            break;
-                        }
-                        let result = open_tree(&app, &folder.grant).and_then(|tree| {
-                            let room = || prune(&app, &db) > 0;
-                            scan(tree.as_ref(), &db, &folder, &current, &room, &mut progress)
-                        });
-                        if let Err(e) = result {
-                            progress.problem(&format!("{}: {e}", folder.label));
-                        }
-                    }
-                    prune(&app, &db);
-                    progress.running = false;
-                    publish(&app, &state, &progress);
-                }
+    let Ok(db) = library(app) else { return };
+    if let Ok(mut store) = db.lock()
+        && let Ok(grants) = store.document_folders()
+    {
+        for folder in grants {
+            if store.forget_document_folder(folder.id).is_err() {
+                continue;
             }
-            let stopped = if periodic {
-                matches!(
-                    rx.recv_timeout(INTERVAL),
-                    Err(mpsc::RecvTimeoutError::Disconnected)
-                )
-            } else {
-                rx.recv().is_err()
-            };
-            if stopped {
-                break;
+            #[cfg(target_os = "android")]
+            {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = android::release(&app, &folder.grant).await;
+                });
             }
         }
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = app.state::<crate::Host>().prune_documents(&db);
     });
 }
-/// Clears old copies nothing cites. A failure only leaves them for the next scan.
-fn prune(app: &AppHandle, db: &Library) -> usize {
-    app.try_state::<crate::host::Host>()
-        .map_or(0, |host| host.prune_documents(db).unwrap_or(0))
-}
-fn publish(app: &AppHandle, state: &Scanner, progress: &Progress) {
-    if let Ok(mut p) = state.progress.lock() {
-        *p = progress.clone();
-    }
-    let _ = app.emit("document-scan", progress);
-}
+
 impl Progress {
     fn problem(&mut self, what: &str) {
         self.errors += 1;
@@ -151,95 +148,92 @@ fn open_tree(_app: &AppHandle, grant: &str) -> Result<Box<dyn Tree>, String> {
     }
 }
 #[tauri::command]
-pub fn document_folder_status(app: AppHandle) -> Result<FolderStatus, String> {
-    let folders = library(&app)?
-        .lock()
-        .map_err(|_| "Library unavailable")?
-        .document_folders()
-        .map_err(|e| e.to_string())?;
-    let progress = app
-        .state::<Scanner>()
-        .progress
-        .lock()
-        .map_err(|_| "Scanner unavailable")?
-        .clone();
-    Ok(FolderStatus {
-        folders: folders
-            .into_iter()
-            .map(|f| FolderInfo {
-                id: f.id,
-                label: f.label,
-            })
-            .collect(),
-        progress,
-    })
-}
-#[tauri::command]
-pub async fn choose_document_folder(app: AppHandle, _window: WebviewWindow) -> Result<(), String> {
-    let db = library(&app)?;
-    let scanner = app.state::<Scanner>();
-    let _grant_change = scanner.grant_changes.lock().await;
-    #[cfg(desktop)]
-    let picked = if let Some(dir) = rfd::AsyncFileDialog::new()
-        .set_title("Allow PR3 to index a folder")
-        .set_parent(&_window)
-        .pick_folder()
-        .await
-    {
-        Some(filesystem::grant(dir.path())?)
-    } else {
-        None
-    };
-    #[cfg(target_os = "android")]
-    let picked = android::pick(&app).await?;
-    #[cfg(target_os = "ios")]
-    let picked = ios::pick(&_window).await?;
-    if let Some((grant, label)) = picked {
-        let saved = db
-            .lock()
-            .map_err(|_| "Library unavailable")?
-            .allow_document_folder(&grant, &label)
-            .map_err(|e| e.to_string());
+pub async fn choose_document_folder(
+    app: AppHandle,
+    _window: WebviewWindow,
+    key: String,
+    embedding_peer: Option<String>,
+) -> Result<Option<FolderInfo>, String> {
+    crate::storage::require_ready(&app)?;
+    if key.is_empty() || key.len() > 80 {
+        return Err("Invalid folder selection".into());
+    }
+    let host = app.state::<crate::Host>();
+    if !host.chat_scope()?.is_empty() {
+        return Err("Start a new thread to search outside the saved websites.".into());
+    }
+    let provider = embeddings::Provider::select(&app, embedding_peer)?;
+    let thread = host.current_task()?.map(|task| task.card.id);
+    let cancel = Arc::new(AtomicBool::new(false));
+    *host.folders.0.lock().map_err(|_| CLOSED)? = Some(Selection {
+        key: key.clone(),
+        thread,
+        cancel: cancel.clone(),
+        index: None,
+    });
+    let result = async {
+        #[cfg(all(desktop, not(feature = "e2e")))]
+        let picked = if let Some(dir) = rfd::AsyncFileDialog::new()
+            .set_title("Select a folder for this chat")
+            .set_parent(&_window)
+            .pick_folder()
+            .await
+        {
+            Some(filesystem::grant(dir.path())?)
+        } else {
+            None
+        };
+        // Only the isolated UI test runner substitutes the system dialog.
+        #[cfg(all(desktop, feature = "e2e"))]
+        let picked = std::env::var_os("PR3_E2E_DIR")
+            .map(|root| std::path::PathBuf::from(root).join("selection"))
+            .filter(|path| path.is_dir())
+            .map(|path| filesystem::grant(&path))
+            .transpose()?;
         #[cfg(target_os = "android")]
-        if saved.is_err() {
-            let _ = android::release(&app, &grant).await;
+        let picked = android::pick(&app).await?;
+        #[cfg(target_os = "ios")]
+        let picked = ios::pick(&_window).await?;
+        let Some((grant, label)) = picked else {
+            return Ok(None);
+        };
+        if cancel.load(Ordering::Acquire) || host.current_task()?.map(|task| task.card.id) != thread
+        {
+            return Err(CLOSED.into());
         }
-        saved?;
-        let _ = app.state::<Scanner>().wake.try_send(());
+        let app = app.clone();
+        let token = grant.clone();
+        let stop = cancel.clone();
+        let (index, progress) = tauri::async_runtime::spawn_blocking(move || {
+            let tree = open_tree(&app, &token)?;
+            search::Index::build(tree.as_ref(), stop, provider)
+        })
+        .await
+        .map_err(|_| "Folder search stopped")??;
+        let mut slot = host.folders.0.lock().map_err(|_| CLOSED)?;
+        let selection = slot
+            .as_mut()
+            .filter(|s| Arc::ptr_eq(&s.cancel, &cancel))
+            .ok_or(CLOSED)?;
+        let (embeddings, fallback) = index.embedding_status();
+        selection.index = Some(Arc::new(index));
+        Ok(Some(FolderInfo {
+            label,
+            progress,
+            embeddings,
+            fallback,
+        }))
     }
-    Ok(())
-}
-#[tauri::command]
-pub fn scan_document_folders(app: AppHandle) -> Result<(), String> {
-    library(&app)?;
-    let _ = app.state::<Scanner>().wake.try_send(());
-    Ok(())
-}
-#[tauri::command]
-pub async fn forget_document_folder(app: AppHandle, id: i64) -> Result<(), String> {
-    let db = library(&app)?;
-    let state = app.state::<Scanner>();
-    let _grant_change = state.grant_changes.lock().await;
-    #[cfg(target_os = "android")]
-    let token = db
-        .lock()
-        .map_err(|_| "Library unavailable")?
-        .document_folders()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|f| f.id == id)
-        .map(|f| f.grant);
-    db.lock()
-        .map_err(|_| "Library unavailable")?
-        .forget_document_folder(id)
-        .map_err(|e| e.to_string())?;
-    state.generation.fetch_add(1, Ordering::AcqRel);
-    let _ = state.wake.try_send(());
-    #[cfg(target_os = "android")]
-    if let Some(token) = token {
-        android::release(&app, &token).await?;
+    .await;
+    if !matches!(result, Ok(Some(_))) {
+        host.folders.clear(Some(&key));
     }
-    Ok(())
+    result
+}
+
+#[tauri::command]
+pub fn forget_document_folder(host: tauri::State<'_, crate::Host>, key: String) {
+    host.folders.clear(Some(&key));
 }
 
 fn skip(name: &str, dir: bool) -> bool {
@@ -259,6 +253,9 @@ fn skip(name: &str, dir: bool) -> bool {
         ) || n.ends_with(".egg-info");
     }
     let ext = n.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if embeddings::media(n).is_some() {
+        return n.starts_with("credentials.");
+    }
     n.starts_with("credentials.")
         || matches!(
             n,
@@ -290,13 +287,9 @@ fn skip(name: &str, dir: bool) -> bool {
                 | "7z"
                 | "tar"
                 | "rar"
-                | "png"
-                | "jpg"
-                | "jpeg"
                 | "gif"
                 | "bmp"
                 | "ico"
-                | "webp"
                 | "mp3"
                 | "mp4"
                 | "wav"
@@ -315,7 +308,6 @@ fn skip(name: &str, dir: bool) -> bool {
                 | "a"
                 | "doc"
                 | "xls"
-                | "xlsx"
                 | "ppt"
                 | "pptx"
                 | "sqlite"
@@ -330,6 +322,7 @@ fn scan(
     // Tries to clear old copies out of a full library; false when none could go.
     room: &dyn Fn() -> bool,
     progress: &mut Progress,
+    encoder: &mut embeddings::Encoder,
 ) -> Result<(), String> {
     let known = db
         .lock()
@@ -342,6 +335,8 @@ fn scan(
     let mut complete = true;
     let mut count = 0;
     let mut full = false;
+    #[cfg(not(target_vendor = "apple"))]
+    let scanner = std::cell::OnceCell::new();
     while let Some((parent, depth)) = dirs.pop() {
         if !current() {
             return Ok(());
@@ -374,6 +369,14 @@ fn scan(
                 }
                 continue;
             }
+            #[cfg(not(target_vendor = "apple"))]
+            if !encoder.available()
+                && let Some((ext, video)) = embeddings::media(&entry.name.to_ascii_lowercase())
+                && !(matches!(ext, "png" | "jpeg" | "jpg" | "webp")
+                    || video && cfg!(target_os = "android"))
+            {
+                continue;
+            }
             missing.remove(&entry.key);
             if entry.stamp.is_some() && entry.stamp.as_ref() == known.get(&entry.key) {
                 continue;
@@ -399,18 +402,29 @@ fn scan(
                 }
                 let stamp = entry
                     .stamp
+                    .clone()
                     .unwrap_or_else(|| pr3_core::trusted::Hash::of(&[&bytes]).to_hex());
                 if known.get(&entry.key) == Some(&stamp) {
                     return Ok(false);
                 }
-                let file = match extract::extract_with_progress(&entry.name, &bytes, |_, _| {
-                    if current() {
-                        Ok(())
-                    } else {
-                        Err("Scan stopped".into())
-                    }
-                }) {
+                let visual = encoder.visual(tree, &entry, &bytes, current);
+                if !current() {
+                    return Ok(false);
+                }
+                let file = match search::extract_file(
+                    &entry.name,
+                    &bytes,
+                    current,
+                    #[cfg(not(target_vendor = "apple"))]
+                    &scanner,
+                    #[cfg(target_os = "android")]
+                    |sample| tree.frame(&entry.key, sample),
+                ) {
                     _ if !current() => return Ok(false),
+                    Err(_) if visual.is_some() => extract::Extracted {
+                        text: "Visual match only. No readable text.".into(),
+                        notice: None,
+                    },
                     // The same bytes fail the same way, and reading them can take a
                     // phone minutes: try again only once the file has changed.
                     Err(e) => {
@@ -427,7 +441,7 @@ fn scan(
                     }
                     Ok(file) => file,
                 };
-                let index = || -> Result<(), String> {
+                let index = || -> Result<_, String> {
                     db.lock()
                         .map_err(|_| "Library unavailable")?
                         .index_file_snapshot(
@@ -436,19 +450,21 @@ fn scan(
                             &bytes,
                             Some((folder.id, &entry.key, &stamp)),
                         )
-                        .map(drop)
                         .map_err(|e| e.to_string())
                 };
-                match index() {
+                let document = match index() {
                     // The copies this scan just replaced may be what fills it.
                     Err(e) if e == LIBRARY_FULL && !full => {
                         full = !room();
                         if full {
                             return Err(e);
                         }
-                        index()?;
+                        index()?
                     }
                     result => result?,
+                };
+                if let Some(v) = visual {
+                    encoder.visuals.insert(document.id, v);
                 }
                 if let Some(notice) = &file.notice {
                     progress.problem(&format!("{}: {notice}", entry.name));
@@ -549,7 +565,16 @@ trailer << /Size 5 /Root 1 0 R >>
         };
         let walk = |current: &dyn Fn() -> bool| {
             let mut progress = Progress::default();
-            scan(&tree, &db, &folder, current, &|| false, &mut progress).unwrap();
+            scan(
+                &tree,
+                &db,
+                &folder,
+                current,
+                &|| false,
+                &mut progress,
+                &mut embeddings::Encoder::default(),
+            )
+            .unwrap();
             progress
         };
         // A scan that is stopped has learned nothing about the file.
@@ -596,7 +621,16 @@ trailer << /Size 5 /Root 1 0 R >>
         };
         let walk = |room: &dyn Fn() -> bool| {
             let mut progress = Progress::default();
-            scan(&tree, &db, &folder, &|| true, room, &mut progress).unwrap();
+            scan(
+                &tree,
+                &db,
+                &folder,
+                &|| true,
+                room,
+                &mut progress,
+                &mut embeddings::Encoder::default(),
+            )
+            .unwrap();
             progress
         };
         let asked = std::cell::Cell::new(0);
@@ -661,6 +695,7 @@ trailer << /Size 5 /Root 1 0 R >>
                 &|| true,
                 &|| false,
                 &mut p,
+                &mut embeddings::Encoder::default(),
             )
             .unwrap();
             assert_eq!(p.errors, 0, "{}", p.message);

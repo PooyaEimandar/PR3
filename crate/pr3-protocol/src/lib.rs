@@ -58,6 +58,31 @@ pub struct ContinuityReply {
     pub page: ContinuityPage,
 }
 
+/// One bounded, explicitly delegated search input. Never a file path or URL.
+/// Media is a base64 JPEG preview or a sequence of sampled previews.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbeddingInput {
+    Query(String),
+    Text(String),
+    Image(String),
+    Frames(Vec<String>),
+}
+
+impl EmbeddingInput {
+    pub fn valid(&self) -> bool {
+        match self {
+            Self::Query(text) | Self::Text(text) => !text.trim().is_empty() && text.len() <= 16384,
+            Self::Image(data) => !data.is_empty() && data.len() <= 900_000,
+            Self::Frames(frames) => {
+                (1..=12).contains(&frames.len())
+                    && frames.iter().all(|s| !s.is_empty())
+                    && frames.iter().map(String::len).sum::<usize>() <= 900_000
+            }
+        }
+    }
+}
+
 /// From a paired phone to its node.
 ///
 /// Fields added within version 0 are `#[serde(default)]`, and both sides ignore fields
@@ -73,6 +98,9 @@ pub enum ToNode {
         /// the node is still there. A device too old to say gets none.
         #[serde(default)]
         keepalive: bool,
+    },
+    Embed {
+        input: EmbeddingInput,
     },
     /// Run the model on this request and stream the answer.
     Generate {
@@ -108,6 +136,9 @@ pub enum FromNode {
         /// is a PR3 computer.
         #[serde(default)]
         continuity: Option<bool>,
+        /// Qwen3-VL-Embedding-2B, normalized 2048-dimensional vectors.
+        #[serde(default)]
+        embeddings: bool,
         /// The node completes `Complete`: a model server.
         #[serde(default)]
         shaped: bool,
@@ -120,6 +151,9 @@ pub enum FromNode {
         /// The node's own version.
         #[serde(default)]
         build: Option<String>,
+    },
+    Embedded {
+        vector: Vec<i16>,
     },
     /// Visible text as the model writes it. Empty, it only says the node is still at
     /// work, and only to a device that asked (`ToNode::Hello::keepalive`).
@@ -332,6 +366,7 @@ mod tests {
                 node: String::from("Mac"),
                 model: String::from("Qwen3.5-4B"),
                 continuity: None,
+                embeddings: false,
                 shaped: false,
                 keepalive: false,
                 engine: None,
@@ -343,6 +378,7 @@ mod tests {
             node: String::from("Mac"),
             model: String::from("Qwen3.5-4B"),
             continuity: Some(false),
+            embeddings: true,
             shaped: true,
             keepalive: true,
             engine: Some(String::from("sglang")),

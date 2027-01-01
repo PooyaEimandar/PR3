@@ -7,6 +7,8 @@
 -->
 <plist version="1.0">
 <dict>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>PR3 connects to your paired phone on the local network to share this Mac’s model and sync items you choose.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>PR3 listens while you talk with it, from one tap of the microphone button to the next, and turns what you say into text on this Mac.</string>
   <key>NSSpeechRecognitionUsageDescription</key>

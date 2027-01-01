@@ -1,5 +1,5 @@
 use super::observe;
-use crate::{bench::block_on, compose_host, host::MockBackend};
+use crate::{bench::block_on, compose_host, host::NoModel};
 use pr3_memory::{
     MemoryId, MemoryStore, NewMemory, Provenance, Retention, SessionId, Status, Timestamp,
 };
@@ -27,14 +27,7 @@ fn recall(db: &pr3_tool::documents::Library, text: &str, at: u64) -> Vec<String>
 }
 
 fn host(db: &pr3_tool::documents::Library) -> crate::host::Host {
-    compose_host(
-        Arc::new(MockBackend::missing_model("offline")),
-        Some(db.clone()),
-        None,
-        30,
-        None,
-    )
-    .unwrap()
+    compose_host(Arc::new(NoModel), Some(db.clone()), None, 30, None).unwrap()
 }
 
 #[test]
