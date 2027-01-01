@@ -241,6 +241,27 @@ impl SqliteMemory {
             has_fingerprint: hash.is_some(),
         })
     }
+    /// Bounded previews for an isolated folder index. Give each file a turn
+    /// before taking further passages from a long file.
+    pub fn folder_passages(
+        &self,
+        folder: i64,
+        limit: u32,
+    ) -> Result<Vec<(String, Passage)>, MemoryError> {
+        self.conn
+            .prepare(
+                "SELECT p.document,p.ordinal,d.name,p.first_line,p.last_line,p.text,p.page,f.path
+            FROM document_files f JOIN documents d ON d.id=f.document
+            JOIN document_passages p ON p.document=d.id WHERE f.folder=?1
+            ORDER BY p.ordinal,f.path LIMIT ?2",
+            )
+            .map_err(error)?
+            .query_map(params![folder, limit], |r| Ok((r.get(7)?, passage_row(r)?)))
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)
+    }
+
     pub fn search_documents(&self, query: &str) -> Result<Vec<Passage>, MemoryError> {
         self.search_documents_in(query, &[])
     }

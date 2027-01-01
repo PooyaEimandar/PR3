@@ -8,8 +8,8 @@ import { photoAdapter } from "./photo-adapter.ts";
 import { openSession, runTurn } from "./host.ts";
 import { markdown } from "./markdown.ts";
 import { showWords } from "./numerals.ts";
-import { localSpeech, messageActions } from "./message-actions.ts";
-import { closeHistory, updateModelNotice } from "./navigation.ts";
+import { localSpeech, messageActions, modelsShortcut } from "./message-actions.ts";
+import { closeHistory, openSettings, updateModelNotice } from "./navigation.ts";
 import { modelLibrary, previousModel, rememberModel } from "./model-library.ts";
 import { resetWeb, searchForTurn } from "./search.ts";
 import type { BrowserCore } from "./core/pr3_web.js";
@@ -20,12 +20,13 @@ const photos = photoAdapter();
 const openPhotos = photosToExcel(photos);
 const photoFiles = photoQueue(openPhotos, controls);
 const workbooks = workbookQueue({
+    modelsShortcut: () => modelsShortcut(openSettings),
     message: (kind, text) => entry(kind, kind === "user" ? "You" : "Workbook answer", text),
     async analyze(file, query, signal) {
         const answer = await photos.analyze(file, query, signal);
         if (answer.prompt) {
             if (!model) {
-                if (answer.title === "Workbook question") answer.notes.push("Load a local model in Settings for open-ended questions.");
+                answer.model_required = answer.title === "Workbook question";
             } else {
                 try {
                     answer.reply = await model.fileReply("Workbook", answer.prompt, signal);
@@ -108,6 +109,7 @@ function entry(kind: string, label: string, content: string) {
     if (kind === "reply") body.append(markdown(content));
     else showWords(body, content);
     block.append(body);
+    if (kind === "model-required") block.append(modelsShortcut(openSettings));
     if (kind === "user") block.tabIndex = -1;
     const time = document.createElement("time");
     time.dateTime = now.toISOString();
@@ -158,7 +160,8 @@ function show(action: View) {
             entry("tool", "Length limit", "This answer reached the length limit. Say “continue” for the rest.");
             break;
         case "failed":
-            entry("error", "Turn ended", action.reason);
+            if (action.model_required) entry("model-required", "PR3", action.reason);
+            else entry("error", "Turn ended", action.reason);
             break;
         case "trace": {
             const details = document.createElement("details");
@@ -207,7 +210,17 @@ async function send(text: string) {
             turn.signal.throwIfAborted();
             // Only the model's prose is Markdown. Preserve literal text from the file.
             if (model) entry("reply", "PDF answer", answer);
-            else entry("pdf", "Matching passages", answer);
+            else {
+                const block = entry("model-required", "PDF answer", "Load a model first to answer questions about this PDF.");
+                const matches = document.createElement("details");
+                matches.setAttribute("aria-label", "Matching passages");
+                const label = document.createElement("summary");
+                label.textContent = "Matching passages";
+                const passages = document.createElement("div");
+                showWords(passages, answer);
+                matches.append(label, passages);
+                block.querySelector(".message-meta")?.before(matches);
+            }
         } else {
             await runTurn(core, text, model, turn.signal, show, search);
         }

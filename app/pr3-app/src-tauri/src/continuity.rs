@@ -46,10 +46,7 @@ fn peer(app: &tauri::AppHandle, id: &str) -> Result<String, String> {
             .ok_or("Pair this computer first".into());
     }
     app.try_state::<NodeHandle>()
-        .and_then(|h| {
-            h.0.as_ref()
-                .and_then(|n| n.phones().into_iter().find(|p| p.id() == id))
-        })
+        .and_then(|h| h.node.phones().into_iter().find(|p| p.id() == id))
         .map(|p| p.public_key)
         .ok_or("Pair this phone first".into())
 }
@@ -77,8 +74,7 @@ fn reconcile_pairing(app: &tauri::AppHandle, s: &State) {
         link.node().into_iter().map(|p| p.public_key).collect()
     } else {
         app.try_state::<NodeHandle>()
-            .and_then(|h| h.0.clone())
-            .map(|n| n.phones().into_iter().map(|p| p.public_key).collect())
+            .map(|h| h.node.phones().into_iter().map(|p| p.public_key).collect())
             .unwrap_or_default()
     };
     let result = (|| {

@@ -67,7 +67,25 @@ struct Listing {
 struct Descriptor {
     fd: i32,
 }
+#[derive(Deserialize)]
+pub(super) struct Frame {
+    pub count: u8,
+    pub ms: u64,
+    pub jpeg: Option<String>,
+}
+
 impl Tree for Android {
+    fn frame(&self, key: &str, sample: u8) -> Result<Frame, String> {
+        self.app
+            .state::<Handle>()
+            .0
+            .run_mobile_plugin(
+                "frame",
+                json!({"grant": self.grant, "key": key, "sample": sample}),
+            )
+            .map_err(|e| e.to_string())
+    }
+
     fn children(&self, parent: Option<&str>) -> Result<Vec<Entry>, String> {
         let list: Listing = self
             .app

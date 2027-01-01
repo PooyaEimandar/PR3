@@ -33,7 +33,7 @@ tauri-build = { version = "2.7.3", features = [] }
 
 [dependencies]
 pr3-workbook = {workspace = true, features = ["local-model"] }
-pr3-photos = { workspace = true, features = ["ocr"] }
+pr3-photos = { workspace = true, features = ["decode"] }
 pr3-pdf.workspace = true
 zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 roxmltree = "0.20"
@@ -73,6 +73,9 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 # The computer's name, shown on paired phones.
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 gethostname = "1"
+# Enumerate active LAN interfaces locally, and retire listeners when addresses change.
+if-addrs = "0.16"
+tokio = { version = "1", features = ["net", "time", "rt"] }
 # The folders abilities work on, and the box their programs run in (project.rs).
 pr3-workspace = { path = "../../../crate/pr3-workspace" }
 # The save dialog for an exported task (share.rs); GTK on Linux, as Tauri itself uses.
@@ -92,6 +95,5 @@ block2 = "0.6"
 glib = "0.18"
 
 [dev-dependencies]
-pr3-photos = { workspace = true, features = ["decode"] }
 # File-backed storage failure injection, using the same bundled SQLite as production.
 rusqlite = { version = "0.42", features = ["bundled"] }

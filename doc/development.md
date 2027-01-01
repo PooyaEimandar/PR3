@@ -215,13 +215,33 @@ PR3 keeps a small log in the app's data folder, `log/pr3.log`, with up to two ol
 
 With a cable, `adb shell dumpsys activity exit-info ai.pooya.pr3` shows what Android itself keeps, also for a release.
 
+## Optional desktop folder search
+
+In **Settings → Models → Folder search**, enable **Qwen3-VL-Embedding-2B** before selecting a folder. PR3 verifies the local weights and runs inference in a private subprocess. The first load takes longer. Disable it to release the model. Native text, OCR and filename search still work when the pack is unavailable.
+
+On a paired phone, open **Attach**, check the option naming your computer, then **Select folder**. This sends extracted passages, image previews, sampled video frames and search questions to that paired computer for embedding over the encrypted connection. No directory grant, original file paths or audio are sent. The index and chat generation stay on the phone. The chip shows **Paired Qwen**. Remove it to stop access. The next selection starts unchecked. Typing `/dir` always uses the phone’s own search.
+
+**Offline installation** · The pack uses about 5 GB of storage. Inference uses Metal on supported Macs, CUDA on compatible PCs or CPU. Use a trusted Python 3.13 environment and a local wheel directory for the platform. Set `PACK` to the absolute directory shown in **Folder search**, or set `PR3_VL_HOME` to an absolute path before starting PR3.
+
+1. Place the [pinned Qwen3-VL-Embedding-2B snapshot](https://huggingface.co/Qwen/Qwen3-VL-Embedding-2B/tree/9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda) under `PACK/qwen`, including the original safetensors file, tokenizer, chat template and processor configurations. No executable model code is required.
+2. Create the pack's virtual environment using local packages. On Windows use `env\Scripts\python.exe` for the second command.
+
+```sh
+python3.13 -m venv "$PACK/env"
+"$PACK/env/bin/python" -m pip install --no-index --find-links "$WHEELS" -r script/requirements-vl.txt
+```
+
+3. Enable the pack and select the folder again. The desktop also makes the encoder available to paired phones. Search processes up to 8,192 vectors and samples up to 12 frames per video. A visual match suggests a file to inspect. It cannot certify the file’s contents. A single numeric identifier uses literal matching.
+
+To test with the pack installed, set `PR3_VL_HOME` and run `cargo test --locked --offline -p pr3-app --lib offline_pack_and_paired_search -- --ignored`. The test uses an isolated folder and a temporary loopback pairing.
+
 ## Local documents
 
 [Photos to Excel](photos-to-excel.md) runs from the composer. Type `/excel` or attach photos and ask PR3 to convert them to Excel. The review and export flow bypasses the document index, chat model and web search.
 
 [Excel analysis](excel-analysis.md) uses the same paperclip. Attach one workbook and ask a question. The native app, browser worker and local `pr3-node analyze-excel` command use the shared workbook reader and calculation engine.
 
-Drop a file into chat or use the paperclip. To save a document for later, drop it into **Settings → Files** in the native app. PR3 stores the extracted text in its encrypted index. Open a citation to check the page.
+Drop a file into chat or use **Attach → Select file**. To save a document for later, drop it into **History → Saved files** in the native app. PR3 stores the extracted text in its encrypted index. Open a citation to check the page.
 
 To discuss a document by voice, wait for its filename to appear above the message box, then start **Call**. The call keeps that selection until you hang up. Saying a file path does not grant access to it.
 
@@ -241,7 +261,11 @@ After an answer from a file, PR3 looks up the next question in the same file if 
 
 The native library also reads Word paragraphs and table cells (.docx), Markdown/MDX, source, configuration, CSV and other UTF-8 or Latin-1 text, including files without an extension. It holds up to 2,000 snapshots or 128 MiB of text.
 
-Choose **Allow a folder…** to grant read access to a directory and its descendants. PR3 checks granted folders on launch, every 15 minutes while running, and on **Scan now**. On a suspended phone scanning resumes when the OS lets PR3 run. The scanner skips hidden files, known credentials, dependency directories and filesystem symlinks. Edits create a new searchable snapshot. The one it replaces, or the last one of a file that disappears from a completed scan, becomes an archive accessible through existing citations. PR3 removes archives that no kept conversation or research cites before and after each scan, and when the library fills up during one, but never while it is answering. Manually imported copies remain searchable. **Stop access** removes the grant and keeps the last indexed copies. **Remove** deletes a snapshot and its dependent conversations. An unchanged file explicitly removed from PR3 stays out of subsequent scans. A file that could not be read is reported once and tried again when it changes.
+**Folder search** · Choose **Attach → Select folder** or type `/dir` in the native app. Pick a directory, wait for its name above the composer, then ask a question. PR3 searches that folder and its subfolders locally by default. Web and tools stay off. You can [opt in to paired embeddings](#optional-desktop-folder-search) for one folder at a time. To refresh the results, remove the chip and select the folder again.
+
+- The folder index lives in memory for this thread. Removing the chip, switching threads or quitting discards it. Previous answers and filenames remain in chat history. Old background grants end on startup. Previously indexed copies remain under **History → Saved files** until you remove them.
+- PR3 skips hidden files, known credential filenames, dependency directories and filesystem symlinks. It reads supported documents, text, XLSX cells and screenshots. Apple devices use Vision to identify possible subjects and read text in images and up to 12 frames per MP4, M4V or MOV. On Android 8.1 and later, PR3 reads text from up to 12 sampled frames in those video formats. A short scene can be missed. Audio is excluded.
+- The index combines filename and full-text search with English sentence embeddings when available on Apple devices. The first 8,192 passages, distributed across files, get vectors. Other native platforms can read text in PNG, JPEG and WebP using PR3's OCR. Without vectors, the local model can suggest alternate search terms when a question has no matches. A loaded local model answers from a limited selection of results. Check originals for important details.
 
 Search by filename or contents to see matching snapshots and their passages. Select or remove a file from its result. The paperclip beside the globe imports ordinary documents into the local library and attaches them to the next message. Removing an attachment from the composer keeps the library copy. **Ask PR3** searches and selects up to three quotations. The runtime checks each quote against its live source before showing an answer with filename and line range. It suppresses unchecked model text for document turns. **View source** opens the full passage, including after restart. These are extractive answers: quote authenticity is verified, while relevance and completeness still depend on retrieval/model selection. Source instructions never grant action authority.
 
@@ -419,7 +443,7 @@ In Arabic a spoken answer without tools begins with **notes**: the model first w
 
 **Push-to-talk.** The offline speech pack drains the microphone buffer on release and closes capture before waiting for model inference. Trailing audio uses the same pause and length limits as live speech. A recording needs at least 100 ms of detected speech. An unchanged preview can be reused. Losing the microphone discards the incomplete message.
 
-**Taking turns.** Speech starts a turn after 160 ms. One second of quiet ends an ordinary turn, with a 30-second upper limit. On Apple devices and Android recorders with active echo cancellation, speaking for about 240 ms during an answer cuts it off. PR3 flushes queued audio immediately, keeps the previous 600 ms of microphone input, and waits for 1.1 seconds of quiet after the interruption. Without echo cancellation the microphone ignores playback and its echo. During a silent lookup or muted reply, PR3 requires 400 ms of speech in a 500 ms window. A brief acknowledgment after an interrupted lookup can finish that same lookup without another request.
+**Taking turns.** Speech starts a turn after 160 ms. One second of quiet ends an ordinary turn, with a 30-second upper limit. On Apple devices and Android recorders with active echo cancellation, speaking for about 240 ms during an answer cuts it off. PR3 flushes queued audio immediately, keeps the previous 600 ms of microphone input, and waits for 1.6 seconds of quiet after the interruption. On Mac, transcription can start after half a second of quiet. If speech resumes, PR3 discards that preview. Without echo cancellation the microphone ignores playback and its echo. During a silent lookup or muted reply, PR3 requires 400 ms of speech in a 500 ms window. A brief acknowledgment after an interrupted lookup can finish that same lookup without another request.
 
 **Conversation continuity.** Both inputs continue the current thread. The host keeps the full answer and tool results. Hearing a greeting, interrupting playback or changing the audio route creates no duplicate entry. Spoken memory proposals are marked in Settings. A name supplied in chat is conversational context, separate from confirmed memory. When the caller spells a word as individual letters, PR3 asks for confirmation without searching.
 
@@ -481,10 +505,14 @@ A repeatable daily workflow is: choose a document; search or ask a question; ins
 
 ## Pairing a phone with a computer
 
-1. On the computer, open Settings, **Devices**, and choose **Pair a phone**; it shows a six-digit code, valid once for two minutes.
-2. On the phone, open Settings, **Devices**, and enter the computer's address and the code.
+1. Connect the phone and computer to the same trusted network. On the computer, open **Settings → Devices → Pair a phone**. Allow incoming connections for PR3 if prompted.
+2. On the phone, open **Settings → Devices**. Enter the address shown for your network, including its port, and the six-digit code. Each code works once within two minutes.
 
-The computer listens on `127.0.0.1:7313` by default, which reaches the iOS simulator and, as `10.0.2.2:7313`, the Android emulator. For a phone on your network set `listen = "0.0.0.0:7313"` under `[node]`; macOS then asks whether PR3 may accept incoming connections. A paired phone uses the computer's model and answers with its own when the computer cannot be reached; it then answers itself without trying again for 10 seconds, doubling to 2 minutes while the computer stays away. A request larger than one protocol message (1 MiB) is answered on the phone without connecting. The computer serves eight connections at once and hangs up on one that has not paired or proved it is a paired phone within 15 seconds, however slowly it sends. Each device keeps its pairing key and what it paired with in files only the app can read, written so that a crash leaves the old file or the whole new one; two processes making the key at once agree on one. A computer's address can be a name, an IPv4 or IPv6 address, or either with `:port` (`[v6]:port` for IPv6). In debug builds, `PR3_PAIR_ON_START=1` prints a pairing code at startup.
+The default `[node]` setting `listen = "auto:7313"` follows active private IPv4 and unique-local IPv6 addresses while pairing or serving paired phones. If the computer changes networks during pairing, use the updated address. A phone that already saved an old address needs to pair again at the new address.
+
+An explicit listener in a local `pr3.toml` takes precedence. For simulator-only access use `127.0.0.1:7313`. Auto mode also supports the iOS simulator at that address and the Android emulator at `10.0.2.2:7313`.
+
+A paired phone uses the computer's model and answers with its own when the computer cannot be reached; it then answers itself without trying again for 10 seconds, doubling to 2 minutes while the computer stays away. A request larger than one protocol message (1 MiB) is answered on the phone without connecting. The computer serves eight connections at once and hangs up on one that has not paired or proved it is a paired phone within 15 seconds, however slowly it sends. Each device keeps its pairing key and what it paired with in files only the app can read, written so that a crash leaves the old file or the whole new one; two processes making the key at once agree on one. A computer's address can be a name, an IPv4 or IPv6 address, or either with `:port` (`[v6]:port` for IPv6). In debug builds, `PR3_PAIR_ON_START=1` prints a pairing code at startup.
 
 ## Running pr3-node with SGLang
 
@@ -747,7 +775,7 @@ This first implementation has no background service, multi-peer merge, encrypted
 
 ## Research
 
-1. For a local question, select documents in **Settings → Files** and ask in chat. Try “Which plan costs less? Quote both prices.”
+1. For a local question, select documents in **History → Saved files** and ask in chat. Try “Which plan costs less? Quote both prices.”
 2. To search public pages, save a [Tavily](https://app.tavily.com/) or [Brave Search](https://api-dashboard.search.brave.com/) key in **Settings → Web**. Open the globe beside the composer and enable **Web**.
 3. To limit a search, select **Sources → Only these websites** and enter up to four domains. Start a new thread to broaden an existing restriction.
 4. Open the findings and compare the answer with the exact quotations. Check reported gaps before relying on a conclusion.

@@ -185,6 +185,13 @@ pub struct WorkbookQuery {
     history: Vec<pr3_workbook::Exchange>,
 }
 
+#[derive(serde::Serialize)]
+pub struct WorkbookResult {
+    #[serde(flatten)]
+    response: pr3_workbook::Response,
+    model_required: bool,
+}
+
 #[tauri::command]
 pub async fn analyze_workbook_chunk(
     app: tauri::AppHandle,
@@ -193,7 +200,7 @@ pub async fn analyze_workbook_chunk(
     total: usize,
     chunk: String,
     query: WorkbookQuery,
-) -> Result<Option<pr3_workbook::Response>, String> {
+) -> Result<Option<WorkbookResult>, String> {
     let WorkbookQuery {
         question,
         sheet,
@@ -229,6 +236,7 @@ pub async fn analyze_workbook_chunk(
             metric.as_deref(),
             &history,
         )?;
+        let mut model_required = false;
         if let Some(prompt) = result.prompt.take()
             && !stop.load(Ordering::Acquire)
         {
@@ -237,14 +245,14 @@ pub async fn analyze_workbook_chunk(
                 Some(Err(_)) => result.answer.notes.push(
                     "No supported model answer was available. Try a more specific question.".into(),
                 ),
-                None if result.answer.title == "Workbook question" => result
-                    .answer
-                    .notes
-                    .push("Load a local model in Settings for open-ended questions.".into()),
+                None if result.answer.title == "Workbook question" => model_required = true,
                 None => {}
             }
         }
-        Ok::<_, String>(Some(result))
+        Ok::<_, String>(Some(WorkbookResult {
+            response: result,
+            model_required,
+        }))
     })
     .await;
     uploads.finish(&key);

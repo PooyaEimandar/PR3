@@ -34,7 +34,6 @@
         <button id="settings-close" type="button" aria-label="Close settings" title="Close">×</button>
       </div>
       <div id="settings-home">
-        <button type="button" data-tab="documents" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5h6l3 3h9v11H3z"/></svg>Files <span aria-hidden="true">›</span></button>
         <button type="button" data-tab="theme" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path fill="currentColor" d="M12 3a9 9 0 0 1 0 18z"/></svg>Theme <span aria-hidden="true">›</span></button>
         <button type="button" data-tab="models" class="settings-row"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4" rx=".5"/><path d="M10 3v3m4-3v3m-4 12v3m4-3v3M3 10h3m-3 4h3m12-4h3m-3 4h3"/></svg>Models <span aria-hidden="true">›</span></button>
         <!-- Shown once PR3 offers an ability (docs RFC-004). -->
@@ -109,7 +108,6 @@
       </div>
       <div id="memory" class="pane" hidden></div>
       <div id="devices" class="pane" hidden></div>
-      <div id="documents" class="pane" hidden></div>
       <div id="web" class="pane" hidden></div>
       <div id="storage" class="pane" hidden></div>
     </section>
@@ -125,6 +123,10 @@
     <section id="tasks" aria-label="Thread history" hidden>
       <div id="task-list">
         <div class="history-heading"><h2>History</h2><button type="button" id="new-thread" class="quiet">＋ New thread</button></div>
+        <details id="saved-files">
+          <summary>Saved files</summary>
+          <div id="documents" class="pane"></div>
+        </details>
         <div id="history-list"></div>
       </div>
       <div id="task-detail" hidden></div>
@@ -243,9 +245,14 @@
       <div id="attachments" class="file-chips" aria-live="polite"></div>
       <div id="attach-status" class="meta" role="status"></div>
       <div class="composer-line">
-        <button id="attach-file" type="button" aria-label="Attach files" title="Attach files">
+        <button id="attach-file" type="button" aria-label="Attach files" title="Attach files" aria-controls="attach-options" aria-expanded="false">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 14 7-7a2.5 2.5 0 0 1 3.5 3.5l-9 9A4.5 4.5 0 0 1 3 13L13 3a3.8 3.8 0 0 1 5.5 5.4l-8.3 8.3"/></svg>
         </button>
+        <div id="attach-options" class="composer-options" hidden>
+          <button type="button" id="select-file"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h4"/></svg>Select file</button>
+          <button type="button" id="select-folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h7l2 3h9v11H3z"/></svg>Select folder</button>
+          <label id="paired-embedding-option" hidden><input type="checkbox" id="paired-embedding"></label>
+        </div>
         <input id="attachment-picker" type="file" multiple hidden />
         <details id="message-sources">
           <summary aria-label="Web sources" title="Web sources"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg></summary>

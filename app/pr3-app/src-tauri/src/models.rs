@@ -26,7 +26,7 @@ use tauri::{Emitter, Manager};
 
 use crate::config::{Config, Device, ModelEntry};
 use crate::event_log::{self, Event};
-use crate::host::{Backend, Host, LoadingBackend, MockBackend};
+use crate::host::{Backend, Host, LoadingBackend, NoModel};
 use crate::llama;
 use crate::network;
 
@@ -523,8 +523,10 @@ struct Download {
 struct Running {
     /// The config id of the model running or loading, if it came from the config.
     id: Option<String>,
-    /// A model is running or loading (from the config or `PR3_MODEL`), not the stand-in.
+    /// A model is running or loading from the config or `PR3_MODEL`.
     real: bool,
+    /// Keep technical load errors in Settings, out of chat and paired answers.
+    problem: Option<String>,
 }
 
 /// The models on this device, kept by the app for the Settings panel.
@@ -737,8 +739,7 @@ impl Models {
     }
 
     /// Loads the model this device should run: `PR3_MODEL`, else the one the user chose,
-    /// else the one the config picks for this device; without one, the stand-in says
-    /// what to download.
+    /// else the one the config picks for this device.
     pub fn start(&self, app: &tauri::AppHandle) {
         if let Some(path) = self.forced.clone() {
             eprintln!("PR3: PR3_MODEL chooses {}", path.display());
@@ -749,7 +750,7 @@ impl Models {
             Ok(config) => config,
             Err(e) => {
                 eprintln!("PR3: config: {e}");
-                self.install_stand_in(app, MockBackend::failed_model(&e));
+                self.no_model(app, Some(e));
                 return;
             }
         };
@@ -764,7 +765,7 @@ impl Models {
             return;
         }
         let Some((id, entry)) = config.model_for(self.device) else {
-            self.install_stand_in(app, MockBackend::failed_model("no model for this device"));
+            self.no_model(app, Some("No model is configured for this device.".into()));
             return;
         };
         // A new recommendation must not strand a working installation on
@@ -784,17 +785,20 @@ impl Models {
         match self.locate(entry, ModelEntry::files_present) {
             Some(path) => self.load(app, Some(id.to_string()), path),
             None => {
-                eprintln!("PR3: no {} found; using the stand-in", entry.file);
-                self.install_stand_in(app, MockBackend::missing_model(&entry.file));
+                eprintln!("PR3: no {} found", entry.file);
+                self.no_model(app, None);
             }
         }
     }
 
-    fn install_stand_in(&self, app: &tauri::AppHandle, mock: MockBackend) {
+    fn no_model(&self, app: &tauri::AppHandle, problem: Option<String>) {
         let mut running = lock(&self.running);
         self.generation.fetch_add(1, Ordering::SeqCst);
-        *running = Running::default();
-        crate::set_backend(app, Arc::new(mock));
+        *running = Running {
+            problem,
+            ..Running::default()
+        };
+        crate::set_backend(app, Arc::new(NoModel));
     }
 
     /// Loads `path` in the background; until it is ready the UI shows "loading…". It
@@ -807,6 +811,7 @@ impl Models {
             *running = Running {
                 id: id.clone(),
                 real: true,
+                problem: None,
             };
             let model = path
                 .file_stem()
@@ -868,8 +873,11 @@ impl Models {
                 Err(e) => {
                     eprintln!("PR3: {e}");
                     event_log::record(Event::ModelFailed);
-                    *running = Running::default();
-                    crate::set_backend(&handle, Arc::new(MockBackend::failed_model(&e)));
+                    *running = Running {
+                        problem: Some(format!("Couldn’t load the model. {e}")),
+                        ..Running::default()
+                    };
+                    crate::set_backend(&handle, Arc::new(NoModel));
                 }
             }
         });
@@ -897,7 +905,10 @@ impl Models {
             }
         };
         let recommended = config.model_for(self.device).map(|(id, _)| id);
-        let running = lock(&self.running).id.clone();
+        let (running, problem) = {
+            let state = lock(&self.running);
+            (state.id.clone(), state.problem.clone())
+        };
         let downloads = lock(&self.downloads).clone();
         let models = config
             .models
@@ -943,7 +954,7 @@ impl Models {
         ModelsInfo {
             folder: self.dir.as_ref().map(|d| d.display().to_string()),
             forced: self.forced.as_ref().map(|p| p.display().to_string()),
-            problem: config.problem.clone(),
+            problem: problem.or_else(|| config.problem.clone()),
             mobile_data: self.mobile_data(),
             models,
         }
@@ -1148,7 +1159,7 @@ impl Models {
         if was_running {
             // Let go of the model first, and wait a while for an answer still using it
             // to end: Windows cannot delete a file that is mapped.
-            self.install_stand_in(app, MockBackend::failed_model("its model was deleted"));
+            self.no_model(app, None);
             self.residency
                 .wait_until_free(Instant::now() + Duration::from_secs(10));
         }

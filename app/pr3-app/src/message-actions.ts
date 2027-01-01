@@ -1,4 +1,14 @@
-// Shared by the native webview and the browser. Only finished answers get actions.
+// Shared by the native webview and the browser.
+export function modelsShortcut(open: (shortcut: HTMLButtonElement) => void): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "small models-shortcut";
+  button.textContent = "Open Models";
+  button.setAttribute("aria-controls", "models");
+  button.addEventListener("click", () => open(button));
+  return button;
+}
+
 type Read = (text: string, signal: AbortSignal) => Promise<void>;
 
 const copyIcon = "M9 9h12v12H9z M15 6V3H3v12h3";

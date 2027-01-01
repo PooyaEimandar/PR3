@@ -24,19 +24,17 @@ export async function openSession() {
     return new BrowserCore(JSON.stringify(specs));
 }
 
-function demoResponse(request: Inference): Answer {
+function previewResponse(request: Inference): Answer | null {
     const last = request.messages.findLast(message => message.role !== "system");
-    let content = "Load a model in Settings → Models to chat and search the web.";
+    let content = "";
     let tool_calls: Answer["tool_calls"] = [];
     if (last?.role === "tool") {
         content = "Sharing requires approval on your native PR3 device. The note stayed in this tab.";
     } else if (last?.role === "user") {
         const match = /^preview sharing:\s*(.+)$/is.exec(last.content);
-        if (match) {
-            content = "";
-            tool_calls = [{ name: "share_note", arguments: JSON.stringify({ note: match[1] }) }];
-        }
-    }
+        if (!match) return null;
+        tool_calls = [{ name: "share_note", arguments: JSON.stringify({ note: match[1] }) }];
+    } else return null;
     return { content, tool_calls, info: { model: "No model loaded", engine: "scripted", prompt_tokens: 0, completion_tokens: 0 } };
 }
 
@@ -90,7 +88,7 @@ export async function runTurn(core: BrowserCore, text: string, model: ChatModel 
     let routePending = !!search;
     let authorizedSearch = false, searched = false, searchError = "";
     let evidence;
-    let truncated = false;
+    let truncated = false, modelRequired = false;
     try {
         while (actions.length) {
             signal.throwIfAborted();
@@ -113,7 +111,12 @@ export async function runTurn(core: BrowserCore, text: string, model: ChatModel 
                     action.tools = searched ? [] : action.tools.filter(tool => tool.name !== "search_web");
                     const answer = routing && authorizedSearch
                         ? { content: "", tool_calls: [{ name: "search_web", arguments: "{}" }], info: routing.info }
-                        : model ? await model.infer(action, signal, evidence) : demoResponse(action);
+                        : model ? await model.infer(action, signal, evidence) : previewResponse(action);
+                    if (!answer) {
+                        // Keep the setup notice out of future model context.
+                        modelRequired = true;
+                        throw Error("Please load a model first so I can answer.");
+                    }
                     if (routing && !authorizedSearch) {
                         answer.info.prompt_tokens += routing.info.prompt_tokens;
                         answer.info.completion_tokens += routing.info.completion_tokens;
@@ -169,7 +172,7 @@ export async function runTurn(core: BrowserCore, text: string, model: ChatModel 
                 signal.throwIfAborted();
                 actions.push(...step({ type: "tool_outcome", call_id: action.id, success, output, sources }));
             } else if (action.type === "reply" || action.type === "failed" || action.type === "trace") {
-                show(action);
+                show(action.type === "failed" && modelRequired ? { ...action, model_required: true } : action);
                 if (action.type === "reply" && truncated) show({ type: "cut" });
             }
         }

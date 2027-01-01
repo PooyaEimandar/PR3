@@ -361,6 +361,24 @@ test("model status opens Models directly and dismisses independently of privacy"
     assert.ok(await page.locator("#privacy-note").isVisible());
 });
 
+test("a model-free chat opens Models even after dismissing the startup notice", async t => {
+    const page = await open(t);
+    await page.getByRole("button", { name: "Close model status" }).click();
+    await send(page, "What causes rainbows?");
+    const notice = page.locator("#log .model-required");
+    await notice.waitFor();
+    assert.match(await notice.textContent() ?? "", /load a model first/i);
+    assert.equal(await page.locator("#log .reply").count(), 0);
+    const shortcut = notice.getByRole("button", { name: "Open Models" });
+    await shortcut.click();
+    await page.locator("#models").waitFor();
+    assert.ok(await page.locator("#settings-home").isHidden());
+    await page.keyboard.press("Escape");
+    assert.ok(await shortcut.evaluate(el => el === document.activeElement));
+    await send(page, "6*7");
+    assert.equal(await page.locator(".reply .content").last().textContent(), "42");
+});
+
 test("stopping a tool and rejecting a bad model leave the next turn usable", async t => {
     const page = await open(t);
     let resume!: () => void;
@@ -464,6 +482,9 @@ test("a user-selected local GGUF answers a chat with real token usage", {
     await page.getByText("Model unloaded", { exact: true }).waitFor();
     assert.ok(await page.locator("#model-note").isVisible());
     assert.equal(await page.locator("#model-state").textContent(), "No model is currently loaded.");
+    await page.getByRole("button", { name: "Close settings" }).click();
+    await send(page, "What makes a rainbow?");
+    await page.locator("#log .model-required").getByRole("button", { name: "Open Models" }).waitFor();
     assert.deepEqual(external, ["https://api.tavily.com/search"]);
 });
 
@@ -726,6 +747,10 @@ test("PDF text and OCR pages stay offline and searchable without a model", { tim
     await page.locator("#log details[open] section").first().waitFor();
     assert.match(await page.locator("#log").textContent() ?? "", /Sample holdings.*Page 3.*Asset/s);
     await send(page, "Amount");
+    assert.ok(await page.locator("#log .model-required .models-shortcut").isVisible());
+    assert.ok(await page.getByLabel("Matching passages").locator("div").isHidden());
+    await page.getByText("Matching passages", { exact: true }).click();
+    assert.ok(await page.getByLabel("Matching passages").locator("div").isVisible());
     assert.match(await page.getByLabel("Matching passages").textContent() ?? "", /Page 3.*0.01234567/s);
     await send(page, "btc");
     assert.match(await page.getByLabel("Matching passages").last().textContent() ?? "", /Page 3.*BTC/s);
@@ -923,6 +948,8 @@ test("workbooks answer inline through the composer and export the selected file 
     const bytes = await readFile(await download.path());
     assert.ok(bytes.includes("502.7") && bytes.includes("605.7"));
     assert.ok(!bytes.includes("<f>"));
+    await ask("What might explain these patterns?");
+    assert.ok(await report.getByRole("button", { name: "Open Models" }).isVisible());
     await ask("Set A2 to February");
     assert.equal(await sheet.inputValue(), "January");
     assert.match(await page.locator("#log .workbook-draft").textContent() ?? "", /January!A2/);
@@ -963,6 +990,12 @@ test("workbooks answer inline through the composer and export the selected file 
     assert.equal(await sheet.locator("option").count(), 2);
     assert.equal(await page.locator("#log .workbook-question").count(), await page.locator("#log .workbook-turn").count());
     assert.deepEqual(requests, []);
+    // Opening Settings explicitly loads the site's model catalog.
+    await page.context().setOffline(false);
+    await page.locator("#log .workbook-view").getByRole("button", { name: "Open Models" }).first().click();
+    await page.locator("#models").waitFor();
+    await page.locator("#model-catalog option").first().waitFor({ state: "attached" });
+    assert.deepEqual(requests, [url + "models.json"]);
 });
 
 test("review then fix and export produces the original worksheet with calculated cells on mobile", async t => {

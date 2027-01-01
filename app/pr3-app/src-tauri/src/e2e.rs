@@ -671,6 +671,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .with_projects(spaces)
             .with_abilities(abilities(&dir)?, tools)?,
     );
+    app.manage(std::sync::Arc::new(crate::vl::Runtime::open(&dir)));
     app.manage(crate::models::Models::new(
         Some(&dir),
         Err("Model downloads disabled in E2E".into()),

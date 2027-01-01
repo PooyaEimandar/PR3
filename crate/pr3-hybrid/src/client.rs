@@ -125,6 +125,7 @@ pub struct NodeInfo {
     pub model: String,
     /// Whether it takes continuity. `None` from a node too old to say: a PR3 computer.
     pub continuity: Option<bool>,
+    pub embeddings: bool,
     /// It completes shaped chats: a model server.
     pub shaped: bool,
     /// What runs its model, such as "llama.cpp" or "sglang".
@@ -243,6 +244,7 @@ impl NodeClient {
                 node,
                 model,
                 continuity,
+                embeddings,
                 shaped,
                 engine,
                 build,
@@ -251,6 +253,7 @@ impl NodeClient {
                 node,
                 model,
                 continuity,
+                embeddings,
                 shaped,
                 engine,
                 build,
@@ -264,6 +267,39 @@ impl NodeClient {
         };
         stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
         Ok((channel, info))
+    }
+
+    /// Send a single input only after authenticating an embedding-capable peer.
+    pub fn embed(
+        &self,
+        input: pr3_protocol::EmbeddingInput,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Vec<i16>, HybridError> {
+        if !input.valid() {
+            return Err(HybridError::TooLarge);
+        }
+        if cancelled() {
+            return Err(HybridError::Cancelled);
+        }
+        let (channel, info) = self.session()?;
+        if !info.embeddings || info.shaped {
+            return Err(HybridError::Refused("Folder embeddings unavailable".into()));
+        }
+        if cancelled() {
+            return Err(HybridError::Cancelled);
+        }
+        channel.send(&ToNode::Embed { input })?;
+        channel.answers(STOP_POLL)?;
+        let result = channel.recv_until::<FromNode>(ANSWER_TIMEOUT, cancelled);
+        channel.close();
+        if cancelled() {
+            return Err(HybridError::Cancelled);
+        }
+        match result? {
+            FromNode::Embedded { vector } if vector.len() == 2048 => Ok(vector),
+            FromNode::Failed { reason, .. } => Err(HybridError::NodeFailed(reason)),
+            _ => Err(HybridError::Protocol("Invalid embedding reply".into())),
+        }
     }
 
     /// What the node says of itself, asked over a fresh session.

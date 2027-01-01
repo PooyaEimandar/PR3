@@ -10,6 +10,24 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-arg-cdylib=-Wl,-z,max-page-size=16384");
     }
+    if std::env::var("CARGO_CFG_TARGET_VENDOR").as_deref() == Ok("apple") {
+        let source = "src/documents/folders/media.m";
+        println!("cargo:rerun-if-changed={source}");
+        for framework in [
+            "NaturalLanguage",
+            "Vision",
+            "ImageIO",
+            "AVFoundation",
+            "CoreMedia",
+            "CoreGraphics",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .compile("pr3_media");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         let source = "src/documents/folders/picker.m";
         println!("cargo:rerun-if-changed={source}");

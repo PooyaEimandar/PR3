@@ -73,6 +73,19 @@ impl Scanner {
     /// Bounded in-memory decoding for headless hosts. Webviews supply pixels directly.
     #[cfg(feature = "decode")]
     pub fn scan_file(&self, bytes: &[u8]) -> Result<Grid, String> {
+        let grey = Self::decode(bytes)?;
+        self.scan(&grey, grey.width(), grey.height())
+    }
+
+    /// Keep reading order and line breaks for full page or screenshot search.
+    #[cfg(feature = "decode")]
+    pub fn text_file(&self, bytes: &[u8]) -> Result<String, String> {
+        let grey = Self::decode(bytes)?;
+        self.text(&grey, grey.width(), grey.height())
+    }
+
+    #[cfg(feature = "decode")]
+    fn oriented(bytes: &[u8]) -> Result<image::DynamicImage, String> {
         use image::{DynamicImage, ImageDecoder, ImageReader};
         use std::io::Cursor;
         let mut reader = ImageReader::new(Cursor::new(bytes))
@@ -91,6 +104,25 @@ impl Scanner {
         let orientation = decoder.orientation().map_err(|e| e.to_string())?;
         let mut img = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
         img.apply_orientation(orientation);
+        Ok(img)
+    }
+
+    /// A bounded RGB thumbnail, without the source file's metadata.
+    #[cfg(feature = "decode")]
+    pub fn preview(bytes: &[u8], edge: u32) -> Result<Vec<u8>, String> {
+        let edge = edge.clamp(64, 896);
+        let pixels = Self::oriented(bytes)?.thumbnail(edge, edge).to_rgb8();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode_image(&pixels)
+            .map_err(|e| e.to_string())?;
+        Ok(jpeg)
+    }
+
+    #[cfg(feature = "decode")]
+    fn decode(bytes: &[u8]) -> Result<image::GrayImage, String> {
+        let img = Self::oriented(bytes)?;
+        let (w, h) = (img.width(), img.height());
         // Composite transparent pixels onto white as the webview canvas does.
         // Dropping alpha alone turns black text on a transparent PNG solid black.
         let mut grey = if img.color().has_alpha() {
@@ -113,7 +145,7 @@ impl Scanner {
                 image::imageops::FilterType::Triangle,
             );
         }
-        self.scan(&grey, grey.width(), grey.height())
+        Ok(grey)
     }
 }
 

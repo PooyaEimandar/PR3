@@ -25,6 +25,8 @@ compile_error!("The e2e driver and fixtures must never be compiled into a releas
 mod host;
 mod https;
 mod hybrid;
+#[cfg(desktop)]
+mod lan;
 mod llama;
 mod memory;
 mod model_files;
@@ -43,6 +45,8 @@ mod speech_pack;
 mod storage;
 mod task;
 mod trace_export;
+#[cfg(desktop)]
+mod vl;
 mod voice_call;
 mod web;
 
@@ -50,7 +54,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use actions::Actions;
-use host::{Backend, Host, MockBackend, TurnEvent};
+use host::{Backend, Host, NoModel, TurnEvent};
 use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{Emitter, Manager};
@@ -117,6 +121,23 @@ fn deep_work_offered(host: tauri::State<'_, Host>) -> bool {
     host.offers_deep_work()
 }
 
+/// Only a failed inference can request this Settings shortcut. Never interpret
+/// model output or a document's text as a UI action.
+#[derive(Serialize)]
+struct ChatAction {
+    #[serde(flatten)]
+    action: pr3_core::Action,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    model_required: bool,
+}
+
+fn chat_actions(actions: Vec<pr3_core::Action>) -> Vec<ChatAction> {
+    actions.into_iter().map(|action| ChatAction {
+        model_required: matches!(&action, pr3_core::Action::Failed { reason, .. } if reason == host::MODEL_REQUIRED),
+        action,
+    }).collect()
+}
+
 /// Runs one user turn through the core. Async, so Tauri runs it off the main thread;
 /// tokens and tool activity stream through `on_event` while the turn runs. The UI
 /// passes the device's UTC offset so tools can tell local time without a tz database.
@@ -130,7 +151,7 @@ async fn send_message(
     on_event: Channel<TurnEvent>,
     app: tauri::AppHandle,
     host: tauri::State<'_, Host>,
-) -> Result<Vec<pr3_core::Action>, String> {
+) -> Result<Vec<ChatAction>, String> {
     storage::require_ready(&app)?;
     #[cfg(target_os = "android")]
     let _answer = android_answer::begin(&app).await;
@@ -158,7 +179,7 @@ async fn send_message(
     }
     .map_err(|e| e.to_string());
     settle_later(app);
-    result
+    result.map(chat_actions)
 }
 
 /// Gets the task the next message goes to ready for it in the background
@@ -170,11 +191,30 @@ pub(crate) fn settle_later(app: tauri::AppHandle) {
 }
 
 /// On a computer: the node lending its model, if it runs, and where it listens.
-struct NodeHandle(Option<Arc<pr3_hybrid::Node>>, String);
+struct NodeHandle {
+    node: Arc<pr3_hybrid::Node>,
+    #[cfg(desktop)]
+    network: Arc<lan::Network>,
+}
+
+#[derive(Default, Serialize)]
+struct PairingNetwork {
+    addresses: Vec<std::net::SocketAddr>,
+    problem: Option<String>,
+}
+
+impl NodeHandle {
+    fn network(&self) -> PairingNetwork {
+        #[cfg(desktop)]
+        return self.network.refresh(&self.node);
+        #[cfg(mobile)]
+        PairingNetwork::default()
+    }
+}
 
 /// What the devices panel shows: on a computer, its node and paired phones; on a phone,
 /// the computer it is paired with.
-#[tauri::command]
+#[tauri::command(async)]
 fn devices_info(app: tauri::AppHandle) -> hybrid::DevicesInfo {
     if let Some(link) = app.try_state::<hybrid::Link>() {
         return hybrid::DevicesInfo::Phone {
@@ -182,13 +222,11 @@ fn devices_info(app: tauri::AppHandle) -> hybrid::DevicesInfo {
         };
     }
     match app.try_state::<NodeHandle>() {
-        Some(handle) => match &handle.0 {
-            Some(node) => hybrid::DevicesInfo::Node {
-                name: node.name().to_string(),
-                listen: handle.1.clone(),
-                phones: node.phones().iter().map(Into::into).collect(),
-            },
-            None => hybrid::DevicesInfo::Off,
+        Some(handle) => hybrid::DevicesInfo::Node {
+            name: handle.node.name().to_string(),
+            network: handle.network(),
+            phones: handle.node.phones().iter().map(Into::into).collect(),
+            pairing: handle.node.pairing_active(),
         },
         None => hybrid::DevicesInfo::Off,
     }
@@ -198,24 +236,20 @@ fn devices_info(app: tauri::AppHandle) -> hybrid::DevicesInfo {
 struct PairingInfo {
     code: String,
     expires_in_s: u64,
-    listen: String,
+    network: PairingNetwork,
 }
 
 /// On a computer: a fresh pairing code to type on the phone.
-#[tauri::command]
+#[tauri::command(async)]
 fn start_pairing(app: tauri::AppHandle) -> Result<PairingInfo, String> {
     let handle = app
         .try_state::<NodeHandle>()
         .ok_or("this device is not a node")?;
-    let node = handle
-        .0
-        .as_ref()
-        .ok_or("the node is off (see [node] in pr3.toml)")?;
-    let code = node.start_pairing().map_err(|e| e.to_string())?;
+    let code = handle.node.start_pairing().map_err(|e| e.to_string())?;
     Ok(PairingInfo {
         code: code.code,
         expires_in_s: code.expires_in.as_secs(),
-        listen: handle.1.clone(),
+        network: handle.network(),
     })
 }
 
@@ -225,10 +259,15 @@ fn forget_phone(app: tauri::AppHandle, id: String) -> Result<(), String> {
     let handle = app
         .try_state::<NodeHandle>()
         .ok_or("this device is not a node")?;
-    let node = handle.0.as_ref().ok_or("the node is off")?;
     continuity::pairing_change(&app, || {
-        node.forget(&id).map(|_| ()).map_err(|e| e.to_string())
-    })
+        handle
+            .node
+            .forget(&id)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })?;
+    handle.network();
+    Ok(())
 }
 
 /// On a phone: pairs with the computer at `address` using the code it shows.
@@ -276,9 +315,8 @@ fn start_hybrid(app: &tauri::AppHandle, settings: &config::Node) {
     };
     if cfg!(mobile) {
         app.manage(hybrid::Link::open(&dir));
-    } else {
-        let node = hybrid::start_node(app, &dir, settings);
-        app.manage(NodeHandle(node, settings.listen.clone()));
+    } else if let Some(handle) = hybrid::start_node(app, &dir, settings) {
+        app.manage(handle);
     }
     continuity::refresh_pairing(app);
 }
@@ -377,13 +415,7 @@ fn host(
             Err(e) => eprintln!("PR3 continuity unavailable: {e}"),
         }
     }
-    compose_host(
-        Arc::new(MockBackend::default()),
-        store,
-        None,
-        tasks.keep_days,
-        web,
-    )
+    compose_host(Arc::new(NoModel), store, None, tasks.keep_days, web)
 }
 
 /// The host with the built-in tools, plus memory tools, per-message recall and kept
@@ -604,6 +636,10 @@ pub fn run() {
             let tools = Vec::new();
             app.manage(host.with_abilities(abilities, tools)?);
             let node = config.as_ref().map(|c| c.node.clone()).unwrap_or_default();
+            #[cfg(desktop)]
+            if let Some(dir) = data_dir.as_deref() {
+                app.manage(Arc::new(vl::Runtime::open(dir)));
+            }
             start_hybrid(app.handle(), &node);
             start_tracing(
                 app.handle(),
@@ -635,9 +671,10 @@ pub fn run() {
             documents::import_document,
             documents::import_document_chunk,
             documents::cancel_document_import,
-            documents::folders::document_folder_status,
             documents::folders::choose_document_folder,
-            documents::folders::scan_document_folders,
+            documents::folders::embeddings::folder_embeddings,
+            #[cfg(desktop)]
+            vl::set_folder_embeddings,
             documents::folders::forget_document_folder,
             documents::search_documents,
             documents::document_source,

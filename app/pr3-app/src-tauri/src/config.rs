@@ -56,7 +56,7 @@ pub struct Config {
 pub struct Node {
     /// On a computer: accept paired phones. Phones ignore it.
     pub serve: bool,
-    /// Where to listen, `address:port`.
+    /// Where to listen, `auto:port` or an explicit `address:port`.
     pub listen: String,
 }
 
@@ -64,7 +64,7 @@ impl Default for Node {
     fn default() -> Self {
         Self {
             serve: true,
-            listen: format!("127.0.0.1:{}", pr3_hybrid::DEFAULT_PORT),
+            listen: format!("auto:{}", pr3_hybrid::DEFAULT_PORT),
         }
     }
 }

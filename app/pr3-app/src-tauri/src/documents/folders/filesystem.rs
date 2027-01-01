@@ -49,7 +49,7 @@ pub(super) fn tree(token: &str) -> Result<Box<dyn Tree>, String> {
             serde_json::from_str(token).map_err(|e| e.to_string())?;
         let root = Dir::open_ambient_dir(&path, ambient_authority()).map_err(|e| e.to_string())?;
         if identity(&root)? != stored || path.canonicalize().map_err(|e| e.to_string())? != path {
-            return Err("Folder changed. Grant access again in Settings.".into());
+            return Err("Folder changed. Select it again in chat.".into());
         }
         Ok(Box::new(Filesystem { root }))
     }

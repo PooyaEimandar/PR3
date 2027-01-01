@@ -5,6 +5,7 @@ import { markdown } from "./markdown.ts";
 export type { WorkbookAnswer } from "./attachment-types.ts";
 
 type Adapter = {
+  modelsShortcut: () => HTMLButtonElement;
   message: (kind: "user" | "assistant", text: string) => HTMLElement;
   analyze: (file: File, query: Question, signal: AbortSignal) => Promise<WorkbookAnswer>;
   save: (rows: string[][]) => Promise<string | null>;
@@ -203,7 +204,11 @@ function workbookSession(file: File, adapter: Adapter, chips: HTMLElement, remov
         reply.append(markdown(prose));
         report.append(reply);
       }
-      if (!prose || !generic) report.append(el("p", answer.summary, answer.summary.length > 70 ? "workbook-description" : "workbook-result"));
+      if (answer.model_required) {
+        report.append(el("p", "Load a local model first to answer this workbook question."), adapter.modelsShortcut());
+      } else if (!prose || !generic) {
+        report.append(el("p", answer.summary, answer.summary.length > 70 ? "workbook-description" : "workbook-result"));
+      }
       if (answer.edits?.length || answer.unchanged?.length) {
         if (!/\.xlsx$/i.test(file.name)) {
           answer.notes.push("Save a macro-free .xlsx copy before revising this file.");
